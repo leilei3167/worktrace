@@ -1,0 +1,254 @@
+"""Unified lifecycle, hot-reload, and background maintenance manager for all collectors."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from worktrace.collectors.ai_agent_collector import AIAgentCollector
+from worktrace.collectors.base import BaseCollector
+from worktrace.collectors.clipboard_collector import ClipboardCollector
+from worktrace.collectors.feishu_collector import (
+    FeishuLocalCollector,
+    FeishuOpenAPICollector,
+    ImapMailCollector,
+)
+from worktrace.collectors.git_file_collector import (
+    GitCommitsCollector,
+    WorkspaceFilesCollector,
+)
+from worktrace.collectors.input_collector import KeyboardBufferCollector
+from worktrace.collectors.ocr_collector import ScreenContentCollector
+from worktrace.collectors.window_collector import WindowCollector
+from worktrace.config import AppConfig, get_data_dir, save_config
+from worktrace.privacy import PrivacyGuard
+from worktrace.services.aggregator import WorkAggregator
+from worktrace.services.llm_summarizer import LLMSummarizer
+from worktrace.storage.db import WorkTraceDB
+
+logger = logging.getLogger("worktrace.collectors.manager")
+
+_DEFAULT_SYNC_TARGETS = ("ai_agents", "git_commits", "feishu_openapi", "imap_mail")
+
+
+class CollectorManager:
+    """Manages all 10 WorkTrace collectors, hot-reloading, privacy pauses, and periodic maintenance."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: WorkTraceDB,
+        privacy: PrivacyGuard,
+        data_dir: str | Path | None = None,
+        aggregator: WorkAggregator | None = None,
+        llm_summarizer: LLMSummarizer | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.config = config
+        self.db = db
+        self.privacy = privacy
+        self.data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+        self.aggregator = (
+            aggregator
+            if aggregator is not None
+            else WorkAggregator(db, data_dir=self.data_dir)
+        )
+        self.llm_summarizer = (
+            llm_summarizer
+            if llm_summarizer is not None
+            else LLMSummarizer(config, db, self.aggregator)
+        )
+
+        instances: list[BaseCollector] = [
+            WindowCollector(config, db, privacy),
+            ScreenContentCollector(config, db, privacy),
+            KeyboardBufferCollector(config, db, privacy),
+            ClipboardCollector(config, db, privacy),
+            FeishuLocalCollector(config, db, privacy),
+            FeishuOpenAPICollector(config, db, privacy),
+            ImapMailCollector(config, db, privacy),
+            GitCommitsCollector(config, db, privacy),
+            WorkspaceFilesCollector(config, db, privacy),
+            AIAgentCollector(config, db, privacy),
+        ]
+        self.collectors: dict[str, BaseCollector] = {c.name: c for c in instances}
+
+        self._maint_stop = threading.Event()
+        self._maint_thread: Optional[threading.Thread] = None
+        self._last_memory_write_ts: float = 0.0
+        self._last_cleanup_ts: float = 0.0
+        self._last_llm_ts: float = 0.0
+        self._last_maintenance_error: Optional[str] = None
+
+    def start_all(self) -> None:
+        """Start all enabled collectors and the background maintenance thread."""
+        with self._lock:
+            for collector in self.collectors.values():
+                if collector.is_enabled(self.config):
+                    try:
+                        collector.start()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to start collector %s: %s", collector.name, exc
+                        )
+            self._start_maintenance_loop()
+
+    def stop_all(self) -> None:
+        """Stop the maintenance thread and all running collectors."""
+        self._stop_maintenance_loop()
+        with self._lock:
+            collectors = list(self.collectors.values())
+        for collector in collectors:
+            try:
+                collector.stop(timeout=3.0)
+            except Exception as exc:
+                logger.warning("Failed to stop collector %s: %s", collector.name, exc)
+
+    def update_config(self, new_cfg: AppConfig) -> AppConfig:
+        """Persist ``new_cfg`` and hot-reload privacy, LLM summarizer, and all collectors."""
+        with self._lock:
+            save_config(new_cfg, data_dir=self.data_dir)
+            self.config = new_cfg
+            self.privacy.update_config(new_cfg)
+            self.llm_summarizer.update_config(new_cfg)
+            for collector in self.collectors.values():
+                try:
+                    collector.update_config(new_cfg)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to update_config on collector %s: %s",
+                        collector.name,
+                        exc,
+                    )
+        return new_cfg
+
+    def pause_for(self, minutes: float = 30.0) -> dict[str, Any]:
+        """Pause all collection for ``minutes`` minutes."""
+        until = self.privacy.pause_for(minutes)
+        return {
+            "privacy_paused": True,
+            "paused_until": until.isoformat(),
+        }
+
+    def resume(self) -> dict[str, Any]:
+        """Immediately resume collection."""
+        self.privacy.resume()
+        return {
+            "privacy_paused": False,
+            "paused_until": None,
+        }
+
+    def sync_now(self, targets: list[str] | None = None) -> dict[str, Any]:
+        """Synchronously run syncable collectors and refresh today's daily Markdown memory."""
+        with self._lock:
+            if targets is None:
+                chosen = [
+                    name
+                    for name in _DEFAULT_SYNC_TARGETS
+                    if name in self.collectors
+                    and self.collectors[name].is_enabled(self.config)
+                ]
+            elif "all" in targets:
+                chosen = list(self.collectors.keys())
+            else:
+                chosen = [name for name in targets if name in self.collectors]
+
+        results: dict[str, Any] = {}
+        for name in chosen:
+            results[name] = self.collectors[name].sync_now()
+
+        memory_path = self.aggregator.write_daily_memory()
+        self._last_memory_write_ts = time.monotonic()
+
+        return {
+            "ok": True,
+            "targets": chosen,
+            "results": results,
+            "memory_path": str(memory_path),
+        }
+
+    def status(self) -> dict[str, Any]:
+        """Return live per-collector status, privacy pause state, DB stats, and auto-start flag."""
+        with self._lock:
+            collector_status = {
+                name: collector.status() for name, collector in self.collectors.items()
+            }
+            paused = self.privacy.is_paused()
+            until = self.privacy.paused_until()
+            auto_start = bool(self.config.server.auto_start)
+            llm_enabled = bool(self.config.llm.enabled)
+            maint_alive = (
+                self._maint_thread is not None and self._maint_thread.is_alive()
+            )
+            maint_error = self._last_maintenance_error
+
+        return {
+            "collectors": collector_status,
+            "privacy_paused": paused,
+            "paused_until": until.isoformat() if until is not None else None,
+            "db_stats": self.db.get_stats(),
+            "auto_start": auto_start,
+            "llm_enabled": llm_enabled,
+            "maintenance_running": maint_alive,
+            "maintenance_error": maint_error,
+        }
+
+    # ------------------------------------------------------------------
+    # Background maintenance thread
+    # ------------------------------------------------------------------
+    def _start_maintenance_loop(self) -> None:
+        if self._maint_thread is not None and self._maint_thread.is_alive():
+            return
+        self._maint_stop.clear()
+        self._maint_thread = threading.Thread(
+            target=self._maintenance_loop,
+            name="worktrace-maintenance",
+            daemon=True,
+        )
+        self._maint_thread.start()
+
+    def _stop_maintenance_loop(self) -> None:
+        self._maint_stop.set()
+        thread = self._maint_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        self._maint_thread = None
+
+    def _run_maintenance_step(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            retention_days = int(self.config.privacy.raw_retention_days)
+            llm_enabled = bool(self.config.llm.enabled)
+            llm_interval_sec = max(
+                60.0, float(self.config.llm.schedule_interval_min) * 60.0
+            )
+
+        # 1. Refresh today's daily Markdown memory every 5 minutes
+        if now - self._last_memory_write_ts >= 300.0:
+            self.aggregator.write_daily_memory()
+            self._last_memory_write_ts = now
+
+        # 2. Retention cleanup every 60 minutes
+        if retention_days > 0 and (now - self._last_cleanup_ts >= 3600.0):
+            self.db.cleanup_old_raw_data(retention_days)
+            self._last_cleanup_ts = now
+
+        # 3. Scheduled LLM work-card generation
+        if llm_enabled and (now - self._last_llm_ts >= llm_interval_sec):
+            self.llm_summarizer.generate_work_cards()
+            self._last_llm_ts = now
+
+        self._last_maintenance_error = None
+
+    def _maintenance_loop(self) -> None:
+        while not self._maint_stop.is_set():
+            try:
+                self._run_maintenance_step()
+            except Exception as exc:
+                self._last_maintenance_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Maintenance step error: %s", self._last_maintenance_error)
+            if self._maint_stop.wait(timeout=30.0):
+                break

@@ -1,0 +1,415 @@
+"""FastAPI REST backend, static Web Console, and mounted /mcp Streamable HTTP endpoint."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import Body, FastAPI, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from worktrace.collectors.manager import CollectorManager
+from worktrace.config import AppConfig, get_data_dir, load_config
+from worktrace.mcp_server import create_mcp_server
+from worktrace.privacy import PrivacyGuard
+from worktrace.storage.db import WorkTraceDB
+
+logger = logging.getLogger("worktrace.web")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE_NAME = "WorkTrace"
+
+
+def _local_today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
+    """Configure or remove the Windows HKCU Run entry for WorkTrace."""
+    if sys.platform != "win32":
+        return {"supported": False, "enabled": enabled}
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                python_exe = Path(sys.executable)
+                pythonw = python_exe.with_name("pythonw.exe")
+                exe = str(pythonw if pythonw.exists() else python_exe)
+                cmd = f'"{exe}" -m worktrace.main'
+                winreg.SetValueEx(key, _RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, _RUN_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return {"supported": True, "enabled": enabled, "ok": True}
+    except Exception as exc:
+        logger.warning("Failed to update Windows auto-start: %s", exc)
+        return {
+            "supported": True,
+            "enabled": enabled,
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+class PauseRequest(BaseModel):
+    minutes: float = Field(default=30.0, ge=0.1, le=1440.0)
+
+
+class SyncRequest(BaseModel):
+    targets: Optional[list[str]] = None
+
+
+class DateRequest(BaseModel):
+    date: Optional[str] = None
+
+
+class DeleteRangeRequest(BaseModel):
+    start_iso: str
+    end_iso: str
+    tables: Optional[list[str]] = None
+
+
+def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
+    host = cfg.server.host or "127.0.0.1"
+    port = int(cfg.server.port or 18765)
+    http_url = f"http://{host}:{port}/mcp"
+    python_exe = str(Path(sys.executable))
+
+    http_entry = {
+        "type": "http",
+        "url": http_url,
+    }
+    stdio_entry = {
+        "command": python_exe,
+        "args": ["-m", "worktrace.mcp_server"],
+        "env": {
+            "WORKTRACE_DATA_DIR": str(data_dir),
+        },
+    }
+    lark_mcp_entry = {
+        "command": "npx",
+        "args": [
+            "-y",
+            "@larksuiteoapi/lark-mcp",
+            "mcp",
+            "-a",
+            cfg.feishu_openapi.app_id or "<FEISHU_APP_ID>",
+            "-s",
+            cfg.feishu_openapi.app_secret or "<FEISHU_APP_SECRET>",
+        ],
+    }
+
+    return {
+        "http_url": http_url,
+        "stdio_command": f'"{python_exe}" -m worktrace.mcp_server',
+        "clients": {
+            "agy": {
+                "label": "Antigravity (agy)",
+                "streamable_http": {"mcpServers": {"worktrace": http_entry}},
+                "stdio": {"mcpServers": {"worktrace": stdio_entry}},
+            },
+            "codex": {
+                "label": "Codex",
+                "streamable_http": {"mcpServers": {"worktrace": http_entry}},
+                "stdio": {"mcpServers": {"worktrace": stdio_entry}},
+            },
+            "dsh": {
+                "label": "DSH",
+                "streamable_http": {"mcpServers": {"worktrace": http_entry}},
+                "stdio": {"mcpServers": {"worktrace": stdio_entry}},
+            },
+            "claude_desktop": {
+                "label": "Claude Desktop",
+                "streamable_http": {"mcpServers": {"worktrace": http_entry}},
+                "stdio": {"mcpServers": {"worktrace": stdio_entry}},
+            },
+        },
+        "lark_mcp": {
+            "package": "@larksuiteoapi/lark-mcp",
+            "description": "飞书官方 MCP 服务，可与 WorkTrace 联合接入同一客户端，用于实时查询云文档、多维表格、日历与发送消息。",
+            "config": {"mcpServers": {"lark-mcp": lark_mcp_entry}},
+        },
+    }
+
+
+def create_app(
+    data_dir: str | Path | None = None,
+    start_collectors: bool = False,
+) -> FastAPI:
+    """Create the WorkTrace FastAPI application with REST API, Web Console, and /mcp mount."""
+    resolved_dir = get_data_dir(data_dir)
+    config = load_config(resolved_dir)
+    db = WorkTraceDB(resolved_dir / "worktrace.db")
+    privacy = PrivacyGuard(config)
+    manager = CollectorManager(
+        config=config,
+        db=db,
+        privacy=privacy,
+        data_dir=resolved_dir,
+    )
+    mcp_srv = create_mcp_server(
+        db=db,
+        config=config,
+        status_provider=manager.status,
+    )
+    mcp_app = mcp_srv.streamable_http_app(streamable_http_path="/")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if start_collectors:
+            manager.start_all()
+        try:
+            if hasattr(mcp_srv, "session_manager"):
+                async with mcp_srv.session_manager.run():
+                    yield
+            else:
+                yield
+        finally:
+            if start_collectors:
+                manager.stop_all()
+            db.close()
+
+    app = FastAPI(
+        title="WorkTrace",
+        version="0.1.0",
+        description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
+        lifespan=lifespan,
+    )
+
+    app.state.data_dir = resolved_dir
+    app.state.config = config
+    app.state.db = db
+    app.state.privacy = privacy
+    app.state.manager = manager
+    app.state.aggregator = manager.aggregator
+    app.state.llm_summarizer = manager.llm_summarizer
+    app.state.mcp_server = mcp_srv
+
+    app.mount("/mcp", mcp_app)
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def serve_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/status")
+    def get_status() -> dict[str, Any]:
+        payload = manager.status()
+        payload["data_dir"] = str(resolved_dir)
+        payload["server"] = {
+            "host": manager.config.server.host,
+            "port": manager.config.server.port,
+        }
+        return payload
+
+    @app.get("/api/dashboard")
+    def get_dashboard(date: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        target = (date or "").strip()[:10] or _local_today()
+        summary = manager.aggregator.get_work_summary(
+            target, target, include_raw_details=False
+        )
+        cards = db.query_work_cards(start_date=target, end_date=target, limit=50)
+        return {
+            "date": target,
+            "summary": summary,
+            "work_cards": cards,
+            "status": manager.status(),
+        }
+
+    @app.get("/api/timeline")
+    def get_timeline(
+        date: Optional[str] = Query(default=None),
+        granularity: str = Query(default="session"),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        target = (date or "").strip()[:10] or _local_today()
+        items = manager.aggregator.get_timeline(
+            target, granularity=granularity, limit=limit
+        )
+        return {
+            "date": target,
+            "granularity": granularity,
+            "count": len(items),
+            "items": items,
+        }
+
+    @app.get("/api/search")
+    def search_records(
+        q: str = Query(default=""),
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        sources: Optional[str] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        source_list: list[str] | None = None
+        if sources:
+            parsed = [s.strip() for s in sources.split(",") if s.strip()]
+            source_list = parsed or None
+        results = (
+            db.search(
+                query=q,
+                start_date=start_date or None,
+                end_date=end_date or None,
+                sources=source_list,
+                limit=limit,
+            )
+            if q.strip()
+            else []
+        )
+        return {"query": q, "count": len(results), "results": results}
+
+    @app.get("/api/ai-sessions")
+    def get_ai_sessions(
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        tool: Optional[str] = Query(default=None),
+        q: Optional[str] = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        sessions = db.query_ai_sessions(
+            start_date=start_date or None,
+            end_date=end_date or None,
+            tool=tool or None,
+            query=q or None,
+            limit=limit,
+            include_turns=True,
+        )
+        return {"count": len(sessions), "sessions": sessions}
+
+    @app.get("/api/im-records")
+    def get_im_records(
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        platform: Optional[str] = Query(default=None),
+        category: Optional[str] = Query(default=None),
+        q: Optional[str] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        records = db.query_im_activities(
+            start_date=start_date or None,
+            end_date=end_date or None,
+            platform=platform or None,
+            category=category or None,
+            query=q or None,
+            limit=limit,
+        )
+        return {"count": len(records), "records": records}
+
+    @app.get("/api/git-files")
+    def get_git_files(
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        event_type: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        events = db.query_git_and_file_events(
+            start_date=start_date or None,
+            end_date=end_date or None,
+            event_type=event_type or None,
+            limit=limit,
+        )
+        return {"count": len(events), "events": events}
+
+    @app.get("/api/report")
+    def get_report(
+        report_type: str = Query(default="daily"),
+        date: Optional[str] = Query(default=None),
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        style: str = Query(default="concise"),
+    ) -> dict[str, Any]:
+        return manager.aggregator.generate_report_context(
+            report_type=report_type,
+            date=date or None,
+            start_date=start_date or None,
+            end_date=end_date or None,
+            style=style,
+        )
+
+    @app.get("/api/config")
+    def get_config() -> dict[str, Any]:
+        return manager.config.model_dump()
+
+    @app.put("/api/config")
+    def update_config(new_cfg: AppConfig) -> dict[str, Any]:
+        prev_autostart = bool(manager.config.server.auto_start)
+        updated = manager.update_config(new_cfg)
+        app.state.config = updated
+        autostart_result: dict[str, Any] = {
+            "changed": prev_autostart != bool(updated.server.auto_start),
+            "enabled": bool(updated.server.auto_start),
+        }
+        if prev_autostart != bool(updated.server.auto_start):
+            autostart_result.update(
+                _apply_windows_autostart(bool(updated.server.auto_start))
+            )
+        return {
+            "ok": True,
+            "config": updated.model_dump(),
+            "autostart": autostart_result,
+        }
+
+    @app.post("/api/control/pause")
+    def control_pause(req: PauseRequest = Body(default_factory=PauseRequest)) -> dict[str, Any]:
+        return manager.pause_for(req.minutes)
+
+    @app.post("/api/control/resume")
+    def control_resume() -> dict[str, Any]:
+        return manager.resume()
+
+    @app.post("/api/control/sync")
+    def control_sync(req: Optional[SyncRequest] = Body(default=None)) -> dict[str, Any]:
+        return manager.sync_now(targets=req.targets if req is not None else None)
+
+    @app.post("/api/llm/test")
+    def test_llm() -> dict[str, Any]:
+        return manager.llm_summarizer.test_connection()
+
+    @app.post("/api/llm/generate-cards")
+    def generate_llm_cards(
+        req: Optional[DateRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        return manager.llm_summarizer.generate_work_cards(
+            date=req.date if req is not None else None
+        )
+
+    @app.post("/api/memory/write")
+    def write_memory(req: Optional[DateRequest] = Body(default=None)) -> dict[str, Any]:
+        path = manager.aggregator.write_daily_memory(
+            date=req.date if req is not None else None
+        )
+        return {"ok": True, "memory_path": str(path)}
+
+    @app.post("/api/data/delete-range")
+    def delete_data_range(req: DeleteRangeRequest) -> dict[str, Any]:
+        deleted = db.delete_range(
+            start_iso=req.start_iso,
+            end_iso=req.end_iso,
+            tables=req.tables,
+        )
+        return {"ok": True, "deleted": deleted}
+
+    @app.post("/api/data/cleanup")
+    def cleanup_old_data() -> dict[str, Any]:
+        days = int(manager.config.privacy.raw_retention_days)
+        deleted = db.cleanup_old_raw_data(days)
+        return {"ok": True, "retention_days": days, "deleted": deleted}
+
+    @app.get("/api/mcp-snippets")
+    def get_mcp_snippets() -> dict[str, Any]:
+        return _build_mcp_snippets(manager.config, resolved_dir)
+
+    return app

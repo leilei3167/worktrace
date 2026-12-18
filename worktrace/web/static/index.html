@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WorkTrace · 本地工作轨迹与 AI 日报控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">WT</div>
+        <div class="brand-text">
+          <div class="brand-title">WorkTrace</div>
+          <div class="brand-sub">本地工作记忆 &amp; MCP</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-tab="dashboard">
+          <span class="nav-icon">📊</span><span>工作总览</span>
+        </button>
+        <button class="nav-item" data-tab="timeline">
+          <span class="nav-icon">🕒</span><span>时间线与检索</span>
+        </button>
+        <button class="nav-item" data-tab="ai-sessions">
+          <span class="nav-icon">🤖</span><span>AI 对话记录</span>
+        </button>
+        <button class="nav-item" data-tab="im-records">
+          <span class="nav-icon">💬</span><span>飞书与邮件</span>
+        </button>
+        <button class="nav-item" data-tab="report">
+          <span class="nav-icon">📝</span><span>日报 / 周报预览</span>
+        </button>
+        <button class="nav-item" data-tab="config">
+          <span class="nav-icon">⚙️</span><span>配置中心与 MCP</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="privacy-pill" id="sidebar-privacy-pill">
+          <span class="dot" id="privacy-dot"></span>
+          <span id="privacy-label">采集中</span>
+        </div>
+        <div class="db-mini" id="sidebar-db-mini">数据库: --</div>
+        <button class="btn btn-ghost btn-sm" id="theme-toggle-btn" title="切换深色/浅色主题">
+          🌓 切换主题
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-content">
+      <!-- Top Quick Action Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">工作总览</h1>
+          <span class="status-chip" id="topbar-status-chip">就绪</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-privacy-30">🛡️ 隐私模式 30 分钟</button>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-pause">⏸️ 暂停采集</button>
+          <button class="btn btn-secondary btn-sm" id="btn-sync-now">🔄 立即同步</button>
+          <button class="btn btn-primary btn-sm" id="btn-gen-cards">✨ 生成今日工作卡片</button>
+        </div>
+      </header>
+
+      <!-- Toast Container -->
+      <div id="toast-container" class="toast-container"></div>
+
+      <!-- TAB 1: Dashboard -->
+      <section class="tab-panel active" id="tab-dashboard">
+        <div class="toolbar-row">
+          <label class="inline-field">
+            <span>日期</span>
+            <input type="date" id="dash-date" />
+          </label>
+          <button class="btn btn-secondary btn-sm" id="btn-dash-refresh">刷新</button>
+        </div>
+
+        <div class="metrics-grid" id="dash-metrics">
+          <div class="metric-card">
+            <div class="metric-label">今日活跃时长</div>
+            <div class="metric-value" id="m-active">--</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">AFK 离开时长</div>
+            <div class="metric-value" id="m-afk">--</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">AI 对话会话</div>
+            <div class="metric-value" id="m-ai">--</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">飞书 / 邮件记录</div>
+            <div class="metric-value" id="m-im">--</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Git 提交</div>
+            <div class="metric-value" id="m-git">--</div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>Top 应用耗时分布</h2>
+            </div>
+            <div class="card-body" id="dash-top-apps">
+              <div class="empty-state">暂无数据</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>工作事件卡片</h2>
+            </div>
+            <div class="card-body" id="dash-work-cards">
+              <div class="empty-state">暂无工作卡片，可点击右上角「生成今日工作卡片」</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>采集器健康状态</h2>
+          </div>
+          <div class="card-body">
+            <div class="health-grid" id="dash-collector-health"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Timeline & Search -->
+      <section class="tab-panel" id="tab-timeline">
+        <div class="card">
+          <div class="card-body">
+            <div class="filter-bar">
+              <input type="date" id="tl-date" />
+              <div class="segmented" id="tl-granularity">
+                <button class="seg-btn active" data-val="session">合并会话</button>
+                <button class="seg-btn" data-val="raw">原始明细</button>
+              </div>
+              <input type="text" id="search-query" class="flex-1" placeholder="输入关键词进行全文检索（支持中文，如：日报、飞书、WorkTrace）..." />
+              <button class="btn btn-primary btn-sm" id="btn-search">🔍 检索</button>
+              <button class="btn btn-ghost btn-sm" id="btn-clear-search">重置时间线</button>
+            </div>
+            <div class="chip-row" id="search-sources">
+              <span class="chip-label">来源过滤：</span>
+              <label class="chip-check"><input type="checkbox" value="ocr" /> 屏幕OCR</label>
+              <label class="chip-check"><input type="checkbox" value="input" /> 键盘输入</label>
+              <label class="chip-check"><input type="checkbox" value="clipboard" /> 剪贴板</label>
+              <label class="chip-check"><input type="checkbox" value="ai" /> AI对话</label>
+              <label class="chip-check"><input type="checkbox" value="im" /> 飞书/邮件</label>
+              <label class="chip-check"><input type="checkbox" value="git" /> Git/文件</label>
+              <label class="chip-check"><input type="checkbox" value="card" /> 工作卡片</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 id="tl-panel-title">工作时间线</h2>
+            <span class="muted" id="tl-count">0 条</span>
+          </div>
+          <div class="card-body" id="tl-list">
+            <div class="empty-state">加载中...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: AI Sessions -->
+      <section class="tab-panel" id="tab-ai-sessions">
+        <div class="card">
+          <div class="card-body">
+            <div class="filter-bar">
+              <select id="ai-tool-filter">
+                <option value="">全部 AI 工具</option>
+                <option value="agy">Antigravity (agy)</option>
+                <option value="dsh">DSH (dsh)</option>
+                <option value="codex">Codex</option>
+                <option value="claude">Claude Code</option>
+              </select>
+              <input type="date" id="ai-start-date" title="开始日期" />
+              <input type="date" id="ai-end-date" title="结束日期" />
+              <input type="text" id="ai-query" class="flex-1" placeholder="搜索对话标题、工作区或内容..." />
+              <button class="btn btn-primary btn-sm" id="btn-ai-search">查询</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ai-sessions-list" class="stack-list">
+          <div class="empty-state">暂无 AI 对话记录</div>
+        </div>
+      </section>
+
+      <!-- TAB 4: IM & Mail -->
+      <section class="tab-panel" id="tab-im-records">
+        <div class="card">
+          <div class="card-body">
+            <div class="filter-bar">
+              <select id="im-platform-filter">
+                <option value="">全部平台</option>
+                <option value="feishu_local">飞书本地</option>
+                <option value="feishu_openapi">飞书 OpenAPI</option>
+                <option value="imap_mail">IMAP 邮箱</option>
+              </select>
+              <select id="im-category-filter">
+                <option value="">全部分类</option>
+                <option value="chat">单聊</option>
+                <option value="group_chat">群聊</option>
+                <option value="doc">文档</option>
+                <option value="mail">邮件</option>
+                <option value="meeting">会议</option>
+                <option value="task">任务</option>
+              </select>
+              <input type="date" id="im-start-date" />
+              <input type="date" id="im-end-date" />
+              <input type="text" id="im-query" class="flex-1" placeholder="搜索联系人、群名或摘要..." />
+              <button class="btn btn-primary btn-sm" id="btn-im-search">查询</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="im-records-list" class="stack-list">
+          <div class="empty-state">暂无飞书或邮件记录</div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Report Preview -->
+      <section class="tab-panel" id="tab-report">
+        <div class="card">
+          <div class="card-body">
+            <div class="filter-bar">
+              <div class="segmented" id="rep-type">
+                <button class="seg-btn active" data-val="daily">日报</button>
+                <button class="seg-btn" data-val="weekly">周报</button>
+              </div>
+              <input type="date" id="rep-date" />
+              <select id="rep-style">
+                <option value="concise">精简模式</option>
+                <option value="detailed">详细模式</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" id="btn-rep-generate">生成草稿</button>
+              <div class="flex-1"></div>
+              <button class="btn btn-secondary btn-sm" id="btn-rep-write-memory">💾 写入每日记忆 Markdown</button>
+              <button class="btn btn-primary btn-sm" id="btn-rep-copy">📋 一键复制</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-header"><h2>Markdown 草稿（可编辑）</h2></div>
+            <div class="card-body">
+              <textarea id="rep-markdown" class="code-textarea" rows="20"></textarea>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header"><h2>格式化预览</h2></div>
+            <div class="card-body">
+              <div id="rep-preview" class="markdown-preview"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Config Center & MCP -->
+      <section class="tab-panel" id="tab-config">
+        <div class="toolbar-row">
+          <span class="muted">修改配置后点击保存即可热重载生效，无需重启服务。</span>
+          <div class="flex-1"></div>
+          <button class="btn btn-primary" id="btn-save-config">💾 保存配置并热重载</button>
+        </div>
+
+        <div class="config-grid">
+          <!-- Collectors -->
+          <div class="card">
+            <div class="card-header"><h2>采集器开关与采样参数</h2></div>
+            <div class="card-body form-stack" id="cfg-collectors-panel">
+              <div class="toggle-grid">
+                <label class="switch-row"><input type="checkbox" id="cfg-col-window" /> <span>窗口切换与 AFK 检测</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-uia" /> <span>UIA 窗口语义树</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-ocr" /> <span>内存截屏 OCR（不落盘）</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-kbd" /> <span>键盘输入缓冲</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-clip" /> <span>剪贴板监听</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-local" /> <span>飞书桌面端 UIA</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-api" /> <span>飞书 OpenAPI 同步</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-imap" /> <span>IMAP 邮箱同步</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-git" /> <span>Git 提交记录</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-files" /> <span>工作区文件变更</span></label>
+                <label class="switch-row"><input type="checkbox" id="cfg-col-ai" /> <span>AI Agent 对话采集</span></label>
+              </div>
+
+              <div class="sub-box">
+                <div class="sub-title">AI Agent 子项开关</div>
+                <div class="chip-row">
+                  <label class="chip-check"><input type="checkbox" id="cfg-ai-agy" /> Antigravity (agy)</label>
+                  <label class="chip-check"><input type="checkbox" id="cfg-ai-dsh" /> DSH</label>
+                  <label class="chip-check"><input type="checkbox" id="cfg-ai-codex" /> Codex</label>
+                  <label class="chip-check"><input type="checkbox" id="cfg-ai-claude" /> Claude Code</label>
+                </div>
+              </div>
+
+              <div class="field-grid-3">
+                <label class="field"><span>窗口轮询 (秒)</span><input type="number" step="0.5" min="0.5" id="cfg-win-poll" /></label>
+                <label class="field"><span>AFK 判定 (秒)</span><input type="number" min="10" id="cfg-win-afk" /></label>
+                <label class="field"><span>OCR 轮询 (秒)</span><input type="number" step="1" min="2" id="cfg-ocr-poll" /></label>
+                <label class="field"><span>输入停顿归档 (秒)</span><input type="number" step="0.5" min="1" id="cfg-kbd-idle" /></label>
+                <label class="field"><span>AI 日志轮询 (秒)</span><input type="number" min="5" id="cfg-ai-poll" /></label>
+                <label class="field"><span>Git 轮询 (分钟)</span><input type="number" min="1" id="cfg-git-poll" /></label>
+              </div>
+
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-auto-start" />
+                <span>Windows 开机自动启动 WorkTrace（写入当前用户启动项）</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Privacy & Data Cleanup -->
+          <div class="card">
+            <div class="card-header"><h2>隐私规则与数据清理</h2></div>
+            <div class="card-body form-stack">
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-priv-pwd-guard" />
+                <span>密码框硬熔断（检测到密码输入框立即跳过键盘与截屏采集）</span>
+              </label>
+              <label class="field">
+                <span>原始数据保留天数（超期自动清理）</span>
+                <input type="number" min="1" max="3650" id="cfg-priv-retention" />
+              </label>
+              <label class="field">
+                <span>进程黑名单（每行一个，如 1password.exe）</span>
+                <textarea id="cfg-priv-procs" rows="3"></textarea>
+              </label>
+              <label class="field">
+                <span>窗口标题关键词黑名单（每行一个）</span>
+                <textarea id="cfg-priv-titles" rows="3"></textarea>
+              </label>
+              <label class="field">
+                <span>域名黑名单（每行一个）</span>
+                <textarea id="cfg-priv-domains" rows="2"></textarea>
+              </label>
+              <label class="field">
+                <span>自定义正则脱敏规则（JSON 数组，含 name/pattern/replacement/enabled）</span>
+                <textarea id="cfg-priv-redaction" rows="3" class="code-font"></textarea>
+              </label>
+
+              <div class="danger-zone">
+                <div class="sub-title">按时间段清除历史数据</div>
+                <div class="field-grid-2">
+                  <label class="field"><span>开始时间</span><input type="datetime-local" id="del-start" /></label>
+                  <label class="field"><span>结束时间</span><input type="datetime-local" id="del-end" /></label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-danger btn-sm" id="btn-delete-range">🗑️ 清除该时间段数据</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-cleanup-old">🧹 立即清理过期原始数据</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Watched Dirs & Custom AI Paths -->
+          <div class="card">
+            <div class="card-header"><h2>工作目录与 AI 日志路径</h2></div>
+            <div class="card-body form-stack">
+              <label class="field">
+                <span>监听工作目录（每行一个本地 Git/代码目录路径）</span>
+                <textarea id="cfg-watched-dirs" rows="4" placeholder="C:\Users\me\projects\my-app"></textarea>
+              </label>
+              <label class="field">
+                <span>自定义 AI 对话日志路径（每行一个目录或文件）</span>
+                <textarea id="cfg-ai-custom-paths" rows="3"></textarea>
+              </label>
+            </div>
+          </div>
+
+          <!-- Feishu OpenAPI & IMAP -->
+          <div class="card">
+            <div class="card-header"><h2>飞书 OpenAPI 与 IMAP 邮箱</h2></div>
+            <div class="card-body form-stack">
+              <div class="field-grid-2">
+                <label class="field"><span>Feishu App ID</span><input type="text" id="cfg-fs-appid" /></label>
+                <label class="field"><span>Feishu App Secret</span><input type="password" id="cfg-fs-secret" /></label>
+              </div>
+              <label class="field"><span>User Access Token（可选）</span><input type="password" id="cfg-fs-token" /></label>
+              <div class="chip-row">
+                <label class="chip-check"><input type="checkbox" id="cfg-fs-chats" /> 同步飞书消息</label>
+                <label class="chip-check"><input type="checkbox" id="cfg-fs-mail" /> 同步飞书邮件</label>
+              </div>
+              <hr class="divider" />
+              <div class="field-grid-3">
+                <label class="field"><span>IMAP Host</span><input type="text" id="cfg-imap-host" placeholder="imap.example.com" /></label>
+                <label class="field"><span>Port</span><input type="number" id="cfg-imap-port" /></label>
+                <label class="field"><span>Mailbox</span><input type="text" id="cfg-imap-box" /></label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field"><span>IMAP 用户名</span><input type="text" id="cfg-imap-user" /></label>
+                <label class="field"><span>IMAP 密码 / 授权码</span><input type="password" id="cfg-imap-pass" /></label>
+              </div>
+              <label class="switch-row"><input type="checkbox" id="cfg-imap-ssl" /> <span>启用 SSL/TLS</span></label>
+            </div>
+          </div>
+
+          <!-- LLM Work Cards -->
+          <div class="card">
+            <div class="card-header"><h2>可选 LLM 工作卡片提炼（OpenAI 兼容）</h2></div>
+            <div class="card-body form-stack">
+              <label class="switch-row"><input type="checkbox" id="cfg-llm-enabled" /> <span>启用定时 LLM 工作事件卡片提炼</span></label>
+              <div class="field-grid-2">
+                <label class="field"><span>Base URL</span><input type="text" id="cfg-llm-url" placeholder="https://api.openai.com/v1" /></label>
+                <label class="field"><span>Model</span><input type="text" id="cfg-llm-model" placeholder="gpt-4o-mini" /></label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field"><span>API Key</span><input type="password" id="cfg-llm-key" /></label>
+                <label class="field"><span>定时周期 (分钟)</span><input type="number" min="5" id="cfg-llm-interval" /></label>
+              </div>
+              <label class="field">
+                <span>自定义 Prompt 补充要求（可选）</span>
+                <textarea id="cfg-llm-prompt" rows="2"></textarea>
+              </label>
+              <div class="btn-row">
+                <button class="btn btn-secondary btn-sm" id="btn-llm-test">🔌 测试连通性</button>
+                <button class="btn btn-secondary btn-sm" id="btn-llm-gen">✨ 立即生成今日卡片</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- MCP One-Click Copy Panel -->
+          <div class="card">
+            <div class="card-header"><h2>MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude）</h2></div>
+            <div class="card-body form-stack">
+              <div class="filter-bar">
+                <div class="segmented" id="mcp-mode-seg">
+                  <button class="seg-btn active" data-val="streamable_http">Streamable HTTP（推荐）</button>
+                  <button class="seg-btn" data-val="stdio">stdio 本地进程</button>
+                </div>
+                <select id="mcp-client-select">
+                  <option value="agy">Antigravity (agy)</option>
+                  <option value="codex">Codex</option>
+                  <option value="dsh">DSH</option>
+                  <option value="claude_desktop">Claude Desktop</option>
+                </select>
+                <button class="btn btn-primary btn-sm" id="btn-copy-mcp">📋 复制配置 JSON</button>
+              </div>
+              <pre class="code-block" id="mcp-snippet-pre">加载中...</pre>
+
+              <div class="sub-box">
+                <div class="sub-title">联合接入飞书官方 MCP（@larksuiteoapi/lark-mcp）</div>
+                <p class="muted small-text" id="lark-mcp-desc"></p>
+                <pre class="code-block" id="lark-mcp-pre"></pre>
+                <button class="btn btn-secondary btn-sm" id="btn-copy-lark-mcp">📋 复制飞书 MCP 配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
