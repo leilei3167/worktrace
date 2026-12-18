@@ -1,0 +1,841 @@
+"""Local work aggregator, report context builder, and daily Markdown memory writer."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import date as date_cls
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+from worktrace.config import get_data_dir
+from worktrace.storage.db import WorkTraceDB
+
+
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _local_today() -> str:
+    return _local_now().date().isoformat()
+
+
+def _parse_iso_dt(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_local_now().tzinfo)
+        return dt.astimezone()
+    except ValueError:
+        return None
+
+
+def _extract_domain(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    try:
+        parsed = urlparse(raw)
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _truncate(text: str, max_len: int = 240) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(0, max_len - 1)].rstrip() + "…"
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    if minutes > 0:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    return f"{secs}s"
+
+
+def _event_duration_sec(ev: dict[str, Any]) -> float:
+    dur = float(ev.get("duration_sec") or 0.0)
+    if dur > 0:
+        return dur
+    s = _parse_iso_dt(str(ev.get("started_at") or ""))
+    e = _parse_iso_dt(str(ev.get("ended_at") or ""))
+    if s and e and e >= s:
+        return (e - s).total_seconds()
+    return 0.0
+
+
+def _safe_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+class WorkAggregator:
+    """Aggregates raw WorkTrace SQLite records into structured summaries, reports, timelines, and memories."""
+
+    def __init__(self, db: WorkTraceDB, data_dir: Path | None = None) -> None:
+        self.db = db
+        self.data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+
+    # ------------------------------------------------------------------
+    # Core aggregation
+    # ------------------------------------------------------------------
+    def get_work_summary(
+        self,
+        start_date: str,
+        end_date: str,
+        include_raw_details: bool = False,
+    ) -> dict[str, Any]:
+        """Aggregate all activity tables across ``[start_date, end_date]``."""
+        start = (start_date or "").strip() or _local_today()
+        end = (end_date or "").strip() or start
+
+        # 1. Window events (active vs AFK, top apps, top domains/URLs, top projects)
+        window_events = self.db.query_window_events(
+            start_date=start, end_date=end, include_afk=True, limit=5000
+        )
+        active_sec = 0.0
+        afk_sec = 0.0
+        app_durations: dict[tuple[str, str], float] = defaultdict(float)
+        domain_stats: dict[str, dict[str, Any]] = {}
+        url_stats: dict[str, dict[str, Any]] = {}
+        project_durations: dict[str, float] = defaultdict(float)
+
+        for ev in window_events:
+            dur = _event_duration_sec(ev)
+            is_afk = bool(ev.get("is_afk"))
+            if is_afk:
+                afk_sec += dur
+                continue
+
+            active_sec += dur
+            proc = str(ev.get("process_name") or "").strip()
+            app = str(ev.get("app_name") or proc or "unknown").strip()
+            app_durations[(app, proc)] += dur
+
+            proj = str(ev.get("project_hint") or "").strip()
+            if proj:
+                project_durations[proj] += dur
+
+            raw_url = str(ev.get("url") or "").strip()
+            if raw_url:
+                domain = _extract_domain(raw_url)
+                if domain:
+                    d_entry = domain_stats.setdefault(
+                        domain, {"domain": domain, "duration_sec": 0.0, "visit_count": 0}
+                    )
+                    d_entry["duration_sec"] += dur
+                    d_entry["visit_count"] += 1
+
+                u_key = raw_url[:200]
+                u_entry = url_stats.setdefault(
+                    u_key,
+                    {
+                        "url": u_key,
+                        "domain": domain,
+                        "title": _truncate(str(ev.get("window_title") or ""), 80),
+                        "duration_sec": 0.0,
+                        "visit_count": 0,
+                    },
+                )
+                u_entry["duration_sec"] += dur
+                u_entry["visit_count"] += 1
+
+        top_apps = [
+            {
+                "app_name": app,
+                "process_name": proc,
+                "duration_sec": round(dur, 1),
+                "pct": round((dur / active_sec * 100.0), 1) if active_sec > 0 else 0.0,
+            }
+            for (app, proc), dur in sorted(
+                app_durations.items(), key=lambda x: x[1], reverse=True
+            )[:15]
+        ]
+
+        top_domains = [
+            {
+                "domain": item["domain"],
+                "duration_sec": round(item["duration_sec"], 1),
+                "visit_count": item["visit_count"],
+            }
+            for item in sorted(
+                domain_stats.values(), key=lambda x: x["duration_sec"], reverse=True
+            )[:15]
+        ]
+
+        top_urls = [
+            {
+                "url": item["url"],
+                "domain": item["domain"],
+                "title": item["title"],
+                "duration_sec": round(item["duration_sec"], 1),
+                "visit_count": item["visit_count"],
+            }
+            for item in sorted(
+                url_stats.values(), key=lambda x: x["duration_sec"], reverse=True
+            )[:15]
+        ]
+
+        top_projects = [
+            {"project": proj, "duration_sec": round(dur, 1)}
+            for proj, dur in sorted(
+                project_durations.items(), key=lambda x: x[1], reverse=True
+            )[:15]
+        ]
+
+        # 2. Work cards
+        raw_cards = self.db.query_work_cards(start_date=start, end_date=end, limit=100)
+        work_cards = [
+            {
+                "id": c.get("id"),
+                "date": c.get("date", ""),
+                "start_time": c.get("start_time", ""),
+                "end_time": c.get("end_time", ""),
+                "title": c.get("title", ""),
+                "category": c.get("category", ""),
+                "project": c.get("project", ""),
+                "summary": c.get("summary", ""),
+                "key_outputs": _safe_json_list(c.get("key_outputs_json")),
+                "source_refs": _safe_json_list(c.get("source_refs_json")),
+                "generated_by": c.get("generated_by", "rule"),
+            }
+            for c in raw_cards
+        ]
+
+        # 3. AI sessions (bounded previews)
+        raw_ai = self.db.query_ai_sessions(
+            start_date=start, end_date=end, limit=30, include_turns=True
+        )
+        ai_sessions = []
+        for sess in raw_ai:
+            turns = sess.get("turns") or []
+            prompts_preview = [
+                _truncate(str(t.get("user_prompt") or ""), 200)
+                for t in turns
+                if (t.get("user_prompt") or "").strip()
+            ][:5]
+            last_reply = ""
+            for t in reversed(turns):
+                reply = str(t.get("assistant_reply") or "").strip()
+                if reply:
+                    last_reply = _truncate(reply, 280)
+                    break
+            ai_sessions.append(
+                {
+                    "id": sess.get("id"),
+                    "tool": sess.get("tool", ""),
+                    "title": sess.get("title", ""),
+                    "workspace_path": sess.get("workspace_path", ""),
+                    "started_at": sess.get("started_at", ""),
+                    "updated_at": sess.get("updated_at", ""),
+                    "turn_count": sess.get("turn_count", len(turns)),
+                    "user_prompts_preview": prompts_preview,
+                    "assistant_reply_preview": last_reply,
+                }
+            )
+
+        # 4. IM & Mail activities grouped by platform & category
+        raw_im = self.db.query_im_activities(start_date=start, end_date=end, limit=200)
+        im_grouped: dict[str, dict[str, Any]] = {}
+        for item in raw_im:
+            platform = str(item.get("platform") or "other")
+            category = str(item.get("category") or "chat")
+            plat_bucket = im_grouped.setdefault(
+                platform, {"total": 0, "by_category": {}}
+            )
+            plat_bucket["total"] += 1
+            cat_bucket = plat_bucket["by_category"].setdefault(
+                category, {"count": 0, "items": []}
+            )
+            cat_bucket["count"] += 1
+            if len(cat_bucket["items"]) < 15:
+                cat_bucket["items"].append(
+                    {
+                        "timestamp": item.get("timestamp", ""),
+                        "peer_or_channel": item.get("peer_or_channel", ""),
+                        "summary_text": _truncate(str(item.get("summary_text") or ""), 200),
+                        "direction": item.get("direction", "mixed"),
+                    }
+                )
+
+        # 5. Git commits & modified workspace files
+        raw_git_files = self.db.query_git_and_file_events(
+            start_date=start, end_date=end, limit=500
+        )
+        git_commits: list[dict[str, Any]] = []
+        file_counts: dict[tuple[str, str], dict[str, Any]] = {}
+        for ev in raw_git_files:
+            ev_type = str(ev.get("event_type") or "")
+            if ev_type == "git_commit":
+                git_commits.append(
+                    {
+                        "timestamp": ev.get("timestamp", ""),
+                        "repo": ev.get("repo_or_root", ""),
+                        "branch": ev.get("branch", ""),
+                        "commit_hash": ev.get("commit_hash", ""),
+                        "author": ev.get("author", ""),
+                        "message": ev.get("title_or_path", ""),
+                        "detail": _truncate(str(ev.get("detail") or ""), 200),
+                    }
+                )
+            else:
+                root = str(ev.get("repo_or_root") or "")
+                path = str(ev.get("title_or_path") or "")
+                key = (root, path)
+                entry = file_counts.setdefault(
+                    key,
+                    {
+                        "repo_or_root": root,
+                        "path": path,
+                        "event_count": 0,
+                        "last_event_type": ev_type,
+                        "last_timestamp": ev.get("timestamp", ""),
+                    },
+                )
+                entry["event_count"] += 1
+                if str(ev.get("timestamp") or "") > entry["last_timestamp"]:
+                    entry["last_timestamp"] = ev.get("timestamp", "")
+                    entry["last_event_type"] = ev_type
+
+        top_modified_files = sorted(
+            file_counts.values(), key=lambda x: x["event_count"], reverse=True
+        )[:25]
+
+        summary: dict[str, Any] = {
+            "start_date": start,
+            "end_date": end,
+            "total_active_sec": round(active_sec, 1),
+            "total_afk_sec": round(afk_sec, 1),
+            "total_active_formatted": _format_duration(active_sec),
+            "total_afk_formatted": _format_duration(afk_sec),
+            "top_apps": top_apps,
+            "top_domains": top_domains,
+            "top_urls": top_urls,
+            "top_projects": top_projects,
+            "work_cards": work_cards,
+            "ai_sessions": ai_sessions,
+            "im_activities": {
+                "total": len(raw_im),
+                "by_platform": im_grouped,
+            },
+            "git_commits": git_commits[:50],
+            "top_modified_files": top_modified_files,
+        }
+
+        if include_raw_details:
+            summary["raw_details"] = self._collect_raw_details(start, end)
+
+        return summary
+
+    def _collect_raw_details(self, start: str, end: str) -> dict[str, Any]:
+        # Deduplicated OCR/UIA snippets
+        ocr_rows = self.db.query_ocr_records(start_date=start, end_date=end, limit=120)
+        seen_ocr: set[str] = set()
+        ocr_snippets: list[dict[str, Any]] = []
+        for row in ocr_rows:
+            snippet = _truncate(str(row.get("ocr_text") or ""), 240)
+            if not snippet or snippet in seen_ocr:
+                continue
+            seen_ocr.add(snippet)
+            ocr_snippets.append(
+                {
+                    "captured_at": row.get("captured_at", ""),
+                    "process_name": row.get("process_name", ""),
+                    "window_title": row.get("window_title", ""),
+                    "capture_method": row.get("capture_method", ""),
+                    "text": snippet,
+                }
+            )
+            if len(ocr_snippets) >= 20:
+                break
+
+        input_rows = self.db.query_input_buffers(start_date=start, end_date=end, limit=60)
+        input_buffers = [
+            {
+                "started_at": row.get("started_at", ""),
+                "process_name": row.get("process_name", ""),
+                "window_title": row.get("window_title", ""),
+                "text": _truncate(str(row.get("text_content") or ""), 200),
+            }
+            for row in input_rows[:20]
+            if (row.get("text_content") or "").strip()
+        ]
+
+        clip_rows = self.db.query_clipboard_events(start_date=start, end_date=end, limit=60)
+        seen_clip: set[str] = set()
+        clipboard_items: list[dict[str, Any]] = []
+        for row in clip_rows:
+            content = _truncate(str(row.get("content") or ""), 200)
+            if not content or content in seen_clip:
+                continue
+            seen_clip.add(content)
+            clipboard_items.append(
+                {
+                    "captured_at": row.get("captured_at", ""),
+                    "process_name": row.get("process_name", ""),
+                    "window_title": row.get("window_title", ""),
+                    "content": content,
+                }
+            )
+            if len(clipboard_items) >= 20:
+                break
+
+        return {
+            "ocr_snippets": ocr_snippets,
+            "input_buffers": input_buffers,
+            "clipboard_items": clipboard_items,
+        }
+
+    # ------------------------------------------------------------------
+    # Report rendering & context
+    # ------------------------------------------------------------------
+    def _resolve_report_range(
+        self,
+        report_type: str = "daily",
+        date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> tuple[str, str]:
+        s = (start_date or "").strip()
+        e = (end_date or "").strip()
+        d_str = (date or "").strip()
+
+        if s and e:
+            return s, e
+
+        if report_type == "weekly":
+            if d_str:
+                ref = date_cls.fromisoformat(d_str[:10])
+                monday = ref - timedelta(days=ref.weekday())
+                sunday = monday + timedelta(days=6)
+                return monday.isoformat(), sunday.isoformat()
+            if s and not e:
+                start_d = date_cls.fromisoformat(s[:10])
+                return start_d.isoformat(), (start_d + timedelta(days=6)).isoformat()
+            if e and not s:
+                end_d = date_cls.fromisoformat(e[:10])
+                return (end_d - timedelta(days=6)).isoformat(), end_d.isoformat()
+            ref = _local_now().date()
+            monday = ref - timedelta(days=ref.weekday())
+            sunday = monday + timedelta(days=6)
+            return monday.isoformat(), sunday.isoformat()
+
+        # Daily
+        target = d_str[:10] if d_str else (s[:10] if s else _local_today())
+        return target, target
+
+    def render_markdown_report(
+        self,
+        summary: dict[str, Any],
+        report_type: str = "daily",
+        style: str = "concise",
+    ) -> str:
+        """Render a ready-to-copy Chinese Markdown daily or weekly report."""
+        start = summary.get("start_date", "")
+        end = summary.get("end_date", "")
+        detailed = style == "detailed"
+
+        if report_type == "weekly":
+            header = f"# 周报 ({start} ~ {end})"
+        else:
+            header = f"# 日报 ({start})"
+
+        lines: list[str] = [
+            header,
+            "",
+            f"- 活跃时长：**{summary.get('total_active_formatted', '0s')}** | 离开/空闲：**{summary.get('total_afk_formatted', '0s')}**",
+        ]
+
+        top_projects = summary.get("top_projects") or []
+        if top_projects:
+            proj_str = "、".join(
+                f"{p['project']} ({_format_duration(p['duration_sec'])})"
+                for p in top_projects[:5]
+            )
+            lines.append(f"- 涉及项目：{proj_str}")
+        lines.append("")
+
+        # 1. 核心产出 / 代码与研发
+        lines.append("## 核心产出 / 代码与研发")
+        commits = summary.get("git_commits") or []
+        files = summary.get("top_modified_files") or []
+        if commits:
+            limit_c = 15 if detailed else 8
+            for c in commits[:limit_c]:
+                short_hash = str(c.get("commit_hash") or "")[:7]
+                repo = Path(str(c.get("repo") or "")).name or str(c.get("repo") or "")
+                branch = c.get("branch") or ""
+                prefix = f"[{repo}" + (f"/{branch}]" if branch else "]")
+                lines.append(f"- `{short_hash}` {prefix} {c.get('message', '')}")
+        if files:
+            limit_f = 10 if detailed else 5
+            file_items = ", ".join(
+                f"`{Path(f['path']).name or f['path']}` ({f['event_count']}次)"
+                for f in files[:limit_f]
+            )
+            lines.append(f"- 高频改动文件：{file_items}")
+        if not commits and not files:
+            lines.append("- 暂无 Git 提交或文件变更记录")
+        lines.append("")
+
+        # 2. AI 协作任务
+        lines.append("## AI 协作任务")
+        ai_sessions = summary.get("ai_sessions") or []
+        if ai_sessions:
+            limit_ai = 12 if detailed else 6
+            for sess in ai_sessions[:limit_ai]:
+                tool = sess.get("tool") or "ai"
+                title = sess.get("title") or "(未命名会话)"
+                turns = sess.get("turn_count", 0)
+                ws = Path(str(sess.get("workspace_path") or "")).name
+                ws_tag = f" `{ws}`" if ws else ""
+                lines.append(f"- **[{tool}]** {title}{ws_tag}（{turns} 轮）")
+                prompts = sess.get("user_prompts_preview") or []
+                if prompts:
+                    lines.append(f"  - 需求/提问：{_truncate(prompts[0], 140)}")
+                if detailed and sess.get("assistant_reply_preview"):
+                    lines.append(f"  - 结果摘要：{_truncate(sess['assistant_reply_preview'], 160)}")
+        else:
+            lines.append("- 暂无 AI 协作会话记录")
+        lines.append("")
+
+        # 3. 飞书沟通与邮件
+        lines.append("## 飞书沟通与邮件")
+        im_data = summary.get("im_activities") or {}
+        by_platform = im_data.get("by_platform") or {}
+        if by_platform:
+            for plat, pdata in by_platform.items():
+                by_cat = pdata.get("by_category") or {}
+                cat_summary = "、".join(f"{cat}:{cdata['count']}" for cat, cdata in by_cat.items())
+                lines.append(f"- **{plat}**（共 {pdata.get('total', 0)} 条：{cat_summary}）")
+                for cat, cdata in by_cat.items():
+                    for item in (cdata.get("items") or [])[: (5 if detailed else 3)]:
+                        peer = item.get("peer_or_channel") or cat
+                        txt = item.get("summary_text") or ""
+                        lines.append(f"  - [{cat}] {peer}: {txt}")
+        else:
+            lines.append("- 暂无 IM 或邮件记录")
+        lines.append("")
+
+        # 4. 应用与时间分布
+        lines.append("## 应用与时间分布")
+        top_apps = summary.get("top_apps") or []
+        if top_apps:
+            for app in top_apps[: (10 if detailed else 6)]:
+                lines.append(
+                    f"- {app['app_name']}：{_format_duration(app['duration_sec'])}（{app['pct']}%）"
+                )
+        else:
+            lines.append("- 暂无应用使用记录")
+
+        top_domains = summary.get("top_domains") or []
+        if top_domains:
+            dom_str = "、".join(
+                f"{d['domain']} ({_format_duration(d['duration_sec'])})"
+                for d in top_domains[: (8 if detailed else 5)]
+            )
+            lines.append(f"- 常访问域名：{dom_str}")
+        lines.append("")
+
+        # 5. 工作事件卡片
+        lines.append("## 工作事件卡片")
+        cards = summary.get("work_cards") or []
+        if cards:
+            for card in cards:
+                time_span = ""
+                if card.get("start_time") or card.get("end_time"):
+                    time_span = f"[{card.get('start_time', '')}~{card.get('end_time', '')}] "
+                proj_tag = f"（{card['project']}）" if card.get("project") else ""
+                lines.append(f"- {time_span}**{card.get('title', '未命名')}**{proj_tag}：{card.get('summary', '')}")
+                for out in (card.get("key_outputs") or [])[:4]:
+                    lines.append(f"  - {out}")
+        else:
+            lines.append("- 暂无工作事件卡片")
+
+        return "\n".join(lines).strip() + "\n"
+
+    def generate_report_context(
+        self,
+        report_type: str = "daily",
+        date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        style: str = "concise",
+    ) -> dict[str, Any]:
+        """Build complete report context + markdown_draft + formatting guidelines for AI Agents."""
+        rtype = (report_type or "daily").strip().lower()
+        if rtype not in ("daily", "weekly"):
+            rtype = "daily"
+        resolved_style = "detailed" if style == "detailed" else "concise"
+
+        s_date, e_date = self._resolve_report_range(
+            report_type=rtype,
+            date=date,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        summary = self.get_work_summary(
+            s_date, e_date, include_raw_details=(resolved_style == "detailed")
+        )
+        markdown_draft = self.render_markdown_report(
+            summary, report_type=rtype, style=resolved_style
+        )
+
+        return {
+            "report_type": rtype,
+            "style": resolved_style,
+            "start_date": s_date,
+            "end_date": e_date,
+            "summary": summary,
+            "markdown_draft": markdown_draft,
+            "formatting_guidelines": (
+                "请基于 summary 与 markdown_draft 中的真实记录整理最终报告；"
+                "按「核心产出/代码与研发、AI 协作任务、沟通与邮件、应用与时间分布、后续待办」组织；"
+                "严禁编造未记录的提交、会议或任务结果，时间统计保持与 summary 一致。"
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Chronological timeline
+    # ------------------------------------------------------------------
+    def get_timeline(
+        self,
+        date: str,
+        granularity: str = "session",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return chronological merged timeline for ``date``."""
+        target = (date or "").strip()[:10] or _local_today()
+        gran = "raw" if granularity == "raw" else "session"
+        items: list[dict[str, Any]] = []
+
+        # Window events
+        win_events = self.db.query_window_events(
+            start_date=target, end_date=target, include_afk=False, limit=500
+        )
+        for ev in win_events:
+            dur = _event_duration_sec(ev)
+            if gran == "session" and dur < 5.0:
+                continue
+            items.append(
+                {
+                    "timestamp": ev.get("started_at", ""),
+                    "source": "window",
+                    "title": f"{ev.get('app_name') or ev.get('process_name')} - {ev.get('window_title', '')}".strip(" -"),
+                    "detail": f"duration={_format_duration(dur)}"
+                    + (f", url={ev['url']}" if ev.get("url") else ""),
+                    "project": ev.get("project_hint", ""),
+                }
+            )
+
+        # AI sessions / turns
+        ai_sessions = self.db.query_ai_sessions(
+            start_date=target, end_date=target, limit=50, include_turns=True
+        )
+        for sess in ai_sessions:
+            turns = sess.get("turns") or []
+            if gran == "raw" and turns:
+                for t in turns:
+                    ts = t.get("timestamp") or sess.get("updated_at") or sess.get("started_at") or ""
+                    items.append(
+                        {
+                            "timestamp": ts,
+                            "source": "ai_turn",
+                            "title": f"[{sess.get('tool')}] {sess.get('title')}",
+                            "detail": _truncate(str(t.get("user_prompt") or ""), 180),
+                            "project": Path(str(sess.get("workspace_path") or "")).name,
+                        }
+                    )
+            else:
+                ts = sess.get("started_at") or sess.get("updated_at") or ""
+                items.append(
+                    {
+                        "timestamp": ts,
+                        "source": "ai_session",
+                        "title": f"[{sess.get('tool')}] {sess.get('title')}",
+                        "detail": f"{sess.get('turn_count', len(turns))} turns",
+                        "project": Path(str(sess.get("workspace_path") or "")).name,
+                    }
+                )
+
+        # IM activities
+        im_rows = self.db.query_im_activities(start_date=target, end_date=target, limit=200)
+        for im in im_rows:
+            items.append(
+                {
+                    "timestamp": im.get("timestamp", ""),
+                    "source": "im_activity",
+                    "title": f"[{im.get('platform')}/{im.get('category')}] {im.get('peer_or_channel', '')}".strip(),
+                    "detail": _truncate(str(im.get("summary_text") or ""), 180),
+                    "project": "",
+                }
+            )
+
+        # Git & file events
+        git_rows = self.db.query_git_and_file_events(
+            start_date=target, end_date=target, limit=300
+        )
+        for gf in git_rows:
+            items.append(
+                {
+                    "timestamp": gf.get("timestamp", ""),
+                    "source": gf.get("event_type", "git_file"),
+                    "title": gf.get("title_or_path", ""),
+                    "detail": _truncate(str(gf.get("detail") or gf.get("repo_or_root") or ""), 160),
+                    "project": Path(str(gf.get("repo_or_root") or "")).name,
+                }
+            )
+
+        # Work cards
+        cards = self.db.query_work_cards(start_date=target, end_date=target, limit=50)
+        for c in cards:
+            ts = f"{target}T{c['start_time']}" if c.get("start_time") else f"{target}T00:00:00"
+            items.append(
+                {
+                    "timestamp": ts,
+                    "source": "work_card",
+                    "title": c.get("title", ""),
+                    "detail": _truncate(str(c.get("summary") or ""), 180),
+                    "project": c.get("project", ""),
+                }
+            )
+
+        if gran == "raw":
+            for ocr in self.db.query_ocr_records(start_date=target, end_date=target, limit=100):
+                items.append(
+                    {
+                        "timestamp": ocr.get("captured_at", ""),
+                        "source": "screen_ocr",
+                        "title": f"{ocr.get('process_name')} - {ocr.get('window_title', '')}".strip(" -"),
+                        "detail": _truncate(str(ocr.get("ocr_text") or ""), 160),
+                        "project": "",
+                    }
+                )
+            for inp in self.db.query_input_buffers(start_date=target, end_date=target, limit=100):
+                items.append(
+                    {
+                        "timestamp": inp.get("started_at", ""),
+                        "source": "input_buffer",
+                        "title": f"{inp.get('process_name')} - {inp.get('window_title', '')}".strip(" -"),
+                        "detail": _truncate(str(inp.get("text_content") or ""), 160),
+                        "project": "",
+                    }
+                )
+
+        items.sort(key=lambda x: str(x.get("timestamp") or ""))
+        return items[:limit]
+
+    # ------------------------------------------------------------------
+    # Daily Markdown memory writer (Codex memories style)
+    # ------------------------------------------------------------------
+    def write_daily_memory(self, date: str | None = None) -> Path:
+        """Write a human- and agent-readable daily Markdown memory to ``<data_dir>/memories/YYYY-MM-DD.md``."""
+        target = (date or "").strip()[:10] or _local_today()
+        memories_dir = self.data_dir / "memories"
+        memories_dir.mkdir(parents=True, exist_ok=True)
+        memory_path = memories_dir / f"{target}.md"
+
+        summary = self.get_work_summary(target, target, include_raw_details=True)
+        generated_at = _local_now().isoformat(timespec="seconds")
+
+        lines: list[str] = [
+            f"# WorkTrace Memory: {target}",
+            "",
+            f"- Generated: `{generated_at}`",
+            f"- Active Time: `{summary['total_active_formatted']}` | AFK Time: `{summary['total_afk_formatted']}`",
+        ]
+        if summary["top_projects"]:
+            lines.append(
+                "- Projects: "
+                + ", ".join(
+                    f"`{p['project']}` ({_format_duration(p['duration_sec'])})"
+                    for p in summary["top_projects"][:6]
+                )
+            )
+        lines.append("")
+
+        # Work Cards
+        lines.append("## Work Cards")
+        if summary["work_cards"]:
+            for card in summary["work_cards"]:
+                span = f"[{card['start_time']} - {card['end_time']}] " if (card["start_time"] or card["end_time"]) else ""
+                lines.append(f"- {span}**{card['title']}** ({card['category'] or 'general'} / {card['project'] or 'n/a'}): {card['summary']}")
+                for out in card["key_outputs"]:
+                    lines.append(f"  - {out}")
+        else:
+            lines.append("- (none)")
+        lines.append("")
+
+        # Code & Git
+        lines.append("## Code & Git")
+        if summary["git_commits"]:
+            for c in summary["git_commits"][:20]:
+                lines.append(f"- `{c['commit_hash'][:7]}` [{c['branch']}] {c['message']}")
+        if summary["top_modified_files"]:
+            lines.append("- Modified files: " + ", ".join(f"`{f['path']}` ({f['event_count']})" for f in summary["top_modified_files"][:12]))
+        if not summary["git_commits"] and not summary["top_modified_files"]:
+            lines.append("- (none)")
+        lines.append("")
+
+        # AI Sessions
+        lines.append("## AI Sessions")
+        if summary["ai_sessions"]:
+            for sess in summary["ai_sessions"][:15]:
+                lines.append(f"- **[{sess['tool']}]** {sess['title']} ({sess['turn_count']} turns, `{sess['workspace_path']}`)")
+                for p in sess["user_prompts_preview"][:2]:
+                    lines.append(f"  - Prompt: {p}")
+        else:
+            lines.append("- (none)")
+        lines.append("")
+
+        # IM & Mail
+        lines.append("## IM & Mail")
+        by_plat = summary["im_activities"]["by_platform"]
+        if by_plat:
+            for plat, pdata in by_plat.items():
+                for cat, cdata in pdata["by_category"].items():
+                    for item in cdata["items"][:5]:
+                        lines.append(f"- [{plat}/{cat}] {item['peer_or_channel']}: {item['summary_text']}")
+        else:
+            lines.append("- (none)")
+        lines.append("")
+
+        # Apps & Domains
+        lines.append("## Top Apps & Domains")
+        if summary["top_apps"]:
+            for app in summary["top_apps"][:10]:
+                lines.append(f"- {app['app_name']}: {_format_duration(app['duration_sec'])} ({app['pct']}%)")
+        if summary["top_domains"]:
+            lines.append("- Domains: " + ", ".join(f"{d['domain']} ({_format_duration(d['duration_sec'])})" for d in summary["top_domains"][:10]))
+        lines.append("")
+
+        # Key Screen / Input Highlights
+        raw = summary.get("raw_details") or {}
+        ocr = raw.get("ocr_snippets") or []
+        if ocr:
+            lines.append("## Screen Highlights")
+            for snip in ocr[:8]:
+                lines.append(f"- [{snip['process_name']}] {snip['text']}")
+            lines.append("")
+
+        memory_path.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+        return memory_path
