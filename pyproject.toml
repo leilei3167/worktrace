@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worktrace"
+version = "0.1.0"
+description = "Local-first, privacy-guarded Windows work activity tracker and MCP server"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "mcp>=1.0.0",
+    "pydantic>=2.0.0",
+    "mss>=9.0.0",
+    "Pillow>=10.0.0",
+    "rapidocr-onnxruntime>=1.3.0",
+    "uiautomation>=2.0.18",
+    "pynput>=1.7.7",
+    "watchdog>=4.0.0",
+    "zstandard>=0.22.0",
+    "pystray>=0.19.5",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+worktrace = "worktrace.main:main"
+worktrace-mcp = "worktrace.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["worktrace*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
