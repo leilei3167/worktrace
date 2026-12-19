@@ -41,10 +41,18 @@ Optional installer parameters (download script first if passing flags):
 
 ## Step 3: Auto-Configure MCP Clients (`--setup-mcp`)
 
-If WorkTrace is already installed at `$env:LOCALAPPDATA\Programs\WorkTrace\WorkTrace.exe`, you can configure a specific client or all detected clients:
+If WorkTrace is already running, prefer the synchronous REST API:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\WorkTrace\WorkTrace.exe" --setup-mcp --client all --transport http
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18765/api/mcp/auto-setup" -ContentType "application/json" -Body '{"client":"all","transport":"http"}'
+```
+
+When WorkTrace is stopped, use `Start-Process ... -Wait -RedirectStandardOutput` (required because `WorkTrace.exe` is a `console=False` GUI-subsystem executable):
+
+```powershell
+$outFile = Join-Path $env:TEMP "worktrace-setup-mcp.json"
+Start-Process -FilePath "$env:LOCALAPPDATA\Programs\WorkTrace\WorkTrace.exe" -ArgumentList "--setup-mcp","--client","all","--transport","http" -Wait -PassThru -RedirectStandardOutput $outFile
+Get-Content $outFile -Raw -Encoding UTF8
 ```
 
 Supported `--client` values and config paths:

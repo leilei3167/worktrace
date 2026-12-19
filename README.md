@@ -145,9 +145,16 @@ WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activi
 
 运行以下命令自动检测并配置本机已安装的 Antigravity (`agy`)、Codex (`codex`)、Claude Desktop (`claude-desktop`)、Claude Code (`claude-code`)、Cursor (`cursor`)，修改前会自动备份原文件为 `.bak`：
 
-```powershell
-WorkTrace.exe --setup-mcp --client all --transport http
-```
+- **WorkTrace 运行中（推荐）**：
+  ```powershell
+  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18765/api/mcp/auto-setup" -ContentType "application/json" -Body '{"client":"all","transport":"http"}'
+  ```
+- **WorkTrace 未启动时**（因 `WorkTrace.exe` 为无黑框 GUI 程序，需通过 `-Wait -RedirectStandardOutput` 同步等待结果）：
+  ```powershell
+  $out = Join-Path $env:TEMP "worktrace-setup-mcp.json"
+  Start-Process -FilePath ".\WorkTrace.exe" -ArgumentList "--setup-mcp","--client","all","--transport","http" -Wait -RedirectStandardOutput $out
+  Get-Content $out -Raw -Encoding UTF8
+  ```
 
 ### 2. 手动配置：Streamable HTTP（推荐，运行 `WorkTrace.exe` 即自动开启）
 

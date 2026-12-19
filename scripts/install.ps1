@@ -76,11 +76,11 @@ try {
         Write-Warning "Failed to create Start Menu shortcut: $_"
     }
 
+    $ready = $false
     if (-not $NoStart) {
         Write-Host "==> Starting WorkTrace..." -ForegroundColor Cyan
         Start-Process -FilePath $exePath -ArgumentList "--tray" -WorkingDirectory $resolvedInstallDir
         $deadline = (Get-Date).AddSeconds(15)
-        $ready = $false
         while ((Get-Date) -lt $deadline) {
             try {
                 $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/status" -UseBasicParsing -TimeoutSec 2
@@ -100,9 +100,18 @@ try {
     $setupSummary = $null
     if (-not $NoMcpSetup) {
         Write-Host "==> Configuring local AI MCP clients (--client $Client)..." -ForegroundColor Cyan
-        $setupJson = & $exePath --setup-mcp --client $Client --transport http
-        if ($LASTEXITCODE -eq 0 -and $setupJson) {
-            $setupSummary = ($setupJson -join "`n") | ConvertFrom-Json
+        if (-not $NoStart -and $ready) {
+            $body = @{ client = $Client; transport = "http" } | ConvertTo-Json
+            $setupSummary = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18765/api/mcp/auto-setup" -ContentType "application/json" -Body $body -UseBasicParsing
+        } else {
+            $setupOutFile = Join-Path $tempDir "setup-mcp.json"
+            $setupProc = Start-Process -FilePath $exePath -ArgumentList "--setup-mcp", "--client", $Client, "--transport", "http" -Wait -PassThru -RedirectStandardOutput $setupOutFile
+            if ($setupProc.ExitCode -eq 0 -and (Test-Path $setupOutFile)) {
+                $rawJson = Get-Content -Path $setupOutFile -Raw -Encoding UTF8
+                if (-not [string]::IsNullOrWhiteSpace($rawJson)) {
+                    $setupSummary = $rawJson | ConvertFrom-Json
+                }
+            }
         }
     }
 
