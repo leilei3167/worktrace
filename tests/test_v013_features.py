@@ -32,7 +32,7 @@ from worktrace.web.app import create_app
 
 
 def test_version_and_llm_config_backwards_compat(tmp_path: Path) -> None:
-    assert __version__ == "0.1.8"
+    assert __version__ == "0.1.9"
 
     # Simulate an old v0.1.2 config.json missing v0.1.3 LLMConfig fields
     old_cfg = {
@@ -467,7 +467,7 @@ def test_aggregator_card_dedup_and_llm_report_and_multimodal_extract(
 
 def test_web_api_v013_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = create_app(data_dir=tmp_path)
-    assert app.version == "0.1.8"
+    assert app.version == "0.1.9"
 
     with TestClient(app) as client:
         db: WorkTraceDB = app.state.db

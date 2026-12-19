@@ -1412,6 +1412,391 @@ class WorkTraceDB:
         conn = self._get_conn()
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def find_related_records(
+        self,
+        query: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        """Cross-source topic and location lookup across AI turns, cards, git/files, windows, IM, and OCR/clipboard."""
+        q = (query or "").strip()
+        s_date = (start_date or "").strip() or None
+        e_date = (end_date or "").strip() or None
+        empty_res: dict[str, Any] = {
+            "query": q,
+            "start_date": s_date,
+            "end_date": e_date,
+            "discovered_locations": {
+                "workspace_paths": [],
+                "urls": [],
+                "projects": [],
+            },
+            "ai_matches": [],
+            "work_cards": [],
+            "git_and_files": [],
+            "windows": [],
+            "im_records": [],
+            "other_hits": [],
+        }
+        if not q:
+            return empty_res
+
+        terms = [t.strip() for t in re.split(r"\s+", q) if t.strip()]
+        if not terms:
+            return empty_res
+
+        capped_limit = max(1, min(int(limit or 15), 100))
+        start_bound = _normalize_date_bound(s_date, end_of_day=False)
+        end_bound = _normalize_date_bound(e_date, end_of_day=True)
+        conn = self._get_conn()
+        url_re = re.compile(r"https?://[^\s<>\"'）)】\]]+", re.IGNORECASE)
+
+        def _term_clause(columns: list[str], use_or: bool) -> tuple[str, list[Any]]:
+            per_term_sql: list[str] = []
+            params: list[Any] = []
+            for term in terms:
+                pat = f"%{_escape_like(term)}%"
+                col_expr = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns)
+                per_term_sql.append(f"({col_expr})")
+                params.extend([pat] * len(columns))
+            joiner = " OR " if use_or else " AND "
+            return "(" + joiner.join(per_term_sql) + ")", params
+
+        def _run_lookup(use_or: bool) -> tuple[
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+        ]:
+            # 1. ai_turns joined with ai_sessions
+            ai_clauses: list[str] = []
+            ai_params: list[Any] = []
+            tc, tp = _term_clause(
+                ["t.user_prompt", "t.assistant_reply", "s.title", "s.workspace_path"],
+                use_or,
+            )
+            ai_clauses.append(tc)
+            ai_params.extend(tp)
+            if start_bound:
+                ai_clauses.append("COALESCE(NULLIF(t.timestamp, ''), s.updated_at) >= ?")
+                ai_params.append(start_bound)
+            if end_bound:
+                ai_clauses.append("COALESCE(NULLIF(t.timestamp, ''), s.updated_at) <= ?")
+                ai_params.append(end_bound)
+            ai_params.append(capped_limit)
+            ai_rows = conn.execute(
+                f"""
+                SELECT
+                    t.id AS turn_id,
+                    t.session_id,
+                    t.turn_index,
+                    t.timestamp,
+                    t.user_prompt,
+                    t.assistant_reply,
+                    s.tool,
+                    s.title AS session_title,
+                    s.workspace_path,
+                    s.source_file
+                FROM ai_turns t
+                JOIN ai_sessions s ON s.id = t.session_id
+                WHERE {' AND '.join(ai_clauses)}
+                ORDER BY COALESCE(NULLIF(t.timestamp, ''), s.updated_at) DESC, t.id DESC
+                LIMIT ?
+                """,
+                ai_params,
+            ).fetchall()
+            ai_matches = [
+                {
+                    "turn_id": int(r["turn_id"]),
+                    "session_id": int(r["session_id"]),
+                    "tool": str(r["tool"] or ""),
+                    "session_title": str(r["session_title"] or ""),
+                    "workspace_path": str(r["workspace_path"] or ""),
+                    "source_file": str(r["source_file"] or ""),
+                    "timestamp": str(r["timestamp"] or ""),
+                    "turn_index": int(r["turn_index"] or 0),
+                    "user_prompt": str(r["user_prompt"] or "")[:300],
+                    "assistant_reply": str(r["assistant_reply"] or "")[:300],
+                }
+                for r in ai_rows
+            ]
+
+            # 2. work_cards
+            wc_clauses: list[str] = []
+            wc_params: list[Any] = []
+            tc, tp = _term_clause(["title", "summary", "project", "key_outputs_json"], use_or)
+            wc_clauses.append(tc)
+            wc_params.extend(tp)
+            if s_date:
+                wc_clauses.append("date >= ?")
+                wc_params.append(s_date[:10])
+            if e_date:
+                wc_clauses.append("date <= ?")
+                wc_params.append(e_date[:10])
+            wc_params.append(capped_limit)
+            wc_rows = conn.execute(
+                f"""
+                SELECT * FROM work_cards
+                WHERE {' AND '.join(wc_clauses)}
+                ORDER BY date DESC, end_time DESC, start_time DESC, id DESC
+                LIMIT ?
+                """,
+                wc_params,
+            ).fetchall()
+            work_cards: list[dict[str, Any]] = []
+            for r in wc_rows:
+                try:
+                    outputs = json.loads(r["key_outputs_json"] or "[]")
+                    if not isinstance(outputs, list):
+                        outputs = []
+                except (json.JSONDecodeError, TypeError):
+                    outputs = []
+                work_cards.append(
+                    {
+                        "id": int(r["id"]),
+                        "date": str(r["date"] or ""),
+                        "start_time": str(r["start_time"] or ""),
+                        "end_time": str(r["end_time"] or ""),
+                        "title": str(r["title"] or ""),
+                        "category": str(r["category"] or ""),
+                        "project": str(r["project"] or ""),
+                        "summary": str(r["summary"] or "")[:300],
+                        "key_outputs": [str(x) for x in outputs[:6]],
+                        "generated_by": str(r["generated_by"] or ""),
+                        "is_manual": str(r["generated_by"] or "") == "manual",
+                    }
+                )
+
+            # 3. git_and_file_events
+            gf_clauses: list[str] = []
+            gf_params: list[Any] = []
+            tc, tp = _term_clause(["repo_or_root", "title_or_path", "detail", "branch"], use_or)
+            gf_clauses.append(tc)
+            gf_params.extend(tp)
+            if start_bound:
+                gf_clauses.append("timestamp >= ?")
+                gf_params.append(start_bound)
+            if end_bound:
+                gf_clauses.append("timestamp <= ?")
+                gf_params.append(end_bound)
+            gf_params.append(capped_limit)
+            gf_rows = conn.execute(
+                f"""
+                SELECT * FROM git_and_file_events
+                WHERE {' AND '.join(gf_clauses)}
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                gf_params,
+            ).fetchall()
+            git_and_files = [
+                {
+                    "id": int(r["id"]),
+                    "timestamp": str(r["timestamp"] or ""),
+                    "event_type": str(r["event_type"] or ""),
+                    "repo_or_root": str(r["repo_or_root"] or ""),
+                    "branch": str(r["branch"] or ""),
+                    "commit_hash": str(r["commit_hash"] or ""),
+                    "title_or_path": str(r["title_or_path"] or ""),
+                    "detail": str(r["detail"] or "")[:300],
+                }
+                for r in gf_rows
+            ]
+
+            # 4. window_events (grouped/deduped by (url or window_title, project_hint))
+            win_clauses: list[str] = []
+            win_params: list[Any] = []
+            tc, tp = _term_clause(["window_title", "url", "project_hint", "app_name"], use_or)
+            win_clauses.append(tc)
+            win_params.extend(tp)
+            if start_bound:
+                win_clauses.append("started_at >= ?")
+                win_params.append(start_bound)
+            if end_bound:
+                win_clauses.append("started_at <= ?")
+                win_params.append(end_bound)
+            win_params.append(capped_limit * 5)
+            win_rows = conn.execute(
+                f"""
+                SELECT id, started_at, ended_at, duration_sec, app_name, process_name,
+                       window_title, url, project_hint
+                FROM window_events
+                WHERE {' AND '.join(win_clauses)}
+                ORDER BY started_at DESC, id DESC
+                LIMIT ?
+                """,
+                win_params,
+            ).fetchall()
+            grouped_win: dict[tuple[str, str], dict[str, Any]] = {}
+            for r in win_rows:
+                w_url = str(r["url"] or "").strip()
+                w_title = str(r["window_title"] or "").strip()
+                w_proj = str(r["project_hint"] or "").strip()
+                key = (w_url or w_title, w_proj)
+                ts = str(r["ended_at"] or r["started_at"] or "")
+                dur = float(r["duration_sec"] or 0.0)
+                existing = grouped_win.get(key)
+                if existing is None:
+                    grouped_win[key] = {
+                        "id": int(r["id"]),
+                        "app_name": str(r["app_name"] or r["process_name"] or ""),
+                        "window_title": w_title,
+                        "url": w_url,
+                        "project_hint": w_proj,
+                        "latest_timestamp": ts,
+                        "total_duration_sec": round(dur, 1),
+                        "hit_count": 1,
+                    }
+                else:
+                    existing["total_duration_sec"] = round(
+                        existing["total_duration_sec"] + dur, 1
+                    )
+                    existing["hit_count"] += 1
+                    if ts > existing["latest_timestamp"]:
+                        existing["latest_timestamp"] = ts
+            windows = sorted(
+                grouped_win.values(),
+                key=lambda x: x["latest_timestamp"],
+                reverse=True,
+            )[:capped_limit]
+
+            # 5. im_activities
+            im_clauses: list[str] = []
+            im_params: list[Any] = []
+            tc, tp = _term_clause(["peer_or_channel", "summary_text"], use_or)
+            im_clauses.append(tc)
+            im_params.extend(tp)
+            if start_bound:
+                im_clauses.append("timestamp >= ?")
+                im_params.append(start_bound)
+            if end_bound:
+                im_clauses.append("timestamp <= ?")
+                im_params.append(end_bound)
+            im_params.append(capped_limit)
+            im_rows = conn.execute(
+                f"""
+                SELECT id, timestamp, platform, category, peer_or_channel, summary_text, direction
+                FROM im_activities
+                WHERE {' AND '.join(im_clauses)}
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                im_params,
+            ).fetchall()
+            im_records = [
+                {
+                    "id": int(r["id"]),
+                    "timestamp": str(r["timestamp"] or ""),
+                    "platform": str(r["platform"] or ""),
+                    "category": str(r["category"] or ""),
+                    "peer_or_channel": str(r["peer_or_channel"] or ""),
+                    "summary_text": str(r["summary_text"] or "")[:300],
+                    "direction": str(r["direction"] or ""),
+                }
+                for r in im_rows
+            ]
+
+            # 6. FTS5 / CJK hits across screen_ocr, input_buffer, clipboard
+            other_sources = ["screen_ocr", "input_buffer", "clipboard"]
+            seen_other: set[tuple[str, int]] = set()
+            other_hits: list[dict[str, Any]] = []
+            search_queries = terms if use_or else [q]
+            for sq in search_queries:
+                for hit in self.search(
+                    query=sq,
+                    start_date=s_date,
+                    end_date=e_date,
+                    sources=other_sources,
+                    limit=capped_limit,
+                ):
+                    key = (str(hit.get("source_type") or ""), int(hit.get("source_id") or 0))
+                    if key in seen_other:
+                        continue
+                    seen_other.add(key)
+                    other_hits.append(hit)
+            other_hits.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
+            other_hits = other_hits[:capped_limit]
+
+            return ai_matches, work_cards, git_and_files, windows, im_records, other_hits
+
+        ai_matches, work_cards, git_and_files, windows, im_records, other_hits = _run_lookup(
+            use_or=False
+        )
+        total_hits = (
+            len(ai_matches)
+            + len(work_cards)
+            + len(git_and_files)
+            + len(windows)
+            + len(im_records)
+            + len(other_hits)
+        )
+        if total_hits == 0 and len(terms) > 1:
+            ai_matches, work_cards, git_and_files, windows, im_records, other_hits = _run_lookup(
+                use_or=True
+            )
+
+        # Extract deduplicated discovered_locations
+        ws_scores: dict[str, tuple[int, str]] = {}
+        url_scores: dict[str, tuple[int, str]] = {}
+        proj_scores: dict[str, tuple[int, str]] = {}
+
+        def _bump(bucket: dict[str, tuple[int, str]], val: str, ts: str) -> None:
+            v = (val or "").strip()
+            if not v:
+                return
+            cnt, latest = bucket.get(v, (0, ""))
+            bucket[v] = (cnt + 1, ts if ts > latest else latest)
+
+        for m in ai_matches:
+            _bump(ws_scores, m.get("workspace_path", ""), m.get("timestamp", ""))
+        for g in git_and_files:
+            repo = g.get("repo_or_root", "")
+            ts = g.get("timestamp", "")
+            _bump(ws_scores, repo, ts)
+            if repo:
+                _bump(proj_scores, Path(repo).name, ts)
+        for c in work_cards:
+            _bump(proj_scores, c.get("project", ""), c.get("date", ""))
+        for w in windows:
+            ts = w.get("latest_timestamp", "")
+            _bump(url_scores, w.get("url", ""), ts)
+            _bump(proj_scores, w.get("project_hint", ""), ts)
+        for h in other_hits:
+            ts = str(h.get("timestamp") or "")
+            txt = f"{h.get('title', '')} {h.get('body', '')}"
+            for found_url in url_re.findall(txt):
+                _bump(url_scores, found_url.rstrip(".,;:"), ts)
+
+        def _ordered(bucket: dict[str, tuple[int, str]]) -> list[str]:
+            return [
+                k
+                for k, _ in sorted(
+                    bucket.items(),
+                    key=lambda kv: (kv[1][1], kv[1][0]),
+                    reverse=True,
+                )
+            ]
+
+        return {
+            "query": q,
+            "start_date": s_date,
+            "end_date": e_date,
+            "discovered_locations": {
+                "workspace_paths": _ordered(ws_scores),
+                "urls": _ordered(url_scores),
+                "projects": _ordered(proj_scores),
+            },
+            "ai_matches": ai_matches,
+            "work_cards": work_cards,
+            "git_and_files": git_and_files,
+            "windows": windows,
+            "im_records": im_records,
+            "other_hits": other_hits,
+        }
+
     def get_item_detail(self, source: str, item_id: int) -> Optional[dict[str, Any]]:
         """Return full detail record for a given source type and row ID."""
         norm = (source or "").strip().lower()

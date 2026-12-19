@@ -365,6 +365,9 @@ def test_mcp_server_tools_and_prompts(tmp_path: Path) -> None:
         tools = await server.list_tools()
         tool_names = {t.name for t in tools}
         assert tool_names == {
+            "get_work_cards",
+            "find_related_work",
+            "get_record_detail",
             "get_work_summary",
             "generate_report_context",
             "search_activities",

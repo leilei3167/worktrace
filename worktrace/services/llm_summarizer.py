@@ -32,12 +32,16 @@ _DEFAULT_SYSTEM_PROMPT = f"""你是一个工作活动整理助手。请根据提
 - summary: 1~2 句客观总结，严禁编造未记录的事实
 - key_outputs: 字符串数组，列出关键产出或进展"""
 
-_DEFAULT_REPORT_PROMPT = """你是一个专业的研发与办公工作总结助手。请根据提供的结构化工作数据，生成一份清晰、客观、可直接用于团队同步的 Markdown {report_label}。
-要求：
-1. 严禁编造数据中不存在的项目、任务或数字。
-2. 包含「核心产出与进展」、「AI 协作与开发记录」、「沟通与会议」、「时间分布概览」等小节（无数据的部分可简略或跳过）。
-3. 语言精炼专业，突出实际产出与关键结论。
-4. 工作卡片中标记 `is_manual: true` / `[手动记录]` 的条目为用户手动补充的关键事项，必须优先保留与体现，并沿用其 `time_point` 时间点。"""
+_BASE_REPORT_GUARDRAILS = """你是一个专业的研发与办公工作总结助手。请严格基于提供的本地工作数据生成 Markdown {report_label}。
+核心原则：
+1. 严禁编造数据中不存在的项目、任务、结论或数字。
+2. 工作卡片中标记 `is_manual: true` / `[手动记录]` 的条目为用户手动补充的关键事项，必须优先保留与体现，并沿用其 `time_point` 时间点。
+3. 严禁套用与用户要求冲突的固定模板。"""
+
+_FALLBACK_REPORT_STRUCTURE = (
+    "请用清晰、精炼、可直接用于团队同步的中文要点整理"
+    "（按实际工作主题或项目分组，突出真实产出、关键推进与后续计划，无数据的方面直接省略）。"
+)
 
 _DEFAULT_ASSIST_PROMPT = f"""你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话（含最新轮次）、Git 提交及可选屏幕截图，提取高信噪比的工作事件卡片变更。
 {_ANTI_HALLUCINATION_RULES}
@@ -725,10 +729,21 @@ class LLMSummarizer:
         )
 
         report_label = "周报" if rtype == "weekly" else "日报"
-        effective_prompt = (custom_prompt or "").strip() or saved_report_prompt
-        system_prompt = _DEFAULT_REPORT_PROMPT.format(report_label=report_label)
-        if effective_prompt:
-            system_prompt = f"{system_prompt}\n\n用户自定义要求：\n{effective_prompt}"
+        req_prompt = (custom_prompt or "").strip()
+        saved_prompt = saved_report_prompt
+        base = _BASE_REPORT_GUARDRAILS.format(report_label=report_label)
+        if req_prompt:
+            system_prompt = (
+                f"{base}\n\n"
+                f"请严格按照以下用户本次指定的模板与要求生成（最高优先级）：\n{req_prompt}"
+            )
+        elif saved_prompt:
+            system_prompt = (
+                f"{base}\n\n"
+                f"请严格按照以下用户预设的日报/周报模板与风格生成：\n{saved_prompt}"
+            )
+        else:
+            system_prompt = f"{base}\n\n{_FALLBACK_REPORT_STRUCTURE}"
 
         formatted_cards = [
             {

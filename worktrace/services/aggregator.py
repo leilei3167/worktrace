@@ -632,8 +632,15 @@ class WorkAggregator:
         start_date: str | None = None,
         end_date: str | None = None,
         style: str = "concise",
+        user_report_prompt: str = "",
     ) -> dict[str, Any]:
-        """Build complete report context + markdown_draft + formatting guidelines for AI Agents."""
+        """Build complete report context with 3-tier prompt priority for AI Agents.
+
+        Priority:
+          1. User's explicit instructions in the current chat turn (highest)
+          2. User's saved ``user_report_prompt`` (config.llm.report_prompt)
+          3. Minimal neutral factual summary (no rigid forced template)
+        """
         rtype = (report_type or "daily").strip().lower()
         if rtype not in ("daily", "weekly"):
             rtype = "daily"
@@ -648,22 +655,48 @@ class WorkAggregator:
         summary = self.get_work_summary(
             s_date, e_date, include_raw_details=(resolved_style == "detailed")
         )
-        markdown_draft = self.render_markdown_report(
-            summary, report_type=rtype, style=resolved_style
-        )
+        custom_prompt = (user_report_prompt or "").strip()
+
+        if custom_prompt:
+            template_source = "user_custom_prompt"
+            markdown_draft = ""
+            instructions_for_agent = (
+                "请严格遵循以下三级优先级生成报告：\n"
+                "1. 【最高优先级】若用户在当前对话中提出了具体的格式、字数、语气、删减或内容要求，必须优先按用户本次要求输出；\n"
+                "2. 【次优先级】否则严格按照 `user_report_prompt` 原文规定的结构、标题、语气和风格生成，不要擅自替换成其他固定模板；\n"
+                "3. 【事实底线】所有内容必须严格基于 `summary` 中的真实记录（优先体现 `work_cards`，尤其是标记 `is_manual: true` 的手动记录），严禁编造数据中不存在的项目、任务、会议或时间。"
+            )
+            formatting_guidelines = (
+                "优先级：(1) 用户当前对话指令 > (2) 严格遵循 user_report_prompt 模板与风格 > (3) 仅基于 summary 真实记录。"
+                "已省略默认 markdown_draft，请勿套用固定五段式模板。"
+            )
+        else:
+            template_source = "none"
+            markdown_draft = self.render_markdown_report(
+                summary, report_type=rtype, style=resolved_style
+            )
+            instructions_for_agent = (
+                "请严格遵循以下三级优先级生成报告：\n"
+                "1. 【最高优先级】若用户在当前对话中提出了具体的格式、字数、语气、删减或内容要求，必须优先按用户本次要求输出；\n"
+                "2. 【次优先级】当前未配置自定义模板（`user_report_prompt` 为空），请基于 `summary` 中的真实事实清晰、精炼地组织要点（优先体现 `work_cards` 与 `[手动记录]`，无数据的模块直接省略，不要机械照抄空模板小节）；\n"
+                "3. 【事实底线】严禁编造未记录的提交、会议、任务结果或时间统计。"
+            )
+            formatting_guidelines = (
+                "优先级：(1) 用户当前对话指令 > (2) 无自定义模板时按实际主题精炼总结（省略空小节，勿照搬固定空模板）> (3) 仅基于 summary 真实记录。"
+                "优先体现 work_cards 与 [手动记录]，时间统计保持与 summary 一致。"
+            )
 
         return {
             "report_type": rtype,
             "style": resolved_style,
             "start_date": s_date,
             "end_date": e_date,
+            "template_source": template_source,
+            "user_report_prompt": custom_prompt,
+            "instructions_for_agent": instructions_for_agent,
+            "formatting_guidelines": formatting_guidelines,
             "summary": summary,
             "markdown_draft": markdown_draft,
-            "formatting_guidelines": (
-                "请基于 summary 与 markdown_draft 中的真实记录整理最终报告；"
-                "按「核心产出/代码与研发、AI 协作任务、沟通与邮件、应用与时间分布、后续待办」组织；"
-                "严禁编造未记录的提交、会议或任务结果，时间统计保持与 summary 一致。"
-            ),
         }
 
     # ------------------------------------------------------------------

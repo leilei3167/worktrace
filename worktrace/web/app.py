@@ -260,6 +260,7 @@ def create_app(
         db=db,
         config=config,
         status_provider=manager.status,
+        config_provider=lambda: manager.config,
     )
     mcp_app = mcp_srv.streamable_http_app(streamable_http_path="/")
 
@@ -279,7 +280,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.8",
+        version="0.1.9",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
