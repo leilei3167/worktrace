@@ -23,7 +23,12 @@
     paused: false,
     timelineItems: [],
     workCards: [],
+    timelineWorkCards: [],
+    filteredWorkCards: [],
+    llmConfigured: false,
     reportPromptInitialized: false,
+    reportAbortController: null,
+    reportStreaming: false,
   };
 
   function todayStr() {
@@ -196,10 +201,11 @@
   // Navigation
   const TAB_TITLES = {
     dashboard: "工作总览",
-    timeline: "时间线与检索",
+    timeline: "工作时间轴",
+    "raw-explorer": "原始记录与检索",
     "ai-sessions": "AI 对话记录",
     "im-records": "飞书与邮件",
-    report: "日报 / 周报预览",
+    report: "日报 / 周报",
     config: "配置中心与 MCP",
   };
 
@@ -210,7 +216,8 @@
     $("#page-title").textContent = TAB_TITLES[tab] || "WorkTrace";
 
     if (tab === "dashboard") loadDashboard();
-    else if (tab === "timeline") {
+    else if (tab === "timeline") loadWorkCardsTimeline();
+    else if (tab === "raw-explorer") {
       if ($("#search-query").value.trim()) runSearch();
       else loadTimeline();
     } else if (tab === "ai-sessions") loadAISessions();
@@ -423,10 +430,26 @@
             cls = "badge-off";
             label = "待命";
           }
+          let subtext = "";
+          if (c.name === "screen_content") {
+            const parts = [];
+            if (c.captures_count !== undefined && c.captures_count !== null) {
+              parts.push(`已捕获 ${c.captures_count} 次`);
+            }
+            if (c.last_capture_method) parts.push(`方式: ${c.last_capture_method}`);
+            if (c.last_trigger_reason) parts.push(`触发: ${c.last_trigger_reason}`);
+            if (c.last_skip_reason) parts.push(`跳过: ${c.last_skip_reason}`);
+            if (parts.length) {
+              subtext = `<div class="health-subtext">${escapeHtml(parts.join(" · "))}</div>`;
+            }
+          }
           return `
             <div class="health-badge" title="${escapeHtml(c.last_error || "")}">
-              <span>${escapeHtml(c.name)}</span>
-              <span class="badge-tag ${cls}">${label}</span>
+              <div class="health-badge-main">
+                <span>${escapeHtml(c.name)}</span>
+                <span class="badge-tag ${cls}">${label}</span>
+              </div>
+              ${subtext}
             </div>`;
         })
         .join("");
@@ -435,7 +458,183 @@
     }
   }
 
-  // Tab 2: Timeline & Search
+  // Tab 2: Vertical Work Cards Timeline
+  function normalizeKeyOutputs(raw) {
+    if (Array.isArray(raw)) {
+      return raw.map((x) => String(x || "").trim()).filter(Boolean);
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            return parsed.map((x) => String(x || "").trim()).filter(Boolean);
+          }
+        } catch {
+          // fallback to splitting lines
+        }
+      }
+      return trimmed
+        .split(/\r?\n/)
+        .map((x) => x.replace(/^[-*•]\s*/, "").trim())
+        .filter(Boolean);
+    }
+    return [];
+  }
+
+  function formatCardTimeLabel(card) {
+    const startRaw = String(card?.start_time || card?.started_at || "");
+    const endRaw = String(card?.end_time || card?.ended_at || "");
+    const extractHM = (val) => {
+      if (!val) return "";
+      const match = val.match(/(\d{2}:\d{2})/);
+      return match ? match[1] : val.slice(0, 16);
+    };
+    const startHM = extractHM(startRaw);
+    const endHM = extractHM(endRaw);
+    const isCrossDay = Boolean(
+      card?.is_cross_day ||
+        (startRaw && endRaw && /^\d{4}-\d{2}-\d{2}/.test(startRaw) && /^\d{4}-\d{2}-\d{2}/.test(endRaw) && startRaw.slice(0, 10) !== endRaw.slice(0, 10))
+    );
+    let text = startHM || "--:--";
+    if (endHM) text = `${text} ~ ${endHM}`;
+    if (isCrossDay) text = `跨日 ${text}`;
+    return { text, isCrossDay };
+  }
+
+  function renderWorkCardsTimeline() {
+    const container = $("#wc-timeline-body");
+    const date = $("#wc-date").value || todayStr();
+    const filterQ = ($("#wc-filter-query").value || "").trim().toLowerCase();
+    const allCards = state.timelineWorkCards || [];
+    const filtered = filterQ
+      ? allCards.filter((c) => {
+          const outputs = normalizeKeyOutputs(c.key_outputs).join(" ");
+          const hay = [c.title, c.summary, c.project, c.category, outputs]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(filterQ);
+        })
+      : allCards;
+
+    state.filteredWorkCards = filtered;
+    $("#wc-panel-title").textContent = `${date} 工作时间轴`;
+    $("#wc-count").textContent = filterQ
+      ? `${filtered.length} / ${allCards.length} 张卡片`
+      : `${filtered.length} 张卡片`;
+
+    if (!allCards.length) {
+      const actionBtn = state.llmConfigured
+        ? `<button class="btn btn-primary btn-sm" id="btn-wc-empty-action" data-action="generate">✨ 立即生成今日工作卡片</button>`
+        : `<button class="btn btn-primary btn-sm" id="btn-wc-empty-action" data-action="config">前往配置 LLM</button>`;
+      const desc = state.llmConfigured
+        ? "当前日期尚未生成 AI 工作卡片，点击下方按钮即可汇总当日活动并生成垂直时间轴。"
+        : "尚未配置大模型（LLM），配置完成后即可自动汇总工作轨迹并生成结构化工作卡片。";
+      container.innerHTML = `
+        <div class="v-card-empty">
+          <div class="v-card-empty-icon">🕒</div>
+          <h3 class="v-card-empty-title">暂无工作卡片</h3>
+          <p class="v-card-empty-desc">${desc}</p>
+          ${actionBtn}
+        </div>`;
+      return;
+    }
+
+    if (!filtered.length) {
+      container.innerHTML = `<div class="empty-state">未找到匹配「${escapeHtml(filterQ)}」的工作卡片</div>`;
+      return;
+    }
+
+    const nodesHtml = filtered
+      .map((card, idx) => {
+        const timeInfo = formatCardTimeLabel(card);
+        const outputs = normalizeKeyOutputs(card.key_outputs);
+        const previewOutputs = outputs.slice(0, 3);
+        const moreCount = Math.max(0, outputs.length - previewOutputs.length);
+        const outputsHtml = previewOutputs.length
+          ? `<div class="v-card-outputs">
+              ${previewOutputs.map((o) => `<span class="v-output-pill">• ${escapeHtml(o)}</span>`).join("")}
+              ${moreCount > 0 ? `<span class="v-output-more">+${moreCount} 项</span>` : ""}
+            </div>`
+          : "";
+        return `
+          <div class="v-timeline-node ${idx === 0 ? "is-latest" : ""}">
+            <span class="v-timeline-marker" aria-hidden="true"></span>
+            <div class="v-timeline-meta">
+              <span class="v-time-badge ${timeInfo.isCrossDay ? "is-cross-day" : ""}">${escapeHtml(timeInfo.text)}</span>
+              ${card.project ? `<span class="v-project-pill">${escapeHtml(card.project)}</span>` : ""}
+              <span class="v-category-pill">${escapeHtml(card.category || "other")}</span>
+            </div>
+            <div class="v-timeline-card" data-wc-idx="${idx}">
+              <div class="v-card-head">
+                <h3 class="v-card-title">${escapeHtml(card.title || "(无标题)")}</h3>
+                <span class="detail-hint">查看详情 →</span>
+              </div>
+              <p class="v-card-summary">${escapeHtml(card.summary || "")}</p>
+              ${outputsHtml}
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `<div class="v-timeline">${nodesHtml}</div>`;
+  }
+
+  async function loadWorkCardsTimeline() {
+    const date = $("#wc-date").value || todayStr();
+    try {
+      const [cardsRes, statusRes] = await Promise.all([
+        api(`/api/work-cards?date=${encodeURIComponent(date)}`),
+        api("/api/status").catch(() => null),
+      ]);
+      if (statusRes) {
+        updatePrivacyUI(statusRes);
+        state.llmConfigured = Boolean(statusRes.llm_configured);
+      }
+      if (typeof cardsRes.llm_configured === "boolean") {
+        state.llmConfigured = cardsRes.llm_configured;
+      }
+      const list = Array.isArray(cardsRes)
+        ? cardsRes
+        : cardsRes.cards || cardsRes.work_cards || [];
+      state.timelineWorkCards = [...list];
+      renderWorkCardsTimeline();
+    } catch (err) {
+      toast(`加载工作时间轴失败: ${err.message}`, "error");
+    }
+  }
+
+  async function generateCardsForDate(date, triggerBtn) {
+    const origText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "⏳ 生成中...";
+    }
+    try {
+      const res = await api("/api/llm/generate-cards", {
+        method: "POST",
+        body: JSON.stringify({ date }),
+      });
+      if (res.ok) {
+        toast(`已生成 ${res.cards_created} 张工作卡片`, "success");
+        if (state.tab === "dashboard") loadDashboard();
+        else if (state.tab === "timeline") loadWorkCardsTimeline();
+      } else {
+        toast(res.message || res.error || "LLM 未启用或生成失败", "error");
+      }
+    } catch (err) {
+      toast(`生成工作卡片失败: ${err.message}`, "error");
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
+  }
+
+  // Tab 3: Raw Records & Search
   function getSelectedSources() {
     return $$("#search-sources input:checked").map((el) => el.value);
   }
@@ -636,6 +835,7 @@
       const llmConfigured = Boolean(
         repData.llm_configured ?? statusData?.llm_configured
       );
+      state.llmConfigured = llmConfigured;
       const reportPrompt =
         repData.report_prompt ??
         statusData?.report_prompt ??
@@ -664,20 +864,103 @@
     }
   }
 
+  function renderReportPreviewWithCursor(mdText, showCursor) {
+    const preview = $("#rep-preview");
+    const html = renderMarkdown(mdText);
+    if (!showCursor) {
+      preview.innerHTML = html;
+      return;
+    }
+    if (!String(mdText || "").trim()) {
+      preview.innerHTML = `<p><span class="stream-cursor"></span></p>`;
+      return;
+    }
+    preview.innerHTML = html;
+    const lastEl = preview.lastElementChild;
+    const cursor = document.createElement("span");
+    cursor.className = "stream-cursor";
+    if (lastEl && (lastEl.tagName === "UL" || lastEl.tagName === "OL") && lastEl.lastElementChild) {
+      lastEl.lastElementChild.appendChild(cursor);
+    } else if (lastEl && lastEl.tagName === "PRE" && lastEl.firstElementChild) {
+      lastEl.firstElementChild.appendChild(cursor);
+    } else if (lastEl) {
+      lastEl.appendChild(cursor);
+    } else {
+      preview.appendChild(cursor);
+    }
+  }
+
+  function setStreamingBanner(visible, stageText = "") {
+    const banner = $("#rep-stream-banner");
+    if (!banner) return;
+    banner.classList.toggle("hidden", !visible);
+    if (stageText && $("#rep-stream-stage")) {
+      $("#rep-stream-stage").textContent = stageText;
+    }
+  }
+
+  function stopReportStream() {
+    if (state.reportAbortController) {
+      state.reportAbortController.abort();
+      state.reportAbortController = null;
+    }
+  }
+
   async function generateLLMReport() {
+    if (state.reportStreaming) return;
     const btn = $("#btn-rep-generate");
+    const mdEl = $("#rep-markdown");
     const date = $("#rep-date").value || todayStr();
     const style = $("#rep-style").value;
     const customPrompt = $("#rep-custom-prompt").value;
 
+    const controller = new AbortController();
+    state.reportAbortController = controller;
+    state.reportStreaming = true;
+
     btn.disabled = true;
     const origText = btn.textContent;
     btn.textContent = "⏳ 正在生成中...";
-    $("#rep-preview").innerHTML = '<div class="empty-state">正在调用大模型总结工作轨迹，请稍候...</div>';
+    mdEl.value = "";
+    setStreamingBanner(true, "正在汇总本地工作轨迹...");
+    renderReportPreviewWithCursor("", true);
+
+    let fullMarkdown = "";
+    let charCount = 0;
+    let streamError = null;
+    let aborted = false;
+
+    const handleEvent = (payload) => {
+      if (!payload || typeof payload !== "object") return;
+      if (payload.type === "stage" || payload.type === "status") {
+        if (payload.message || payload.stage) {
+          setStreamingBanner(true, payload.message || payload.stage);
+        }
+      } else if (payload.type === "delta") {
+        const chunk = String(payload.content ?? "");
+        if (chunk) {
+          fullMarkdown += chunk;
+          charCount = fullMarkdown.length;
+          mdEl.value = fullMarkdown;
+          mdEl.scrollTop = mdEl.scrollHeight;
+          setStreamingBanner(true, `大模型流式生成中 · 已输出 ${charCount} 字`);
+          renderReportPreviewWithCursor(fullMarkdown, true);
+        }
+      } else if (payload.type === "error") {
+        streamError = payload.message || payload.error || "生成失败";
+      } else if (payload.type === "done") {
+        const finalMd = payload.markdown || payload.markdown_draft || payload.report;
+        if (typeof finalMd === "string" && finalMd.length >= fullMarkdown.length) {
+          fullMarkdown = finalMd;
+          mdEl.value = fullMarkdown;
+        }
+      }
+    };
 
     try {
-      const res = await api("/api/report/generate-llm", {
+      const response = await fetch("/api/report/generate-llm-stream", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           report_type: state.repType,
           date,
@@ -685,20 +968,79 @@
           custom_prompt: customPrompt,
           save_prompt: false,
         }),
+        signal: controller.signal,
       });
-      if (res.ok === false) {
-        throw new Error(res.message || res.error || "生成失败");
+
+      if (!response.ok) {
+        const errTxt = await response.text();
+        throw new Error(`${response.status} ${errTxt}`);
       }
-      const md = res.markdown || res.markdown_draft || res.report || "";
-      $("#rep-markdown").value = md;
-      $("#rep-preview").innerHTML = renderMarkdown(md);
+
+      if (!response.body) {
+        throw new Error("当前浏览器不支持流式响应");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith("data:")) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === "[DONE]") continue;
+          try {
+            const payload = JSON.parse(dataStr);
+            handleEvent(payload);
+          } catch {
+            // ignore malformed keepalive chunk
+          }
+        }
+      }
+
+      // flush remaining buffered line if any
+      const rem = buffer.trim();
+      if (rem.startsWith("data:")) {
+        const dataStr = rem.slice(5).trim();
+        if (dataStr && dataStr !== "[DONE]") {
+          try {
+            handleEvent(JSON.parse(dataStr));
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+
       toast("LLM 报告生成成功", "success");
     } catch (err) {
-      toast(`LLM 生成报告失败: ${err.message}`, "error");
-      $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);
+      if (err && err.name === "AbortError") {
+        aborted = true;
+        toast(`已停止生成，保留已输出的 ${fullMarkdown.length} 字`, "info");
+      } else {
+        toast(`LLM 生成报告失败: ${err.message}`, "error");
+      }
     } finally {
+      state.reportStreaming = false;
+      state.reportAbortController = null;
+      setStreamingBanner(false);
+      renderReportPreviewWithCursor(mdEl.value, false);
       btn.disabled = false;
       btn.textContent = origText;
+      if (aborted && !mdEl.value.trim()) {
+        $("#rep-preview").innerHTML = renderMarkdown("");
+      }
     }
   }
 
@@ -753,6 +1095,9 @@
     $("#cfg-win-afk").value = c.window.afk_threshold_sec;
     $("#cfg-ocr-poll").value = c.ram_ocr.poll_interval_sec;
     $("#cfg-kbd-idle").value = c.keyboard_buffer.idle_flush_sec;
+    if ($("#cfg-kbd-raw")) {
+      $("#cfg-kbd-raw").checked = Boolean(c.keyboard_buffer.capture_raw_keys);
+    }
     $("#cfg-ai-poll").value = c.ai_agents.poll_interval_sec;
     $("#cfg-git-poll").value = c.git_commits.poll_interval_min;
     $("#cfg-auto-start").checked = Boolean(cfg.server.auto_start);
@@ -822,6 +1167,9 @@
     c.window.afk_threshold_sec = Number($("#cfg-win-afk").value || 180);
     c.ram_ocr.poll_interval_sec = Number($("#cfg-ocr-poll").value || 10);
     c.keyboard_buffer.idle_flush_sec = Number($("#cfg-kbd-idle").value || 4);
+    if ($("#cfg-kbd-raw")) {
+      c.keyboard_buffer.capture_raw_keys = $("#cfg-kbd-raw").checked;
+    }
     c.ai_agents.poll_interval_sec = Number($("#cfg-ai-poll").value || 30);
     c.git_commits.poll_interval_min = Number($("#cfg-git-poll").value || 10);
 
@@ -1011,18 +1359,12 @@
       if (state.tab === "dashboard") loadDashboard();
     });
 
-    $("#btn-gen-cards").addEventListener("click", async () => {
-      const date = $("#dash-date").value || todayStr();
-      const res = await api("/api/llm/generate-cards", {
-        method: "POST",
-        body: JSON.stringify({ date }),
-      });
-      if (res.ok) {
-        toast(`已生成 ${res.cards_created} 张工作卡片`, "success");
-        loadDashboard();
-      } else {
-        toast(res.message || res.error || "LLM 未启用或生成失败", "error");
-      }
+    $("#btn-gen-cards").addEventListener("click", () => {
+      const date =
+        state.tab === "timeline"
+          ? $("#wc-date").value || todayStr()
+          : $("#dash-date").value || todayStr();
+      generateCardsForDate(date, $("#btn-gen-cards"));
     });
 
     // Dashboard & Work Card Click
@@ -1035,7 +1377,39 @@
       if (item) openDetailModal(item, true);
     });
 
-    // Timeline & Search
+    // Tab 2: Vertical Work Cards Timeline
+    $("#wc-date").addEventListener("change", loadWorkCardsTimeline);
+    $("#wc-filter-query").addEventListener("input", renderWorkCardsTimeline);
+    $("#btn-wc-generate").addEventListener("click", () => {
+      const date = $("#wc-date").value || todayStr();
+      generateCardsForDate(date, $("#btn-wc-generate"));
+    });
+    $("#btn-jump-raw-explorer").addEventListener("click", () => {
+      const date = $("#wc-date").value || todayStr();
+      $("#tl-date").value = date;
+      switchTab("raw-explorer");
+    });
+    $("#wc-timeline-body").addEventListener("click", (e) => {
+      const emptyBtn = e.target.closest("#btn-wc-empty-action");
+      if (emptyBtn) {
+        if (emptyBtn.dataset.action === "config") {
+          switchTab("config");
+          setTimeout(() => {
+            $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 60);
+        } else {
+          const date = $("#wc-date").value || todayStr();
+          generateCardsForDate(date, emptyBtn);
+        }
+        return;
+      }
+      const cardEl = e.target.closest("[data-wc-idx]");
+      if (!cardEl) return;
+      const item = state.filteredWorkCards[Number(cardEl.dataset.wcIdx)];
+      if (item) openDetailModal(item, true);
+    });
+
+    // Tab 3: Raw Records & Search
     $$("#tl-granularity .seg-btn").forEach((b) =>
       b.addEventListener("click", () => {
         $$("#tl-granularity .seg-btn").forEach((x) => x.classList.remove("active"));
@@ -1115,8 +1489,11 @@
     );
     $("#btn-rep-save-prompt").addEventListener("click", saveReportPrompt);
     $("#btn-rep-generate").addEventListener("click", generateLLMReport);
+    $("#btn-rep-stop").addEventListener("click", stopReportStream);
     $("#rep-markdown").addEventListener("input", () => {
-      $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);
+      if (!state.reportStreaming) {
+        $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);
+      }
     });
     $("#btn-rep-copy").addEventListener("click", () =>
       copyText($("#rep-markdown").value, "报告内容")
@@ -1203,6 +1580,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     const today = todayStr();
     $("#dash-date").value = today;
+    $("#wc-date").value = today;
     $("#tl-date").value = today;
     $("#rep-date").value = today;
     bindEvents();

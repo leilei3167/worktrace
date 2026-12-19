@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -231,7 +232,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.3",
+        version="0.1.4",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -277,6 +278,25 @@ def create_app(
             "summary": summary,
             "work_cards": cards,
             "status": manager.status(),
+        }
+
+    @app.get("/api/work-cards")
+    def get_work_cards(
+        date: Optional[str] = Query(default=None),
+        project: str = Query(default=""),
+        category: str = Query(default=""),
+    ) -> dict[str, Any]:
+        target = (date or "").strip()[:10] or _local_today()
+        cards = manager.aggregator.get_work_cards_timeline(
+            date=target,
+            project=project,
+            category=category,
+        )
+        return {
+            "date": target,
+            "count": len(cards),
+            "llm_configured": manager.llm_summarizer.is_configured(),
+            "cards": cards,
         }
 
     @app.get("/api/timeline")
@@ -423,6 +443,36 @@ def create_app(
             end_date=req.end_date,
             style=req.style,
             custom_prompt=req.custom_prompt,
+        )
+
+    @app.post("/api/report/generate-llm-stream")
+    def generate_llm_report_stream(
+        req: GenerateLLMReportRequest = Body(default_factory=GenerateLLMReportRequest),
+    ) -> StreamingResponse:
+        if req.save_prompt and req.custom_prompt is not None:
+            updated_cfg = manager.config.model_copy(deep=True)
+            updated_cfg.llm.report_prompt = req.custom_prompt
+            manager.update_config(updated_cfg)
+            app.state.config = updated_cfg
+
+        def _event_gen():
+            for ev in manager.llm_summarizer.stream_report(
+                report_type=req.report_type,
+                date=req.date,
+                start_date=req.start_date,
+                end_date=req.end_date,
+                style=req.style,
+                custom_prompt=req.custom_prompt,
+            ):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/api/config")

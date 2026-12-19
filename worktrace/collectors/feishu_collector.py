@@ -84,6 +84,86 @@ _GROUP_KEYWORDS = (
 )
 _GROUP_WORD_RE = re.compile(r"\b(?:group|channel|team\s+chat)\b", re.IGNORECASE)
 
+_GENERIC_FEISHU_PEERS: frozenset[str] = frozenset({"feishu", "飞书", "lark", ""})
+_FEISHU_UI_NOISE_WORDS: frozenset[str] = frozenset(
+    {
+        "搜索",
+        "消息",
+        "云文档",
+        "工作台",
+        "日历",
+        "邮箱",
+        "任务",
+        "视频会议",
+        "会议",
+        "联系人",
+        "通讯录",
+        "更多",
+        "收藏",
+        "置顶",
+        "加急",
+        "回复",
+        "转发",
+        "复制",
+        "撤回",
+        "编辑",
+        "删除",
+        "发送",
+        "飞书",
+        "feishu",
+        "lark",
+        "search",
+        "messages",
+        "docs",
+        "workbench",
+        "calendar",
+        "mail",
+        "tasks",
+        "meetings",
+        "contacts",
+    }
+)
+_TIME_ONLY_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|今天|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])$"
+)
+_PUNCT_OR_DIGIT_ONLY_RE = re.compile(r"^[\d\s\W_]+$")
+
+
+def _extract_clean_ocr_lines(ocr_texts: list[str], max_lines: int = 20) -> list[str]:
+    """Extract meaningful conversation lines from OCR blocks, stripping UI chrome noise."""
+    cleaned_lines: list[str] = []
+    seen: set[str] = set()
+    for block in ocr_texts:
+        for raw_line in (block or "").splitlines():
+            line = raw_line.strip()
+            if len(line) < 2:
+                continue
+            if is_uia_noise_text(line):
+                continue
+            low = line.lower()
+            if low in _FEISHU_UI_NOISE_WORDS:
+                continue
+            if _TIME_ONLY_RE.match(line):
+                continue
+            if _PUNCT_OR_DIGIT_ONLY_RE.match(line):
+                continue
+            if line in seen:
+                continue
+            seen.add(line)
+            cleaned_lines.append(line[:200])
+            if len(cleaned_lines) >= max_lines:
+                return cleaned_lines
+    return cleaned_lines
+
+
+def _infer_peer_from_ocr_lines(lines: list[str]) -> str:
+    """Infer active chat/group/doc title from the first clean header-like OCR line."""
+    for line in lines:
+        s = line.strip()
+        if 2 <= len(s) <= 60 and not _TIME_ONLY_RE.match(s):
+            return s
+    return ""
+
 
 def _now_local_iso() -> str:
     return datetime.now().astimezone().isoformat()
@@ -448,22 +528,38 @@ class FeishuLocalCollector(BaseCollector):
         # Correlate input_buffers and screen_ocr_records within the session window
         input_texts = self._correlate_input_buffers(sess.started_at, sess.last_seen_at)
         ocr_texts = self._correlate_ocr_records(sess.started_at, sess.last_seen_at)
+        clean_ocr_lines = _extract_clean_ocr_lines(ocr_texts)
         clean_snippets = [s for s in sess.uia_snippets if not is_uia_noise_text(s)]
 
+        peer = sess.peer_or_channel
+        inferred_peer = ""
+        if (peer or "").strip().lower() in _GENERIC_FEISHU_PEERS and clean_ocr_lines:
+            inferred_peer = _infer_peer_from_ocr_lines(clean_ocr_lines)
+            if inferred_peer:
+                peer = inferred_peer
+
         parts: list[str] = []
-        if ocr_texts:
-            parts.append("[Screen] " + " ; ".join(ocr_texts[:3]))
+        if inferred_peer:
+            parts.append(f"[Chat] {inferred_peer}")
         if input_texts:
             parts.append("[Typed] " + " ; ".join(input_texts[:5]))
+        if clean_ocr_lines:
+            discussion_lines = [
+                ln for ln in clean_ocr_lines if ln != inferred_peer
+            ]
+            if discussion_lines:
+                parts.append("[Screen] " + " ; ".join(discussion_lines[:8]))
+            elif not inferred_peer:
+                parts.append("[Screen] " + " ; ".join(clean_ocr_lines[:8]))
         if clean_snippets:
             parts.append(" | ".join(clean_snippets[:8]))
 
         raw_summary = "\n".join(parts).strip()
-        if not raw_summary and not sess.peer_or_channel and duration_sec < 1.0:
+        if not raw_summary and not peer and duration_sec < 1.0:
             return None
 
         has_input = bool(input_texts)
-        has_view = bool(clean_snippets or ocr_texts)
+        has_view = bool(clean_snippets or clean_ocr_lines)
         if has_input and has_view:
             direction = "mixed"
         elif has_input:
@@ -471,7 +567,7 @@ class FeishuLocalCollector(BaseCollector):
         else:
             direction = "viewed"
 
-        redacted_peer = self._privacy.redact(sess.peer_or_channel)
+        redacted_peer = self._privacy.redact(peer)
         redacted_summary = self._privacy.redact(raw_summary)
 
         return self._db.insert_im_activity(

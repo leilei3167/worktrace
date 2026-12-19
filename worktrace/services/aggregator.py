@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from datetime import date as date_cls
 from datetime import datetime, timedelta
@@ -86,6 +87,29 @@ def _safe_json_list(raw: Any) -> list[Any]:
         return parsed if isinstance(parsed, list) else []
     except json.JSONDecodeError:
         return []
+
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _is_valid_hhmm(val: str) -> bool:
+    return bool(_HHMM_RE.match((val or "").strip()[:5]))
+
+
+def _card_sort_key(card: dict[str, Any]) -> str:
+    """Return HH:MM sort key for a work card, preferring valid end_time so cross-midnight cards sort accurately."""
+    end_t = str(card.get("end_time") or "").strip()
+    if _is_valid_hhmm(end_t):
+        return end_t[:5]
+    start_t = str(card.get("start_time") or "").strip()
+    if _is_valid_hhmm(start_t):
+        return start_t[:5]
+    created = str(card.get("created_at") or "").strip()
+    if "T" in created:
+        time_part = created.split("T", 1)[1][:5]
+        if _is_valid_hhmm(time_part):
+            return time_part
+    return "00:00"
 
 
 class WorkAggregator:
@@ -627,6 +651,78 @@ class WorkAggregator:
         }
 
     # ------------------------------------------------------------------
+    # Dedicated work-cards timeline (cross-midnight safe)
+    # ------------------------------------------------------------------
+    def get_work_cards_timeline(
+        self,
+        date: str,
+        project: str = "",
+        category: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return deduplicated work cards for ``date`` sorted newest-first by ``_card_sort_key``."""
+        target = (date or "").strip()[:10] or _local_today()
+        proj_filter = (project or "").strip().lower()
+        cat_filter = (category or "").strip().lower()
+
+        raw_cards = self.db.query_work_cards(start_date=target, end_date=target, limit=200)
+        deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for c in raw_cards:
+            key = (
+                str(c.get("date") or ""),
+                str(c.get("start_time") or ""),
+                str(c.get("end_time") or ""),
+                str(c.get("title") or ""),
+            )
+            existing = deduped.get(key)
+            if existing is None or int(c.get("id") or 0) > int(existing.get("id") or 0):
+                deduped[key] = c
+
+        results: list[dict[str, Any]] = []
+        for c in deduped.values():
+            c_proj = str(c.get("project") or "").strip()
+            c_cat = str(c.get("category") or "").strip()
+            if proj_filter and proj_filter not in c_proj.lower():
+                continue
+            if cat_filter and c_cat.lower() != cat_filter:
+                continue
+
+            start_t = str(c.get("start_time") or "").strip()
+            end_t = str(c.get("end_time") or "").strip()
+            is_cross_day = bool(start_t and end_t and start_t > end_t)
+            if start_t and end_t:
+                time_range = f"{start_t} - {end_t}"
+            elif start_t or end_t:
+                time_range = start_t or end_t
+            else:
+                time_range = ""
+
+            results.append(
+                {
+                    "id": c.get("id"),
+                    "source": "work_card",
+                    "date": c.get("date", target),
+                    "start_time": start_t,
+                    "end_time": end_t,
+                    "time_range": time_range,
+                    "is_cross_day": is_cross_day,
+                    "title": c.get("title", ""),
+                    "category": c_cat,
+                    "project": c_proj,
+                    "summary": str(c.get("summary") or ""),
+                    "key_outputs": _safe_json_list(c.get("key_outputs_json")),
+                    "source_refs": _safe_json_list(c.get("source_refs_json")),
+                    "generated_by": c.get("generated_by", "rule"),
+                    "created_at": c.get("created_at", ""),
+                }
+            )
+
+        results.sort(
+            key=lambda card: (_card_sort_key(card), int(card.get("id") or 0)),
+            reverse=True,
+        )
+        return results
+
+    # ------------------------------------------------------------------
     # Chronological timeline
     # ------------------------------------------------------------------
     def get_timeline(
@@ -831,7 +927,13 @@ class WorkAggregator:
         if allowed_sources is None or "work_card" in allowed_sources:
             cards = self.db.query_work_cards(start_date=target, end_date=target, limit=50)
             for c in cards:
-                ts = f"{target}T{c['start_time']}" if c.get("start_time") else f"{target}T00:00:00"
+                start_t = str(c.get("start_time") or "").strip()
+                end_t = str(c.get("end_time") or "").strip()
+                is_cross_day = bool(start_t and end_t and start_t > end_t)
+                if is_cross_day or not start_t:
+                    ts = f"{target}T{_card_sort_key(c)}"
+                else:
+                    ts = f"{target}T{start_t}"
                 full_card = str(c.get("summary") or "")
                 key_outputs = _safe_json_list(c.get("key_outputs_json"))
                 items.append(
@@ -846,8 +948,9 @@ class WorkAggregator:
                         "meta": {
                             "category": c.get("category", ""),
                             "project": c.get("project", ""),
-                            "start_time": c.get("start_time", ""),
-                            "end_time": c.get("end_time", ""),
+                            "start_time": start_t,
+                            "end_time": end_t,
+                            "is_cross_day": is_cross_day,
                             "generated_by": c.get("generated_by", ""),
                             "key_outputs": key_outputs,
                         },

@@ -16,6 +16,55 @@ from worktrace.collectors.base import BaseCollector
 from worktrace.config import AppConfig
 
 _MIN_UIA_TEXT_CHARS = 20
+_MAX_OCR_WIDTH = 1280
+_WINDOW_STABLE_WAIT_SEC = 1.5
+_VISUAL_PRIORITY_PROCESSES: frozenset[str] = frozenset(
+    {"feishu.exe", "lark.exe", "weixin.exe", "wechat.exe"}
+)
+
+
+def _create_mss_instance() -> Any:
+    import mss
+
+    mss_cls = getattr(mss, "MSS", None)
+    if mss_cls is not None:
+        return mss_cls()
+    return mss.mss()
+
+
+def _is_visual_priority_process(process_name: str) -> bool:
+    proc_lower = (process_name or "").strip().lower()
+    if proc_lower in _VISUAL_PRIORITY_PROCESSES:
+        return True
+    return any(tok in proc_lower for tok in ("feishu", "lark", "weixin", "wechat"))
+
+
+def _clamp_window_region(
+    rect: Optional[tuple[int, int, int, int]],
+    virtual_bounds: dict[str, int],
+    fallback_monitor: dict[str, int],
+) -> dict[str, int]:
+    if not rect:
+        return fallback_monitor
+    left, top, width, height = rect
+    right = left + width
+    bottom = top + height
+
+    v_left = int(virtual_bounds.get("left", 0))
+    v_top = int(virtual_bounds.get("top", 0))
+    v_right = v_left + int(virtual_bounds.get("width", 0))
+    v_bottom = v_top + int(virtual_bounds.get("height", 0))
+
+    c_left = max(left, v_left)
+    c_top = max(top, v_top)
+    c_right = min(right, v_right)
+    c_bottom = min(bottom, v_bottom)
+    c_width = c_right - c_left
+    c_height = c_bottom - c_top
+
+    if c_width < 80 or c_height < 80:
+        return fallback_monitor
+    return {"left": c_left, "top": c_top, "width": c_width, "height": c_height}
 
 
 def compute_dhash(img: Image.Image, hash_size: int = 8) -> str:
@@ -47,9 +96,7 @@ def capture_redacted_screenshot_jpeg_b64(
 ) -> Optional[str]:
     """Capture the primary monitor in-memory, downscale, and return base64 JPEG (zero disk files)."""
     try:
-        import mss
-
-        with mss.mss() as sct:
+        with _create_mss_instance() as sct:
             monitors = sct.monitors
             monitor = monitors[1] if len(monitors) > 1 else monitors[0]
             shot = sct.grab(monitor)
@@ -85,9 +132,33 @@ class ScreenContentCollector(BaseCollector):
         super().__init__(config, db, privacy)
         self._last_uia_hashes: dict[int, str] = {}
         self._last_dhash: str = ""
+        self._last_dhash_by_hwnd: dict[int, str] = {}
+        self._last_hwnd: int = 0
+        self._hwnd_stable_since: float = 0.0
+        self._captured_for_current_hwnd: bool = False
+        self._hwnd_stable_wait_sec: float = _WINDOW_STABLE_WAIT_SEC
         self._uia_consecutive_errors: int = 0
         self._uia_backoff_until: float = 0.0
         self._ocr_engine: Optional[Any] = None
+        self._last_trigger_reason: Optional[str] = None
+        self._last_skip_reason: Optional[str] = None
+        self._last_capture_method: Optional[str] = None
+        self._last_capture_ms: Optional[float] = None
+        self._captures_count: int = 0
+
+    def status(self) -> dict[str, Any]:
+        base = super().status()
+        with self._lock:
+            base.update(
+                {
+                    "last_trigger_reason": self._last_trigger_reason,
+                    "last_skip_reason": self._last_skip_reason,
+                    "last_capture_method": self._last_capture_method,
+                    "last_capture_ms": self._last_capture_ms,
+                    "captures_count": self._captures_count,
+                }
+            )
+        return base
 
     def is_enabled(self, config: AppConfig) -> bool:
         return bool(
@@ -108,18 +179,34 @@ class ScreenContentCollector(BaseCollector):
         if self._ocr_engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._ocr_engine = RapidOCR()
+            try:
+                self._ocr_engine = RapidOCR(intra_op_num_threads=2)
+            except TypeError:
+                self._ocr_engine = RapidOCR()
         return self._ocr_engine
 
-    def _capture_screen_pil(self) -> Optional[Image.Image]:
-        """Capture the primary monitor purely in memory; never write to disk."""
-        import mss
+    def _capture_screen_pil(self, hwnd: int = 0) -> Optional[Image.Image]:
+        """Capture the foreground window (or primary monitor) purely in memory; never write to disk."""
+        try:
+            with _create_mss_instance() as sct:
+                monitors = sct.monitors
+                virtual = monitors[0]
+                primary = monitors[1] if len(monitors) > 1 else monitors[0]
+                rect = win32_utils.get_window_rect(hwnd) if hwnd else None
+                region = _clamp_window_region(rect, virtual, primary)
+                shot = sct.grab(region)
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        except Exception:
+            return None
 
-        with mss.mss() as sct:
-            monitors = sct.monitors
-            monitor = monitors[1] if len(monitors) > 1 else monitors[0]
-            shot = sct.grab(monitor)
-            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        if img.width > _MAX_OCR_WIDTH:
+            ratio = _MAX_OCR_WIDTH / float(img.width)
+            new_height = max(1, int(round(img.height * ratio)))
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            resized = img.resize((_MAX_OCR_WIDTH, new_height), resampling)
+            img.close()
+            return resized
+        return img
 
     def _run_ram_ocr(self, img: Image.Image) -> str:
         """Run RapidOCR directly on an in-memory numpy array."""
@@ -135,10 +222,47 @@ class ScreenContentCollector(BaseCollector):
         ]
         return "\n".join(lines)
 
+    def _record_skip(self, reason: str, **extra: Any) -> dict[str, Any]:
+        with self._lock:
+            self._last_skip_reason = reason
+        return {"skipped": reason, **extra}
+
+    def _record_capture(
+        self,
+        *,
+        row_id: Optional[int],
+        capture_method: str,
+        trigger_reason: str,
+        elapsed_ms: float,
+        chars: Optional[int] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._last_trigger_reason = trigger_reason
+            self._last_skip_reason = None
+            self._last_capture_method = capture_method
+            self._last_capture_ms = round(max(0.0, elapsed_ms), 1)
+            self._captures_count += 1
+        out: dict[str, Any] = {
+            "row_id": row_id,
+            "capture_method": capture_method,
+            "trigger_reason": trigger_reason,
+            "capture_ms": round(max(0.0, elapsed_ms), 1),
+        }
+        if chars is not None:
+            out["chars"] = chars
+        return out
+
     def _collect_once(self) -> dict[str, Any]:
+        t0 = time.monotonic()
         info = win32_utils.get_foreground_window_info()
         if not info.hwnd and not info.process_name:
-            return {"skipped": "no_window"}
+            return self._record_skip("no_window")
+
+        now = time.monotonic()
+        if info.hwnd != self._last_hwnd:
+            self._last_hwnd = info.hwnd
+            self._hwnd_stable_since = now
+            self._captured_for_current_hwnd = False
 
         is_pwd = win32_utils.is_focused_control_password()
         url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
@@ -149,15 +273,20 @@ class ScreenContentCollector(BaseCollector):
             is_password=is_pwd,
         )
         if blocked:
-            return {"skipped": reason}
+            return self._record_skip(reason)
 
         safe_title = self._privacy.redact(info.window_title)
         safe_url = self._privacy.redact(url)
         uia_cfg = self._config.collectors.uia_semantic
         ram_cfg = self._config.collectors.ram_ocr
 
+        is_visual_priority = _is_visual_priority_process(info.process_name)
         uia_text = ""
-        if uia_cfg.enabled and time.monotonic() >= self._uia_backoff_until:
+        if (
+            not is_visual_priority
+            and uia_cfg.enabled
+            and time.monotonic() >= self._uia_backoff_until
+        ):
             try:
                 uia_text = win32_utils.extract_uia_semantic_text(
                     info.hwnd,
@@ -170,13 +299,6 @@ class ScreenContentCollector(BaseCollector):
                 backoff = min(60.0, 2.0 ** min(self._uia_consecutive_errors, 6))
                 self._uia_backoff_until = time.monotonic() + backoff
                 uia_text = ""
-
-        proc_lower = (info.process_name or "").strip().lower()
-        is_feishu_proc = (
-            proc_lower in {"feishu.exe", "lark.exe", "feishu", "lark"}
-            or "feishu" in proc_lower
-            or "lark" in proc_lower
-        )
 
         uia_ok = len(uia_text.strip()) >= _MIN_UIA_TEXT_CHARS
         uia_row_id: Optional[int] = None
@@ -195,35 +317,59 @@ class ScreenContentCollector(BaseCollector):
                     url=safe_url,
                     frame_hash=text_hash,
                 )
-                if not is_feishu_proc and (ram_cfg.fallback_only or not ram_cfg.enabled):
-                    return {
-                        "row_id": uia_row_id,
-                        "capture_method": "uia_semantic",
-                        "chars": len(redacted_uia),
-                    }
-            elif not is_feishu_proc and (ram_cfg.fallback_only or not ram_cfg.enabled):
-                return {"skipped": "uia_unchanged"}
+                self._captured_for_current_hwnd = True
+                if not is_visual_priority and (ram_cfg.fallback_only or not ram_cfg.enabled):
+                    return self._record_capture(
+                        row_id=uia_row_id,
+                        capture_method="uia_semantic",
+                        trigger_reason="uia_update",
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        chars=len(redacted_uia),
+                    )
+            elif not is_visual_priority and (ram_cfg.fallback_only or not ram_cfg.enabled):
+                return self._record_skip("uia_unchanged")
 
-        if ram_cfg.enabled and (is_feishu_proc or not ram_cfg.fallback_only or not uia_ok):
-            img = self._capture_screen_pil()
+        if ram_cfg.enabled and (is_visual_priority or not ram_cfg.fallback_only or not uia_ok):
+            img = self._capture_screen_pil(info.hwnd)
             if img is None:
-                return {"skipped": "capture_failed"}
+                return self._record_skip("capture_failed")
             try:
                 dhash = compute_dhash(img)
-                if (
-                    self._last_dhash
-                    and hamming_distance(self._last_dhash, dhash)
-                    < ram_cfg.min_dhash_distance
-                ):
-                    return {"skipped": "dhash_unchanged", "dhash": dhash}
+                prev_dhash = self._last_dhash_by_hwnd.get(info.hwnd, "")
+                dhash_dist = hamming_distance(prev_dhash, dhash)
+                stable_sec = time.monotonic() - self._hwnd_stable_since
+
+                trigger_reason: Optional[str] = None
+                if not self._captured_for_current_hwnd:
+                    if stable_sec >= self._hwnd_stable_wait_sec:
+                        trigger_reason = "window_switch"
+                    elif dhash_dist >= ram_cfg.min_dhash_distance:
+                        trigger_reason = "visual_change"
+                    else:
+                        return self._record_skip("window_settling", dhash=dhash)
+                elif dhash_dist >= ram_cfg.min_dhash_distance:
+                    trigger_reason = "visual_change"
+                else:
+                    return self._record_skip("dhash_unchanged", dhash=dhash)
+
+                try:
+                    ocr_text = self._run_ram_ocr(img)
+                except Exception as exc:
+                    return self._record_skip(
+                        f"ocr_error:{type(exc).__name__}",
+                        error=str(exc),
+                        dhash=dhash,
+                    )
+
                 self._last_dhash = dhash
-                ocr_text = self._run_ram_ocr(img)
+                self._last_dhash_by_hwnd[info.hwnd] = dhash
+                self._captured_for_current_hwnd = True
             finally:
                 img.close()
                 del img
 
             if not ocr_text.strip():
-                return {"skipped": "empty_ocr"}
+                return self._record_skip("empty_ocr")
 
             redacted_ocr = self._privacy.redact(ocr_text)
             row_id = self._db.insert_ocr_record(
@@ -235,12 +381,19 @@ class ScreenContentCollector(BaseCollector):
                 url=safe_url,
                 frame_hash=dhash,
             )
-            return {
-                "row_id": row_id,
-                "capture_method": "ram_ocr",
-                "chars": len(redacted_ocr),
-            }
+            return self._record_capture(
+                row_id=row_id,
+                capture_method="ram_ocr",
+                trigger_reason=trigger_reason,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                chars=len(redacted_ocr),
+            )
 
         if uia_row_id is not None:
-            return {"row_id": uia_row_id, "capture_method": "uia_semantic"}
-        return {"skipped": "no_content"}
+            return self._record_capture(
+                row_id=uia_row_id,
+                capture_method="uia_semantic",
+                trigger_reason="uia_update",
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        return self._record_skip("no_content")

@@ -103,8 +103,19 @@ if _IS_WINDOWS:
             ("dwTime", wintypes.DWORD),
         ]
 
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
     _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = wintypes.HWND
+
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
 
     _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     _user32.GetWindowTextLengthW.restype = ctypes.c_int
@@ -219,6 +230,23 @@ def get_foreground_window_info() -> WindowInfo:
         return WindowInfo()
 
 
+def get_window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:
+    """Return ``(left, top, width, height)`` for ``hwnd`` when size is at least 80x80."""
+    if not _IS_WINDOWS or not hwnd:
+        return None
+    try:
+        rect = _RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width < 80 or height < 80:
+            return None
+        return (int(rect.left), int(rect.top), width, height)
+    except Exception:
+        return None
+
+
 def get_idle_seconds() -> float:
     """Return seconds elapsed since the last keyboard or mouse input."""
     if not _IS_WINDOWS:
@@ -327,6 +355,8 @@ def set_auto_start_enabled(
 # Bounded Windows UI Automation helpers
 # ----------------------------------------------------------------------
 _uia_thread_local = threading.local()
+_uia_call_lock = threading.Lock()
+_MAX_UIA_TIMEOUT_SEC = 0.15
 
 
 def _get_uia() -> Optional[Any]:
@@ -355,6 +385,20 @@ def _get_control_value(ctrl: Any, auto: Any) -> str:
     return ""
 
 
+def _get_control_text_pattern(ctrl: Any, auto: Any, max_chars: int = 1000) -> str:
+    try:
+        pattern = ctrl.GetPattern(auto.PatternId.TextPattern)
+        if pattern is not None:
+            doc_range = getattr(pattern, "DocumentRange", None)
+            if doc_range is not None:
+                val = doc_range.GetText(max_chars)
+                if isinstance(val, str):
+                    return val.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _looks_like_url(text: str) -> bool:
     s = text.strip()
     if not s or " " in s or "\n" in s:
@@ -370,12 +414,15 @@ def extract_browser_url(
     """Extract the active address bar URL from supported browsers using bounded UIA."""
     if not hwnd or process_name.strip().lower() not in _BROWSER_PROCESSES:
         return ""
-    auto = _get_uia()
-    if auto is None:
+    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_UIA_TIMEOUT_SEC))
+    if not _uia_call_lock.acquire(timeout=bounded_timeout):
         return ""
-
-    deadline = time.monotonic() + timeout_sec
     try:
+        auto = _get_uia()
+        if auto is None:
+            return ""
+
+        deadline = time.monotonic() + bounded_timeout
         root = auto.ControlFromHandle(hwnd)
         if root is None:
             return ""
@@ -410,21 +457,55 @@ def extract_browser_url(
                 continue
     except Exception:
         return ""
+    finally:
+        _uia_call_lock.release()
     return ""
 
 
-def is_focused_control_password() -> bool:
+def get_focused_control_text(timeout_sec: float = 0.12) -> tuple[str, bool]:
+    """Safely inspect the focused UIA control and return ``(committed_text, is_password)``."""
+    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_UIA_TIMEOUT_SEC))
+    if not _uia_call_lock.acquire(timeout=bounded_timeout):
+        return ("", False)
+    try:
+        auto = _get_uia()
+        if auto is None:
+            return ("", False)
+        ctrl = auto.GetFocusedControl()
+        if ctrl is None:
+            return ("", False)
+        if bool(getattr(ctrl, "IsPassword", False)):
+            return ("", True)
+        val = _get_control_value(ctrl, auto)
+        if val:
+            return (val, False)
+        doc_txt = _get_control_text_pattern(ctrl, auto, max_chars=1000)
+        if doc_txt:
+            return (doc_txt, False)
+        return ("", False)
+    except Exception:
+        return ("", False)
+    finally:
+        _uia_call_lock.release()
+
+
+def is_focused_control_password(timeout_sec: float = 0.12) -> bool:
     """Return True if the currently focused UIA control is a password field."""
-    auto = _get_uia()
-    if auto is None:
+    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_UIA_TIMEOUT_SEC))
+    if not _uia_call_lock.acquire(timeout=bounded_timeout):
         return False
     try:
+        auto = _get_uia()
+        if auto is None:
+            return False
         ctrl = auto.GetFocusedControl()
         if ctrl is None:
             return False
         return bool(getattr(ctrl, "IsPassword", False))
     except Exception:
         return False
+    finally:
+        _uia_call_lock.release()
 
 
 UIA_SHELL_NOISE_TOKENS: frozenset[str] = frozenset(
@@ -465,47 +546,55 @@ def extract_uia_semantic_text(
     """Extract deduplicated visible text via BFS strictly bounded by depth, nodes, and time."""
     if not hwnd:
         return ""
-    auto = _get_uia()
-    if auto is None:
+    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_UIA_TIMEOUT_SEC))
+    if not _uia_call_lock.acquire(timeout=bounded_timeout):
         return ""
+    try:
+        auto = _get_uia()
+        if auto is None:
+            return ""
 
-    deadline = time.monotonic() + timeout_sec
-    root = auto.ControlFromHandle(hwnd)
-    if root is None:
-        return ""
+        deadline = time.monotonic() + bounded_timeout
+        root = auto.ControlFromHandle(hwnd)
+        if root is None:
+            return ""
 
-    queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
-    visited = 0
-    lines: list[str] = []
-    seen: set[str] = set()
+        queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
+        visited = 0
+        lines: list[str] = []
+        seen: set[str] = set()
 
-    while queue and visited < max_nodes and time.monotonic() < deadline:
-        ctrl, depth = queue.popleft()
-        visited += 1
-        try:
-            if getattr(ctrl, "IsPassword", False):
+        while queue and visited < max_nodes and time.monotonic() < deadline:
+            ctrl, depth = queue.popleft()
+            visited += 1
+            try:
+                if getattr(ctrl, "IsPassword", False):
+                    continue
+
+                candidates: list[str] = []
+                name = (getattr(ctrl, "Name", None) or "").strip()
+                if name:
+                    candidates.append(name)
+
+                val = _get_control_value(ctrl, auto)
+                if val:
+                    candidates.append(val)
+
+                for raw in candidates:
+                    for line in raw.splitlines():
+                        cleaned = line.strip()
+                        if cleaned and not is_uia_noise_text(cleaned) and cleaned not in seen:
+                            seen.add(cleaned)
+                            lines.append(cleaned)
+
+                if depth < max_depth and time.monotonic() < deadline:
+                    for child in ctrl.GetChildren():
+                        queue.append((child, depth + 1))
+            except Exception:
                 continue
 
-            candidates: list[str] = []
-            name = (getattr(ctrl, "Name", None) or "").strip()
-            if name:
-                candidates.append(name)
-
-            val = _get_control_value(ctrl, auto)
-            if val:
-                candidates.append(val)
-
-            for raw in candidates:
-                for line in raw.splitlines():
-                    cleaned = line.strip()
-                    if cleaned and not is_uia_noise_text(cleaned) and cleaned not in seen:
-                        seen.add(cleaned)
-                        lines.append(cleaned)
-
-            if depth < max_depth and time.monotonic() < deadline:
-                for child in ctrl.GetChildren():
-                    queue.append((child, depth + 1))
-        except Exception:
-            continue
-
-    return "\n".join(lines)
+        return "\n".join(lines)
+    except Exception:
+        return ""
+    finally:
+        _uia_call_lock.release()

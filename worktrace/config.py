@@ -59,6 +59,7 @@ class KeyboardBufferCollectorConfig(BaseModel):
     enabled: bool = True
     idle_flush_sec: float = 4.0
     max_buffer_chars: int = 500
+    capture_raw_keys: bool = False
 
 
 class ClipboardCollectorConfig(BaseModel):

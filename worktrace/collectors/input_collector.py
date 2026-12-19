@@ -1,7 +1,8 @@
-"""Password-safe semantic keyboard input buffer collector."""
+"""Password-safe committed IME text and optional raw keyboard input buffer collector."""
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from typing import Any, Optional
@@ -12,7 +13,7 @@ from worktrace.config import AppConfig
 
 
 class KeyboardBufferCollector(BaseCollector):
-    """Aggregates printable keystrokes into semantic segments with privacy/password guards."""
+    """Captures committed IME text (default) and optionally aggregates raw keystrokes."""
 
     name = "keyboard_buffer"
 
@@ -26,6 +27,14 @@ class KeyboardBufferCollector(BaseCollector):
         self._process_name: str = ""
         self._window_title: str = ""
         self._listener: Optional[Any] = None
+        # Committed IME text tracking
+        self._last_committed_by_hwnd: dict[int, str] = {}
+        self._last_focused_hwnd: int = 0
+        self._last_focused_proc: str = ""
+        self._last_focused_title: str = ""
+        self._last_focused_text: str = ""
+        self._last_focused_changed_at: Optional[float] = None
+        self._last_focused_started_at: Optional[str] = None
 
     def is_enabled(self, config: AppConfig) -> bool:
         return bool(config.collectors.keyboard_buffer.enabled)
@@ -77,6 +86,71 @@ class KeyboardBufferCollector(BaseCollector):
         )
         return blocked, info
 
+    def _persist_committed_text(
+        self,
+        *,
+        hwnd: int,
+        process_name: str,
+        window_title: str,
+        text: str,
+        reason: str,
+        started_at: Optional[str] = None,
+    ) -> Optional[int]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return None
+        if self._privacy.is_paused():
+            return None
+
+        text_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        with self._buf_lock:
+            if self._last_committed_by_hwnd.get(hwnd) == text_hash:
+                return None
+            self._last_committed_by_hwnd[hwnd] = text_hash
+
+        redacted = self._privacy.redact(cleaned)
+        safe_title = self._privacy.redact(window_title)
+        now_ts = win32_utils.now_iso()
+        return self._db.insert_input_buffer(
+            started_at=started_at or now_ts,
+            ended_at=now_ts,
+            process_name=process_name,
+            window_title=safe_title,
+            text_content=redacted,
+            flush_reason=reason,
+        )
+
+    def capture_committed_text(self, reason: str = "ime_commit") -> Optional[int]:
+        """Inspect the focused UIA control and persist committed text with privacy & password guards."""
+        if self._privacy.is_paused():
+            return None
+        info = win32_utils.get_foreground_window_info()
+        text, is_pwd = win32_utils.get_focused_control_text()
+        if is_pwd:
+            with self._buf_lock:
+                self._last_focused_text = ""
+                self._last_focused_changed_at = None
+            return None
+        blocked, _ = self._privacy.is_blocked(
+            process_name=info.process_name,
+            window_title=info.window_title,
+            is_password=is_pwd,
+        )
+        if blocked:
+            with self._buf_lock:
+                self._last_focused_text = ""
+                self._last_focused_changed_at = None
+            return None
+        if not text or not text.strip():
+            return None
+        return self._persist_committed_text(
+            hwnd=info.hwnd,
+            process_name=info.process_name,
+            window_title=info.window_title,
+            text=text,
+            reason=reason,
+        )
+
     def _on_press(self, key: Any) -> None:
         try:
             char = getattr(key, "char", None)
@@ -95,6 +169,9 @@ class KeyboardBufferCollector(BaseCollector):
             return
         if char in ("\n", "\r"):
             self.handle_special_key("enter")
+            return
+
+        if not self._config.collectors.keyboard_buffer.capture_raw_keys:
             return
 
         blocked, info = self._check_privacy_and_context()
@@ -134,14 +211,18 @@ class KeyboardBufferCollector(BaseCollector):
     def handle_special_key(self, key_name: str) -> None:
         """Process a special key by name (enter, backspace, space, tab)."""
         norm = (key_name or "").strip().lower()
-        blocked, info = self._check_privacy_and_context()
+        blocked, _ = self._check_privacy_and_context()
         if blocked:
             with self._buf_lock:
                 self._clear_buffer_locked()
             return
 
         if norm in ("enter", "return"):
-            self.flush_buffer(reason="enter")
+            if self._config.collectors.keyboard_buffer.capture_raw_keys:
+                self.flush_buffer(reason="enter")
+            self.capture_committed_text(reason="enter")
+            return
+        if not self._config.collectors.keyboard_buffer.capture_raw_keys:
             return
         if norm == "space":
             self.handle_key_char(" ")
@@ -188,19 +269,108 @@ class KeyboardBufferCollector(BaseCollector):
         if self._privacy.is_paused():
             with self._buf_lock:
                 self._clear_buffer_locked()
+                self._last_focused_text = ""
+                self._last_focused_changed_at = None
             return {"skipped": "privacy_paused"}
 
-        should_flush = False
-        idle_sec = float(self._config.collectors.keyboard_buffer.idle_flush_sec)
-        with self._buf_lock:
-            if (
-                self._chars
-                and self._last_key_time is not None
-                and (time.monotonic() - self._last_key_time) >= idle_sec
-            ):
-                should_flush = True
+        flushed_raw_id: Optional[int] = None
+        if self._config.collectors.keyboard_buffer.capture_raw_keys:
+            should_flush = False
+            idle_sec = float(self._config.collectors.keyboard_buffer.idle_flush_sec)
+            with self._buf_lock:
+                if (
+                    self._chars
+                    and self._last_key_time is not None
+                    and (time.monotonic() - self._last_key_time) >= idle_sec
+                ):
+                    should_flush = True
+            if should_flush:
+                flushed_raw_id = self.flush_buffer(reason="idle")
 
-        if should_flush:
-            row_id = self.flush_buffer(reason="idle")
-            return {"flushed": row_id is not None, "row_id": row_id}
-        return {"flushed": False}
+        # Periodic committed IME text check (window switch + idle stabilization)
+        info = win32_utils.get_foreground_window_info()
+        text, is_pwd = win32_utils.get_focused_control_text()
+        blocked, _ = self._privacy.is_blocked(
+            process_name=info.process_name,
+            window_title=info.window_title,
+            is_password=is_pwd,
+        )
+
+        ime_row_id: Optional[int] = None
+        now = time.monotonic()
+        idle_sec = float(self._config.collectors.keyboard_buffer.idle_flush_sec)
+
+        prev_to_flush: Optional[tuple[int, str, str, str, Optional[str]]] = None
+        curr_to_flush: Optional[tuple[int, str, str, str, Optional[str]]] = None
+
+        with self._buf_lock:
+            if info.hwnd != self._last_focused_hwnd:
+                if self._last_focused_text.strip():
+                    prev_to_flush = (
+                        self._last_focused_hwnd,
+                        self._last_focused_proc,
+                        self._last_focused_title,
+                        self._last_focused_text,
+                        self._last_focused_started_at,
+                    )
+                self._last_focused_hwnd = info.hwnd
+                self._last_focused_proc = info.process_name
+                self._last_focused_title = info.window_title
+                if not blocked and not is_pwd and text.strip():
+                    self._last_focused_text = text.strip()
+                    self._last_focused_changed_at = now
+                    self._last_focused_started_at = win32_utils.now_iso()
+                else:
+                    self._last_focused_text = ""
+                    self._last_focused_changed_at = None
+                    self._last_focused_started_at = None
+            elif blocked or is_pwd:
+                self._last_focused_text = ""
+                self._last_focused_changed_at = None
+                self._last_focused_started_at = None
+            else:
+                cleaned = (text or "").strip()
+                if cleaned != self._last_focused_text:
+                    self._last_focused_text = cleaned
+                    self._last_focused_proc = info.process_name
+                    self._last_focused_title = info.window_title
+                    self._last_focused_changed_at = now if cleaned else None
+                    self._last_focused_started_at = win32_utils.now_iso() if cleaned else None
+                elif (
+                    cleaned
+                    and self._last_focused_changed_at is not None
+                    and (now - self._last_focused_changed_at) >= idle_sec
+                ):
+                    curr_to_flush = (
+                        self._last_focused_hwnd,
+                        self._last_focused_proc,
+                        self._last_focused_title,
+                        cleaned,
+                        self._last_focused_started_at,
+                    )
+                    self._last_focused_changed_at = None
+
+        if prev_to_flush is not None:
+            p_hwnd, p_proc, p_title, p_text, p_started = prev_to_flush
+            ime_row_id = self._persist_committed_text(
+                hwnd=p_hwnd,
+                process_name=p_proc,
+                window_title=p_title,
+                text=p_text,
+                reason="window_change",
+                started_at=p_started,
+            ) or ime_row_id
+
+        if curr_to_flush is not None:
+            c_hwnd, c_proc, c_title, c_text, c_started = curr_to_flush
+            ime_row_id = self._persist_committed_text(
+                hwnd=c_hwnd,
+                process_name=c_proc,
+                window_title=c_title,
+                text=c_text,
+                reason="ime_commit",
+                started_at=c_started,
+            ) or ime_row_id
+
+        row_id = flushed_raw_id if flushed_raw_id is not None else ime_row_id
+        return {"flushed": row_id is not None, "row_id": row_id}

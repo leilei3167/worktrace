@@ -203,7 +203,7 @@ def test_screen_content_ram_ocr_zero_files_on_disk(env, monkeypatch) -> None:
     )
 
     img1 = _make_pattern_image(1)
-    monkeypatch.setattr(collector, "_capture_screen_pil", lambda: img1.copy())
+    monkeypatch.setattr(collector, "_capture_screen_pil", lambda hwnd=0: img1.copy())
 
     # Fake RapidOCR engine returning numpy-processed text
     fake_engine = MagicMock(
@@ -228,7 +228,7 @@ def test_screen_content_ram_ocr_zero_files_on_disk(env, monkeypatch) -> None:
 
     # Different frame -> OCR runs again
     img2 = _make_pattern_image(2)
-    monkeypatch.setattr(collector, "_capture_screen_pil", lambda: img2.copy())
+    monkeypatch.setattr(collector, "_capture_screen_pil", lambda hwnd=0: img2.copy())
     res3 = collector.sync_now()
     assert res3["capture_method"] == "ram_ocr"
     assert fake_engine.call_count == 2
@@ -283,6 +283,7 @@ def test_keyboard_buffer_aggregation_backspace_flush_and_password_guard(env, mon
     cfg, db, privacy, _ = env
     cfg.collectors.keyboard_buffer.max_buffer_chars = 50
     cfg.collectors.keyboard_buffer.idle_flush_sec = 0.05
+    cfg.collectors.keyboard_buffer.capture_raw_keys = True
     collector = KeyboardBufferCollector(cfg, db, privacy)
 
     state = {"proc": "notepad.exe", "title": "Draft", "hwnd": 1, "pwd": False}
@@ -297,6 +298,7 @@ def test_keyboard_buffer_aggregation_backspace_flush_and_password_guard(env, mon
         ),
     )
     monkeypatch.setattr(win32_utils, "is_focused_control_password", lambda: state["pwd"])
+    monkeypatch.setattr(win32_utils, "get_focused_control_text", lambda timeout_sec=0.12: ("", state["pwd"]))
 
     # Type "hellx" -> backspace -> "o " -> "sk-1234567890abcdef1234" -> enter
     for ch in "hellx":
@@ -353,6 +355,7 @@ def test_clipboard_collector_sequence_dedup_trim_and_privacy(env, monkeypatch) -
         lambda: WindowInfo(hwnd=1, pid=1, process_name=state["proc"], window_title=state["title"]),
     )
     monkeypatch.setattr(win32_utils, "is_focused_control_password", lambda: state["pwd"])
+    monkeypatch.setattr(win32_utils, "get_focused_control_text", lambda timeout_sec=0.12: ("", state["pwd"]))
     monkeypatch.setattr(win32_utils, "get_clipboard_text", lambda: state["text"])
 
     res1 = collector.sync_now()

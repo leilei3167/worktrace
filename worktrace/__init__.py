@@ -1,3 +1,3 @@
 """WorkTrace: local-first, privacy-guarded Windows work activity tracker and MCP server."""
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"

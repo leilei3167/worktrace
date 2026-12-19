@@ -6,7 +6,7 @@ import json
 import re
 import threading
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 import httpx
@@ -322,7 +322,7 @@ class LLMSummarizer:
             "memory_path": str(memory_path),
         }
 
-    def generate_report(
+    def _prepare_report_request(
         self,
         report_type: str = "daily",
         date: str | None = None,
@@ -331,15 +331,6 @@ class LLMSummarizer:
         style: str = "concise",
         custom_prompt: str | None = None,
     ) -> dict[str, Any]:
-        """Generate a daily/weekly Markdown report using the configured LLM."""
-        if not self.is_configured():
-            return {
-                "ok": False,
-                "llm_configured": False,
-                "reason": "llm_not_configured",
-                "message": "请先在配置中心启用并配置 LLM 接口后自动生成日报/周报",
-            }
-
         _, base_url, api_key, model, _ = self._get_llm_settings()
         with self._lock:
             saved_report_prompt = (self._config.llm.report_prompt or "").strip()
@@ -384,18 +375,62 @@ class LLMSummarizer:
         if include_raw and "raw_details" in summary:
             compact_summary["raw_details"] = summary["raw_details"]
 
+        return {
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "report_type": rtype,
+            "start_date": start,
+            "end_date": end,
+            "report_label": report_label,
+            "system_prompt": system_prompt,
+            "user_content": (
+                f"请基于以下 {start} 至 {end} 的工作活动数据生成 Markdown {report_label}：\n"
+                + json.dumps(compact_summary, ensure_ascii=False)
+            ),
+            "summary": summary,
+        }
+
+    def generate_report(
+        self,
+        report_type: str = "daily",
+        date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        style: str = "concise",
+        custom_prompt: str | None = None,
+    ) -> dict[str, Any]:
+        """Generate a daily/weekly Markdown report using the configured LLM."""
+        if not self.is_configured():
+            return {
+                "ok": False,
+                "llm_configured": False,
+                "reason": "llm_not_configured",
+                "message": "请先在配置中心启用并配置 LLM 接口后自动生成日报/周报",
+            }
+
+        req = self._prepare_report_request(
+            report_type=report_type,
+            date=date,
+            start_date=start_date,
+            end_date=end_date,
+            style=style,
+            custom_prompt=custom_prompt,
+        )
+        base_url = req["base_url"]
+        api_key = req["api_key"]
+        model = req["model"]
+        rtype = req["report_type"]
+        start = req["start_date"]
+        end = req["end_date"]
+        summary = req["summary"]
+
         url = f"{base_url}/chat/completions"
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": (
-                        f"请基于以下 {start} 至 {end} 的工作活动数据生成 Markdown {report_label}：\n"
-                        + json.dumps(compact_summary, ensure_ascii=False)
-                    ),
-                },
+                {"role": "system", "content": req["system_prompt"]},
+                {"role": "user", "content": req["user_content"]},
             ],
             "temperature": 0.3,
         }
@@ -430,6 +465,131 @@ class LLMSummarizer:
             "model": model,
             "markdown": markdown,
             "summary": summary,
+        }
+
+    def stream_report(
+        self,
+        report_type: str = "daily",
+        date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        style: str = "concise",
+        custom_prompt: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream a daily/weekly Markdown report via SSE-compatible event dicts."""
+        if not self.is_configured():
+            yield {
+                "type": "error",
+                "reason": "llm_not_configured",
+                "message": "请先在配置中心配置并启用 LLM",
+            }
+            return
+
+        yield {
+            "type": "stage",
+            "stage": "aggregating",
+            "message": "正在汇总本地工作轨迹、AI 对话与飞书记录...",
+        }
+
+        req = self._prepare_report_request(
+            report_type=report_type,
+            date=date,
+            start_date=start_date,
+            end_date=end_date,
+            style=style,
+            custom_prompt=custom_prompt,
+        )
+        base_url = req["base_url"]
+        api_key = req["api_key"]
+        model = req["model"]
+        start = req["start_date"]
+        end = req["end_date"]
+
+        yield {
+            "type": "stage",
+            "stage": "generating",
+            "message": f"正在调用 {model} 流式生成...",
+        }
+
+        url = f"{base_url}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": req["system_prompt"]},
+                {"role": "user", "content": req["user_content"]},
+            ],
+            "temperature": 0.3,
+            "stream": True,
+        }
+
+        chunks: list[str] = []
+        try:
+            with httpx.Client(timeout=90.0) as client:
+                with client.stream(
+                    "POST",
+                    url,
+                    headers=self._build_headers(api_key),
+                    json=payload,
+                ) as resp:
+                    resp.raise_for_status()
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in content_type:
+                        raw_bytes = resp.read()
+                        data = json.loads(raw_bytes.decode("utf-8"))
+                        choices = data.get("choices") or []
+                        content = ""
+                        if choices and isinstance(choices[0], dict):
+                            content = str(
+                                (choices[0].get("message") or {}).get("content") or ""
+                            )
+                        if content:
+                            chunks.append(content)
+                            yield {"type": "delta", "content": content}
+                    else:
+                        for raw_line in resp.iter_lines():
+                            line = (raw_line or "").strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                event_obj = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = event_obj.get("choices") or []
+                            if not choices or not isinstance(choices[0], dict):
+                                continue
+                            choice0 = choices[0]
+                            delta_text = str(
+                                (choice0.get("delta") or {}).get("content") or ""
+                            )
+                            if not delta_text:
+                                msg_text = str(
+                                    (choice0.get("message") or {}).get("content") or ""
+                                )
+                                delta_text = msg_text
+                            if delta_text:
+                                chunks.append(delta_text)
+                                yield {"type": "delta", "content": delta_text}
+        except Exception as exc:
+            yield {
+                "type": "error",
+                "reason": "stream_error",
+                "message": f"{type(exc).__name__}: {exc}",
+            }
+            return
+
+        full_md = "".join(chunks)
+        yield {
+            "type": "done",
+            "markdown": full_md,
+            "model": model,
+            "start_date": start,
+            "end_date": end,
+            "char_count": len(full_md),
         }
 
     def extract_activity_summary(
