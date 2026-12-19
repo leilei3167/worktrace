@@ -372,3 +372,37 @@ def test_tray_icon_menu_and_cli_parser(tmp_path: Path) -> None:
     args_mcp = parser.parse_args(["--mcp-stdio", "--data-dir", str(tmp_path)])
     assert args_mcp.mcp_stdio is True
     assert args_mcp.data_dir == str(tmp_path)
+
+
+def test_frozen_mode_mcp_snippets_and_static_dir(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from worktrace.config import AppConfig
+    from worktrace.web.app import _build_mcp_snippets, _resolve_static_dir
+
+    # Dev mode fallback
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    dev_static = _resolve_static_dir()
+    assert dev_static.name == "static"
+    assert dev_static.exists()
+
+    # PyInstaller frozen _MEIPASS resolution
+    fake_meipass = tmp_path / "meipass_bundle"
+    fake_static = fake_meipass / "worktrace" / "web" / "static"
+    fake_static.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+    assert _resolve_static_dir() == fake_static
+
+    # Frozen mode _build_mcp_snippets points to WorkTrace-mcp.exe with args=[]
+    fake_exe = tmp_path / "WorkTrace.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+
+    snippets = _build_mcp_snippets(AppConfig(), tmp_path)
+    expected_mcp_exe = str(tmp_path / "WorkTrace-mcp.exe")
+    assert snippets["stdio_command"] == f'"{expected_mcp_exe}"'
+    for client_key in ("agy", "codex", "dsh", "claude_desktop"):
+        stdio_cfg = snippets["clients"][client_key]["stdio"]["mcpServers"]["worktrace"]
+        assert stdio_cfg["command"] == expected_mcp_exe
+        assert stdio_cfg["args"] == []
+        assert stdio_cfg["env"]["WORKTRACE_DATA_DIR"] == str(tmp_path)

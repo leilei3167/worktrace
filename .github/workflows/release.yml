@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --upgrade pip
+          .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
+
+      - name: Run pytest
+        run: .venv\Scripts\pytest.exe -v
+
+      - name: Build Windows portable release
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(.+)$') {
+            .\build_exe.ps1 -Version $Matches[1]
+          } else {
+            .\build_exe.ps1
+          }
+
+      - name: Smoke test WorkTrace-mcp.exe
+        shell: pwsh
+        run: |
+          $tempDir = Join-Path $env:RUNNER_TEMP "worktrace_smoke"
+          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+          $env:WORKTRACE_DATA_DIR = $tempDir
+          $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
+          $notifReq = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+          $listReq = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          $output = @($initReq, $notifReq, $listReq) | & .\dist\WorkTrace\WorkTrace-mcp.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "WorkTrace-mcp.exe exited with code $LASTEXITCODE"
+          }
+          $joined = $output -join "`n"
+          if ($joined -notmatch '"get_work_summary"' -or $joined -notmatch '"generate_report_context"') {
+            throw "Smoke test did not return expected MCP tools: $joined"
+          }
+          Write-Host "WorkTrace-mcp.exe smoke test passed."
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/WorkTrace-v*.zip
+            dist/SHA256SUMS.txt

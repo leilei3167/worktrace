@@ -18,6 +18,7 @@ from worktrace.collectors.win32_utils import (
     get_auto_start_enabled,
     set_auto_start_enabled,
 )
+from worktrace.config import CONFIG_FILENAME, save_config
 from worktrace.web.app import create_app
 
 logger = logging.getLogger("worktrace.tray")
@@ -85,6 +86,8 @@ class WorkTraceTrayApp:
         open_browser_on_start: bool = False,
     ) -> None:
         self.app = create_app(data_dir=data_dir, start_collectors=True)
+        self.data_dir: Path = self.app.state.data_dir
+        self._is_first_run = not (self.data_dir / CONFIG_FILENAME).exists()
         self.manager = self.app.state.manager
         cfg = self.app.state.config
 
@@ -255,7 +258,12 @@ class WorkTraceTrayApp:
     def run(self) -> None:
         """Start the embedded Web/MCP server and block on the system tray icon loop."""
         self._start_server()
-        if self.open_browser_on_start:
+        if self._is_first_run:
+            try:
+                save_config(self.manager.config, self.data_dir)
+            except Exception as exc:
+                logger.warning("Failed to persist initial config.json: %s", exc)
+        if self.open_browser_on_start or self._is_first_run:
             webbrowser.open(self.console_url)
 
         icon = pystray.Icon(

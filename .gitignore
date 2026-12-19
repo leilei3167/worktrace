@@ -4,10 +4,10 @@ __pycache__/
 *$py.class
 dist/
 build/
-*.spec
 *.egg-info/
 .scratch/
 *.db
 *.db-wal
 *.db-shm
+config.json
 .pytest_cache/

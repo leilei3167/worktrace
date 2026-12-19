@@ -22,7 +22,17 @@ from worktrace.storage.db import WorkTraceDB
 
 logger = logging.getLogger("worktrace.web")
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+def _resolve_static_dir() -> Path:
+    """Resolve static web assets directory in both dev and PyInstaller frozen mode."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "worktrace" / "web" / "static"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).resolve().parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
 _RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE_NAME = "WorkTrace"
 
@@ -42,10 +52,13 @@ def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
             winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enabled:
-                python_exe = Path(sys.executable)
-                pythonw = python_exe.with_name("pythonw.exe")
-                exe = str(pythonw if pythonw.exists() else python_exe)
-                cmd = f'"{exe}" -m worktrace.main'
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}" --tray'
+                else:
+                    python_exe = Path(sys.executable)
+                    pythonw = python_exe.with_name("pythonw.exe")
+                    exe = str(pythonw if pythonw.exists() else python_exe)
+                    cmd = f'"{exe}" -m worktrace.main --tray'
                 winreg.SetValueEx(key, _RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -85,19 +98,31 @@ def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
     host = cfg.server.host or "127.0.0.1"
     port = int(cfg.server.port or 18765)
     http_url = f"http://{host}:{port}/mcp"
-    python_exe = str(Path(sys.executable))
 
     http_entry = {
         "type": "http",
         "url": http_url,
     }
-    stdio_entry = {
-        "command": python_exe,
-        "args": ["-m", "worktrace.mcp_server"],
-        "env": {
-            "WORKTRACE_DATA_DIR": str(data_dir),
-        },
-    }
+    if getattr(sys, "frozen", False):
+        mcp_exe = str(Path(sys.executable).with_name("WorkTrace-mcp.exe"))
+        stdio_entry = {
+            "command": mcp_exe,
+            "args": [],
+            "env": {
+                "WORKTRACE_DATA_DIR": str(data_dir),
+            },
+        }
+        stdio_command = f'"{mcp_exe}"'
+    else:
+        python_exe = str(Path(sys.executable))
+        stdio_entry = {
+            "command": python_exe,
+            "args": ["-m", "worktrace.mcp_server"],
+            "env": {
+                "WORKTRACE_DATA_DIR": str(data_dir),
+            },
+        }
+        stdio_command = f'"{python_exe}" -m worktrace.mcp_server'
     lark_mcp_entry = {
         "command": "npx",
         "args": [
@@ -113,7 +138,7 @@ def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
 
     return {
         "http_url": http_url,
-        "stdio_command": f'"{python_exe}" -m worktrace.mcp_server',
+        "stdio_command": stdio_command,
         "clients": {
             "agy": {
                 "label": "Antigravity (agy)",
