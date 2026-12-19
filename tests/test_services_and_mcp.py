@@ -237,12 +237,14 @@ def test_aggregator_summary_report_timeline_and_memory(tmp_path: Path) -> None:
     assert weekly_ctx["end_date"] == "2026-12-20"
     assert "# 周报 (2026-12-14 ~ 2026-12-20)" in weekly_ctx["markdown_draft"]
 
-    # Timeline (session vs raw)
+    # Timeline (session vs raw, newest-first with rich detail fields)
     session_tl = agg.get_timeline(day, granularity="session", limit=100)
     raw_tl = agg.get_timeline(day, granularity="raw", limit=100)
     assert len(raw_tl) > len(session_tl)
     timestamps = [item["timestamp"] for item in raw_tl]
-    assert timestamps == sorted(timestamps)
+    assert timestamps == sorted(timestamps, reverse=True)
+    assert all("full_detail" in item and "meta" in item for item in raw_tl)
+    assert "duration_formatted" in summary["top_apps"][0]
 
     # Daily Markdown memory
     mem_path = agg.write_daily_memory(day)

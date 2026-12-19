@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from worktrace.collectors import win32_utils
 from worktrace.collectors.ai_agent_collector import AIAgentCollector
 from worktrace.collectors.base import BaseCollector
 from worktrace.collectors.clipboard_collector import ClipboardCollector
@@ -21,7 +22,10 @@ from worktrace.collectors.git_file_collector import (
     WorkspaceFilesCollector,
 )
 from worktrace.collectors.input_collector import KeyboardBufferCollector
-from worktrace.collectors.ocr_collector import ScreenContentCollector
+from worktrace.collectors.ocr_collector import (
+    ScreenContentCollector,
+    capture_redacted_screenshot_jpeg_b64,
+)
 from worktrace.collectors.window_collector import WindowCollector
 from worktrace.config import AppConfig, get_data_dir, save_config
 from worktrace.privacy import PrivacyGuard
@@ -81,6 +85,7 @@ class CollectorManager:
         self._last_memory_write_ts: float = 0.0
         self._last_cleanup_ts: float = 0.0
         self._last_llm_ts: float = 0.0
+        self._last_assist_extract_ts: float = 0.0
         self._last_maintenance_error: Optional[str] = None
 
     def start_all(self) -> None:
@@ -225,6 +230,10 @@ class CollectorManager:
             llm_interval_sec = max(
                 60.0, float(self.config.llm.schedule_interval_min) * 60.0
             )
+            assist_extraction = bool(self.config.llm.assist_extraction)
+            use_multimodal = bool(self.config.llm.use_multimodal)
+            extraction_interval_min = max(1, int(self.config.llm.extraction_interval_min or 15))
+            extraction_interval_sec = max(60.0, float(extraction_interval_min) * 60.0)
 
         # 1. Refresh today's daily Markdown memory every 5 minutes
         if now - self._last_memory_write_ts >= 300.0:
@@ -240,6 +249,31 @@ class CollectorManager:
         if llm_enabled and (now - self._last_llm_ts >= llm_interval_sec):
             self.llm_summarizer.generate_work_cards()
             self._last_llm_ts = now
+
+        # 4. Periodic LLM assisted extraction (with privacy-guarded in-memory screenshot)
+        if (
+            llm_enabled
+            and assist_extraction
+            and (now - self._last_assist_extract_ts >= extraction_interval_sec)
+        ):
+            info = win32_utils.get_foreground_window_info()
+            is_pwd = win32_utils.is_focused_control_password()
+            url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
+            blocked, _ = self.privacy.is_blocked(
+                process_name=info.process_name,
+                window_title=info.window_title,
+                url=url or None,
+                is_password=is_pwd,
+            )
+            if not blocked:
+                screenshot_b64 = (
+                    capture_redacted_screenshot_jpeg_b64() if use_multimodal else None
+                )
+                self.llm_summarizer.extract_activity_summary(
+                    window_minutes=extraction_interval_min,
+                    screenshot_b64=screenshot_b64,
+                )
+            self._last_assist_extract_ts = now
 
         self._last_maintenance_error = None
 

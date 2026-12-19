@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from worktrace.collectors.base import BaseCollector
+from worktrace.collectors.win32_utils import is_uia_noise_text
 from worktrace.config import AppConfig, FeishuOpenAPIConfig, ImapConfig
 from worktrace.privacy import PrivacyGuard
 from worktrace.storage.db import WorkTraceDB
@@ -346,7 +347,12 @@ def _extract_bounded_uia_texts(
                     name = (ctrl.Name or "").strip()
                 except Exception:
                     name = ""
-                if name and len(name) >= 2 and name not in seen:
+                if (
+                    name
+                    and len(name) >= 2
+                    and not is_uia_noise_text(name)
+                    and name not in seen
+                ):
                     seen.add(name)
                     snippets.append(name[:200])
 
@@ -381,7 +387,7 @@ class _FeishuSession:
     def add_snippets(self, snippets: list[str], limit: int = 12) -> None:
         for s in snippets:
             cleaned = s.strip()
-            if not cleaned or cleaned in self._seen_snippets:
+            if not cleaned or is_uia_noise_text(cleaned) or cleaned in self._seen_snippets:
                 continue
             self._seen_snippets.add(cleaned)
             self.uia_snippets.append(cleaned)
@@ -442,21 +448,22 @@ class FeishuLocalCollector(BaseCollector):
         # Correlate input_buffers and screen_ocr_records within the session window
         input_texts = self._correlate_input_buffers(sess.started_at, sess.last_seen_at)
         ocr_texts = self._correlate_ocr_records(sess.started_at, sess.last_seen_at)
+        clean_snippets = [s for s in sess.uia_snippets if not is_uia_noise_text(s)]
 
         parts: list[str] = []
-        if sess.uia_snippets:
-            parts.append(" | ".join(sess.uia_snippets[:8]))
-        if input_texts:
-            parts.append("[Typed] " + " ; ".join(input_texts[:5]))
         if ocr_texts:
             parts.append("[Screen] " + " ; ".join(ocr_texts[:3]))
+        if input_texts:
+            parts.append("[Typed] " + " ; ".join(input_texts[:5]))
+        if clean_snippets:
+            parts.append(" | ".join(clean_snippets[:8]))
 
         raw_summary = "\n".join(parts).strip()
         if not raw_summary and not sess.peer_or_channel and duration_sec < 1.0:
             return None
 
         has_input = bool(input_texts)
-        has_view = bool(sess.uia_snippets or ocr_texts)
+        has_view = bool(clean_snippets or ocr_texts)
         if has_input and has_view:
             direction = "mixed"
         elif has_input:

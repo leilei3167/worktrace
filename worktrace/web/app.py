@@ -9,12 +9,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from worktrace.collectors import win32_utils
 from worktrace.collectors.manager import CollectorManager
+from worktrace.collectors.ocr_collector import capture_redacted_screenshot_jpeg_b64
 from worktrace.config import AppConfig, get_data_dir, load_config
 from worktrace.mcp_server import create_mcp_server
 from worktrace.privacy import PrivacyGuard
@@ -98,6 +100,21 @@ class McpAutoSetupRequest(BaseModel):
     client: str = "all"
     transport: str = "http"
     dry_run: bool = False
+
+
+class GenerateLLMReportRequest(BaseModel):
+    report_type: str = "daily"
+    date: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    style: str = "concise"
+    custom_prompt: Optional[str] = None
+    save_prompt: bool = False
+
+
+class ExtractNowRequest(BaseModel):
+    window_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
+    use_multimodal: Optional[bool] = None
 
 
 def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
@@ -214,7 +231,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.2",
+        version="0.1.3",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -244,6 +261,8 @@ def create_app(
             "host": manager.config.server.host,
             "port": manager.config.server.port,
         }
+        payload["llm_configured"] = manager.llm_summarizer.is_configured()
+        payload["report_prompt"] = manager.config.llm.report_prompt
         return payload
 
     @app.get("/api/dashboard")
@@ -265,10 +284,15 @@ def create_app(
         date: Optional[str] = Query(default=None),
         granularity: str = Query(default="session"),
         limit: int = Query(default=100, ge=1, le=1000),
+        sources: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         target = (date or "").strip()[:10] or _local_today()
+        source_list: list[str] | None = None
+        if sources:
+            parsed = [s.strip() for s in sources.split(",") if s.strip()]
+            source_list = parsed or None
         items = manager.aggregator.get_timeline(
-            target, granularity=granularity, limit=limit
+            target, granularity=granularity, limit=limit, sources=source_list
         )
         return {
             "date": target,
@@ -276,6 +300,16 @@ def create_app(
             "count": len(items),
             "items": items,
         }
+
+    @app.get("/api/item-detail")
+    def get_item_detail(
+        source: str = Query(...),
+        id: int = Query(..., ge=1),
+    ) -> dict[str, Any]:
+        item = db.get_item_detail(source, id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return {"ok": True, "item": item}
 
     @app.get("/api/search")
     def search_records(
@@ -362,12 +396,33 @@ def create_app(
         end_date: Optional[str] = Query(default=None),
         style: str = Query(default="concise"),
     ) -> dict[str, Any]:
-        return manager.aggregator.generate_report_context(
+        payload = manager.aggregator.generate_report_context(
             report_type=report_type,
             date=date or None,
             start_date=start_date or None,
             end_date=end_date or None,
             style=style,
+        )
+        payload["llm_configured"] = manager.llm_summarizer.is_configured()
+        payload["report_prompt"] = manager.config.llm.report_prompt
+        return payload
+
+    @app.post("/api/report/generate-llm")
+    def generate_llm_report(
+        req: GenerateLLMReportRequest = Body(default_factory=GenerateLLMReportRequest),
+    ) -> dict[str, Any]:
+        if req.save_prompt and req.custom_prompt is not None:
+            updated_cfg = manager.config.model_copy(deep=True)
+            updated_cfg.llm.report_prompt = req.custom_prompt
+            manager.update_config(updated_cfg)
+            app.state.config = updated_cfg
+        return manager.llm_summarizer.generate_report(
+            report_type=req.report_type,
+            date=req.date,
+            start_date=req.start_date,
+            end_date=req.end_date,
+            style=req.style,
+            custom_prompt=req.custom_prompt,
         )
 
     @app.get("/api/config")
@@ -415,6 +470,40 @@ def create_app(
     ) -> dict[str, Any]:
         return manager.llm_summarizer.generate_work_cards(
             date=req.date if req is not None else None
+        )
+
+    @app.post("/api/llm/extract-now")
+    def extract_llm_now(
+        req: Optional[ExtractNowRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        info = win32_utils.get_foreground_window_info()
+        is_pwd = win32_utils.is_focused_control_password()
+        url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
+        blocked, reason = privacy.is_blocked(
+            process_name=info.process_name,
+            window_title=info.window_title,
+            url=url or None,
+            is_password=is_pwd,
+        )
+        if blocked:
+            return {
+                "ok": False,
+                "skipped": "privacy_blocked",
+                "reason": reason,
+                "cards_created": 0,
+                "cards": [],
+            }
+        want_mm = (
+            manager.config.llm.use_multimodal
+            if (req is None or req.use_multimodal is None)
+            else bool(req.use_multimodal)
+        )
+        screenshot_b64 = (
+            capture_redacted_screenshot_jpeg_b64() if want_mm else None
+        )
+        return manager.llm_summarizer.extract_activity_summary(
+            window_minutes=req.window_minutes if req is not None else None,
+            screenshot_b64=screenshot_b64,
         )
 
     @app.post("/api/memory/write")

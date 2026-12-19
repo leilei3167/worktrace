@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import time
 from typing import Any, Optional
 
@@ -37,6 +39,41 @@ def hamming_distance(h1: str, h2: str) -> int:
         return (int(h1, 16) ^ int(h2, 16)).bit_count()
     except ValueError:
         return 64
+
+
+def capture_redacted_screenshot_jpeg_b64(
+    max_width: int = 1280,
+    quality: int = 65,
+) -> Optional[str]:
+    """Capture the primary monitor in-memory, downscale, and return base64 JPEG (zero disk files)."""
+    try:
+        import mss
+
+        with mss.mss() as sct:
+            monitors = sct.monitors
+            monitor = monitors[1] if len(monitors) > 1 else monitors[0]
+            shot = sct.grab(monitor)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    except Exception:
+        return None
+
+    buf = io.BytesIO()
+    try:
+        if max_width > 0 and img.width > max_width:
+            ratio = max_width / float(img.width)
+            new_height = max(1, int(round(img.height * ratio)))
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            img = img.resize((max_width, new_height), resampling)
+        img.save(buf, format="JPEG", quality=max(10, min(95, int(quality))))
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+    finally:
+        try:
+            img.close()
+        except Exception:
+            pass
+        buf.close()
 
 
 class ScreenContentCollector(BaseCollector):
@@ -134,6 +171,13 @@ class ScreenContentCollector(BaseCollector):
                 self._uia_backoff_until = time.monotonic() + backoff
                 uia_text = ""
 
+        proc_lower = (info.process_name or "").strip().lower()
+        is_feishu_proc = (
+            proc_lower in {"feishu.exe", "lark.exe", "feishu", "lark"}
+            or "feishu" in proc_lower
+            or "lark" in proc_lower
+        )
+
         uia_ok = len(uia_text.strip()) >= _MIN_UIA_TEXT_CHARS
         uia_row_id: Optional[int] = None
 
@@ -151,16 +195,16 @@ class ScreenContentCollector(BaseCollector):
                     url=safe_url,
                     frame_hash=text_hash,
                 )
-                if ram_cfg.fallback_only or not ram_cfg.enabled:
+                if not is_feishu_proc and (ram_cfg.fallback_only or not ram_cfg.enabled):
                     return {
                         "row_id": uia_row_id,
                         "capture_method": "uia_semantic",
                         "chars": len(redacted_uia),
                     }
-            elif ram_cfg.fallback_only or not ram_cfg.enabled:
+            elif not is_feishu_proc and (ram_cfg.fallback_only or not ram_cfg.enabled):
                 return {"skipped": "uia_unchanged"}
 
-        if ram_cfg.enabled and (not ram_cfg.fallback_only or not uia_ok):
+        if ram_cfg.enabled and (is_feishu_proc or not ram_cfg.fallback_only or not uia_ok):
             img = self._capture_screen_pil()
             if img is None:
                 return {"skipped": "capture_failed"}

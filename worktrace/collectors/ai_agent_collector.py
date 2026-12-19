@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -181,6 +182,22 @@ class AntigravityParser(BaseAgentParser):
 
     tool = "agy"
 
+    _TAG_BLOCK_RE = re.compile(
+        r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|USER_SETTINGS_CHANGE)>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    _USER_REQUEST_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+
+    @classmethod
+    def _clean_agy_text(cls, text: str) -> str:
+        """Strip AGY wrapper/system XML tags while preserving the user's actual request."""
+        if not text:
+            return ""
+        cleaned = cls._TAG_BLOCK_RE.sub("", text)
+        cleaned = cls._USER_REQUEST_TAG_RE.sub("", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
     def __init__(self, root_dir: Optional[Path] = None) -> None:
         self._root_dir = (
             Path(root_dir)
@@ -233,7 +250,7 @@ class AntigravityParser(BaseAgentParser):
             ev_type = obj.get("type")
             if ev_type == "USER_INPUT":
                 _flush_turn()
-                prompt_text = _extract_text(obj.get("content"))
+                prompt_text = self._clean_agy_text(_extract_text(obj.get("content")))
                 if not prompt_text:
                     continue
                 ts = _to_local_iso(obj.get("created_at"), fallback_mtime=mtime)
@@ -258,7 +275,7 @@ class AntigravityParser(BaseAgentParser):
         if not turns:
             return []
 
-        title = _trim_title(turns[0].user_prompt)
+        title = _trim_title(self._clean_agy_text(turns[0].user_prompt))
         started_at = timestamps[0] if timestamps else _to_local_iso(None, fallback_mtime=mtime)
         updated_at = timestamps[-1] if timestamps else started_at
 
@@ -385,7 +402,7 @@ class DSHParser(BaseAgentParser):
             return []
 
         if not title:
-            title = _trim_title(turns[0].user_prompt)
+            title = _trim_title(self._clean_agy_text(turns[0].user_prompt))
         if not started_at:
             started_at = timestamps[0] if timestamps else _to_local_iso(None, fallback_mtime=mtime)
         updated_at = timestamps[-1] if timestamps else started_at

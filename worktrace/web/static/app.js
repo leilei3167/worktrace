@@ -4,6 +4,15 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  const REPORT_PRESETS = {
+    standard:
+      "请按以下结构生成标准研发日报：\n1. 今日核心进展（按项目/模块分组，突出代码提交、问题定位与关键产出）\n2. 沟通与协作（飞书/会议/邮件中的关键结论与待办）\n3. 阻塞与风险\n4. 明日工作计划\n要求：客观精炼、避免流水账，使用 Markdown 列表输出。",
+    outcome:
+      "请以成果为导向生成本周工作周报：\n1. 本周核心交付与量化成果（突出上线/完成的功能、解决的关键问题）\n2. 重点项目推进与跨团队协同\n3. 技术沉淀与效率改进\n4. 下周重点目标与排期\n要求：面向团队管理者阅读，语言专业、条理清晰。",
+    minimal:
+      "请用极简三点式总结工作内容：\n- **已完成**：不超过 3 条核心产出\n- **进行中**：当前推进事项与进度\n- **下一步**：接下来最优先的 1-2 件事\n要求：每条一句话，总字数控制在 250 字以内。",
+  };
+
   const state = {
     tab: "dashboard",
     tlGranularity: "session",
@@ -12,6 +21,9 @@
     mcpSnippets: null,
     config: null,
     paused: false,
+    timelineItems: [],
+    workCards: [],
+    reportPromptInitialized: false,
   };
 
   function todayStr() {
@@ -20,12 +32,127 @@
     return new Date(d.getTime() - off).toISOString().slice(0, 10);
   }
 
+  function formatSeconds(sec) {
+    const total = Math.max(0, Math.round(Number(sec || 0)));
+    if (total < 60) return `${total}s`;
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+
   function escapeHtml(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
+  function renderMarkdown(mdText) {
+    const raw = String(mdText ?? "");
+    if (!raw.trim()) {
+      return '<div class="empty-state">暂无预览内容</div>';
+    }
+
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let inCodeBlock = false;
+    let codeLines = [];
+    let listType = null; // "ul" | "ol"
+
+    const closeList = () => {
+      if (listType) {
+        out.push(`</${listType}>`);
+        listType = null;
+      }
+    };
+
+    for (const line of lines) {
+      if (line.trim().startsWith("```")) {
+        closeList();
+        if (!inCodeBlock) {
+          inCodeBlock = true;
+          codeLines = [];
+        } else {
+          out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+          inCodeBlock = false;
+          codeLines = [];
+        }
+        continue;
+      }
+
+      if (inCodeBlock) {
+        codeLines.push(line);
+        continue;
+      }
+
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+
+      if (/^---+$/.test(trimmed) || /^\*\*\*+$/.test(trimmed)) {
+        closeList();
+        out.push("<hr />");
+        continue;
+      }
+
+      const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        closeList();
+        const level = hMatch[1].length;
+        out.push(`<h${level}>${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${level}>`);
+        continue;
+      }
+
+      const bqMatch = trimmed.match(/^>\s?(.*)$/);
+      if (bqMatch) {
+        closeList();
+        out.push(`<blockquote>${renderInlineMarkdown(escapeHtml(bqMatch[1]))}</blockquote>`);
+        continue;
+      }
+
+      const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      if (ulMatch) {
+        if (listType !== "ul") {
+          closeList();
+          listType = "ul";
+          out.push("<ul>");
+        }
+        out.push(`<li>${renderInlineMarkdown(escapeHtml(ulMatch[1]))}</li>`);
+        continue;
+      }
+
+      const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+      if (olMatch) {
+        if (listType !== "ol") {
+          closeList();
+          listType = "ol";
+          out.push("<ol>");
+        }
+        out.push(`<li>${renderInlineMarkdown(escapeHtml(olMatch[1]))}</li>`);
+        continue;
+      }
+
+      closeList();
+      out.push(`<p>${renderInlineMarkdown(escapeHtml(trimmed))}</p>`);
+    }
+
+    if (inCodeBlock) {
+      out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+    }
+    closeList();
+    return out.join("\n");
   }
 
   function toast(msg, kind = "info") {
@@ -49,16 +176,21 @@
     return res.json();
   }
 
-  // Theme
-  function initTheme() {
-    const saved = localStorage.getItem("worktrace-theme") || "dark";
-    document.documentElement.setAttribute("data-theme", saved);
-    $("#theme-toggle-btn").addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme") || "dark";
-      const next = cur === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("worktrace-theme", next);
-    });
+  function getItemTimestamp(item) {
+    return String(
+      item?.timestamp ||
+        item?.updated_at ||
+        item?.started_at ||
+        item?.start_time ||
+        item?.created_at ||
+        ""
+    );
+  }
+
+  function sortNewestFirst(items) {
+    return [...(items || [])].sort((a, b) =>
+      getItemTimestamp(b).localeCompare(getItemTimestamp(a))
+    );
   }
 
   // Navigation
@@ -78,8 +210,10 @@
     $("#page-title").textContent = TAB_TITLES[tab] || "WorkTrace";
 
     if (tab === "dashboard") loadDashboard();
-    else if (tab === "timeline") loadTimeline();
-    else if (tab === "ai-sessions") loadAISessions();
+    else if (tab === "timeline") {
+      if ($("#search-query").value.trim()) runSearch();
+      else loadTimeline();
+    } else if (tab === "ai-sessions") loadAISessions();
     else if (tab === "im-records") loadIMRecords();
     else if (tab === "report") loadReport();
     else if (tab === "config") {
@@ -101,6 +235,109 @@
     const tables = status?.db_stats?.tables || {};
     const total = Object.values(tables).reduce((a, b) => a + Number(b || 0), 0);
     $("#sidebar-db-mini").textContent = `本地记录: ${total} 条`;
+  }
+
+  // Detail Modal
+  function buildMetaChips(obj) {
+    const chips = [];
+    const addChip = (label, val) => {
+      if (val !== undefined && val !== null && String(val).trim() !== "") {
+        chips.push(`<span class="meta-chip"><strong>${escapeHtml(label)}:</strong> ${escapeHtml(val)}</span>`);
+      }
+    };
+    const ts = getItemTimestamp(obj);
+    if (ts) addChip("时间", ts.replace("T", " ").slice(0, 19));
+    if (obj.end_time) addChip("结束", String(obj.end_time).replace("T", " ").slice(0, 19));
+    if (obj.duration_formatted) addChip("时长", obj.duration_formatted);
+    else if (obj.duration_sec) addChip("时长", formatSeconds(obj.duration_sec));
+    addChip("项目", obj.project);
+    addChip("进程", obj.process_name || obj.app_name);
+    addChip("平台", obj.platform);
+    addChip("分类", obj.category);
+    addChip("对象/频道", obj.peer_or_channel);
+    addChip("工具", obj.tool);
+    addChip("工作区", obj.workspace_path || obj.repo_path);
+    addChip("URL", obj.url);
+    return chips.join("");
+  }
+
+  function extractDetailText(obj) {
+    if (!obj) return "";
+    if (Array.isArray(obj.turns) && obj.turns.length) {
+      return obj.turns
+        .map((t) => {
+          const ts = (t.timestamp || "").slice(0, 19).replace("T", " ");
+          const userPart = `[用户 #${t.turn_index ?? ""} ${ts}]\n${t.user_prompt || ""}`;
+          const replyPart = t.assistant_reply ? `\n\n[助手]\n${t.assistant_reply}` : "";
+          return `${userPart}${replyPart}`;
+        })
+        .join("\n\n----------------------------------------\n\n");
+    }
+    const parts = [];
+    const main =
+      obj.full_detail ||
+      obj.full_text ||
+      obj.body ||
+      obj.detail ||
+      obj.summary_text ||
+      obj.summary ||
+      obj.content ||
+      "";
+    if (main) parts.push(String(main));
+    if (Array.isArray(obj.key_outputs) && obj.key_outputs.length) {
+      parts.push(`关键产出:\n${obj.key_outputs.map((x) => `- ${x}`).join("\n")}`);
+    } else if (typeof obj.key_outputs === "string" && obj.key_outputs.trim()) {
+      parts.push(`关键产出:\n${obj.key_outputs}`);
+    }
+    return parts.join("\n\n");
+  }
+
+  function closeDetailModal() {
+    $("#detail-modal-overlay").classList.add("hidden");
+  }
+
+  async function openDetailModal(item, isCard = false) {
+    const overlay = $("#detail-modal-overlay");
+    const badgesEl = $("#detail-modal-badges");
+    const titleEl = $("#detail-modal-title");
+    const metaEl = $("#detail-modal-meta");
+    const contentEl = $("#detail-modal-content");
+
+    const source = isCard
+      ? "card"
+      : item.source_type || item.source || item.type || "record";
+    const id = item.id ?? item.record_id ?? "";
+
+    badgesEl.innerHTML = `<span class="source-pill">${escapeHtml(source)}</span>`;
+    if (item.category) {
+      badgesEl.innerHTML += `<span class="source-pill">${escapeHtml(item.category)}</span>`;
+    }
+    titleEl.textContent = item.title || item.summary || item.peer_or_channel || "(无标题)";
+    metaEl.innerHTML = buildMetaChips(item);
+
+    const fallbackText = extractDetailText(item);
+    contentEl.textContent = fallbackText || "加载完整内容中...";
+    overlay.classList.remove("hidden");
+
+    if (source && id !== "" && id !== null && id !== undefined) {
+      try {
+        const detailData = await api(
+          `/api/item-detail?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`
+        );
+        const merged = { ...item, ...(detailData?.item || detailData || {}) };
+        titleEl.textContent = merged.title || titleEl.textContent;
+        const chipsHtml = buildMetaChips(merged);
+        if (chipsHtml) metaEl.innerHTML = chipsHtml;
+        const fullText = extractDetailText(merged);
+        contentEl.textContent = fullText || fallbackText || "(无正文内容)";
+      } catch {
+        if (!fallbackText) {
+          contentEl.textContent = "(暂无更多正文内容)";
+        }
+      }
+    } else if (!fallbackText) {
+      contentEl.textContent = "(暂无更多正文内容)";
+    }
   }
 
   // Tab 1: Dashboard
@@ -132,11 +369,12 @@
           .slice(0, 8)
           .map((a) => {
             const pct = Math.max(4, Math.round((Number(a.duration_sec || 0) / maxSec) * 100));
+            const durText = a.duration_formatted || formatSeconds(a.duration_sec);
             return `
               <div class="bar-row">
                 <div class="bar-meta">
                   <span>${escapeHtml(a.app_name || a.process_name)}</span>
-                  <span class="muted">${escapeHtml(a.duration_formatted || "")}</span>
+                  <span class="muted">${escapeHtml(durText)}</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
               </div>`;
@@ -145,19 +383,21 @@
       }
 
       // Work cards
-      const cards = data.work_cards || [];
+      const cards = sortNewestFirst(data.work_cards || []);
+      state.workCards = cards;
       const cardsEl = $("#dash-work-cards");
       if (!cards.length) {
         cardsEl.innerHTML = `<div class="empty-state">暂无工作卡片，可点击右上角「生成今日工作卡片」</div>`;
       } else {
         cardsEl.innerHTML = cards
           .map(
-            (c) => `
-            <div class="timeline-item">
+            (c, idx) => `
+            <div class="timeline-item clickable" data-card-idx="${idx}">
               <div class="timeline-head">
                 <span class="source-pill">${escapeHtml(c.category || "other")}</span>
                 <span>${escapeHtml(c.start_time || "")}${c.end_time ? " - " + escapeHtml(c.end_time) : ""}</span>
                 ${c.project ? `<span>· ${escapeHtml(c.project)}</span>` : ""}
+                <span class="detail-hint">查看详情 →</span>
               </div>
               <div class="timeline-title">${escapeHtml(c.title)}</div>
               <div class="timeline-detail">${escapeHtml(c.summary)}</div>
@@ -196,15 +436,26 @@
   }
 
   // Tab 2: Timeline & Search
+  function getSelectedSources() {
+    return $$("#search-sources input:checked").map((el) => el.value);
+  }
+
   async function loadTimeline() {
     const date = $("#tl-date").value || todayStr();
+    const sources = getSelectedSources();
+    const params = new URLSearchParams({
+      date,
+      granularity: state.tlGranularity,
+    });
+    if (sources.length) params.set("sources", sources.join(","));
+
     try {
-      const data = await api(
-        `/api/timeline?date=${encodeURIComponent(date)}&granularity=${encodeURIComponent(state.tlGranularity)}`
-      );
-      $("#tl-panel-title").textContent = `${date} 工作时间线`;
-      $("#tl-count").textContent = `${data.count || 0} 条`;
-      renderTimelineItems(data.items || []);
+      const data = await api(`/api/timeline?${params.toString()}`);
+      const sourceLabel = sources.length ? `（已筛选: ${sources.join(", ")}）` : "";
+      $("#tl-panel-title").textContent = `${date} 工作时间线${sourceLabel}`;
+      const sorted = sortNewestFirst(data.items || []);
+      $("#tl-count").textContent = `${data.count ?? sorted.length} 条`;
+      renderTimelineItems(sorted);
     } catch (err) {
       toast(`加载时间线失败: ${err.message}`, "error");
     }
@@ -213,29 +464,31 @@
   async function runSearch() {
     const q = $("#search-query").value.trim();
     if (!q) return loadTimeline();
-    const sources = $$("#search-sources input:checked").map((el) => el.value);
+    const sources = getSelectedSources();
     const params = new URLSearchParams({ q, limit: "60" });
     if (sources.length) params.set("sources", sources.join(","));
     try {
       const data = await api(`/api/search?${params.toString()}`);
       $("#tl-panel-title").textContent = `检索结果: "${q}"`;
-      $("#tl-count").textContent = `${data.count || 0} 条`;
+      const items = sortNewestFirst(data.results || []);
+      state.timelineItems = items;
+      $("#tl-count").textContent = `${data.count ?? items.length} 条`;
       const list = $("#tl-list");
-      const items = data.results || [];
       if (!items.length) {
         list.innerHTML = `<div class="empty-state">未找到匹配「${escapeHtml(q)}」的记录</div>`;
         return;
       }
       list.innerHTML = items
         .map(
-          (r) => `
-          <div class="timeline-item">
+          (r, idx) => `
+          <div class="timeline-item clickable" data-tl-idx="${idx}">
             <div class="timeline-head">
               <span class="source-pill">${escapeHtml(r.source_type || r.source || "record")}</span>
-              <span>${escapeHtml(r.timestamp || "")}</span>
+              <span>${escapeHtml((r.timestamp || "").slice(0, 19).replace("T", " "))}</span>
+              <span class="detail-hint">查看详情 →</span>
             </div>
             <div class="timeline-title">${escapeHtml(r.title || "(无标题)")}</div>
-            <div class="timeline-detail">${escapeHtml(r.snippet || r.content || "")}</div>
+            <div class="timeline-detail">${escapeHtml(r.body || r.snippet || r.content || "")}</div>
           </div>`
         )
         .join("");
@@ -246,21 +499,23 @@
 
   function renderTimelineItems(items) {
     const list = $("#tl-list");
+    state.timelineItems = items;
     if (!items.length) {
       list.innerHTML = `<div class="empty-state">该日期暂无时间线记录</div>`;
       return;
     }
     list.innerHTML = items
       .map(
-        (it) => `
-        <div class="timeline-item">
+        (it, idx) => `
+        <div class="timeline-item clickable" data-tl-idx="${idx}">
           <div class="timeline-head">
-            <span class="source-pill">${escapeHtml(it.type || it.source || "event")}</span>
+            <span class="source-pill">${escapeHtml(it.source_type || it.type || it.source || "event")}</span>
             <span>${escapeHtml((it.timestamp || it.started_at || "").slice(0, 19).replace("T", " "))}</span>
             ${it.duration_formatted ? `<span>· ${escapeHtml(it.duration_formatted)}</span>` : ""}
+            <span class="detail-hint">查看详情 →</span>
           </div>
           <div class="timeline-title">${escapeHtml(it.title || it.summary || "")}</div>
-          ${it.detail ? `<div class="timeline-detail">${escapeHtml(it.detail)}</div>` : ""}
+          ${it.detail || it.body ? `<div class="timeline-detail">${escapeHtml(it.detail || it.body)}</div>` : ""}
         </div>`
       )
       .join("");
@@ -356,7 +611,7 @@
                 ${r.direction ? `<span>· ${escapeHtml(r.direction)}</span>` : ""}
                 <span>· ${escapeHtml((r.timestamp || "").slice(0, 19).replace("T", " "))}</span>
               </div>
-              <div class="timeline-detail">${escapeHtml(r.summary || r.content || "")}</div>
+              <div class="timeline-detail">${escapeHtml(r.summary_text || r.summary || r.content || "")}</div>
             </div>
           </div>`
         )
@@ -366,19 +621,104 @@
     }
   }
 
-  // Tab 5: Report
+  // Tab 5: Report (LLM-Only)
   async function loadReport() {
     const date = $("#rep-date").value || todayStr();
     const style = $("#rep-style").value;
     try {
-      const data = await api(
-        `/api/report?report_type=${encodeURIComponent(state.repType)}&date=${encodeURIComponent(date)}&style=${encodeURIComponent(style)}`
+      const [repData, statusData] = await Promise.all([
+        api(
+          `/api/report?report_type=${encodeURIComponent(state.repType)}&date=${encodeURIComponent(date)}&style=${encodeURIComponent(style)}`
+        ),
+        api("/api/status").catch(() => null),
+      ]);
+
+      const llmConfigured = Boolean(
+        repData.llm_configured ?? statusData?.llm_configured
       );
-      const md = data.markdown_draft || "";
-      $("#rep-markdown").value = md;
-      $("#rep-preview").textContent = md;
+      const reportPrompt =
+        repData.report_prompt ??
+        statusData?.report_prompt ??
+        state.config?.llm?.report_prompt ??
+        "";
+
+      if (!llmConfigured) {
+        $("#rep-no-llm-card").classList.remove("hidden");
+        $("#rep-llm-workspace").classList.add("hidden");
+        return;
+      }
+
+      $("#rep-no-llm-card").classList.add("hidden");
+      $("#rep-llm-workspace").classList.remove("hidden");
+
+      if (!state.reportPromptInitialized || !$("#rep-custom-prompt").value.trim()) {
+        $("#rep-custom-prompt").value = reportPrompt;
+        state.reportPromptInitialized = true;
+      }
+
+      if (!$("#rep-markdown").value.trim()) {
+        $("#rep-preview").innerHTML = renderMarkdown("");
+      }
     } catch (err) {
-      toast(`生成报告失败: ${err.message}`, "error");
+      toast(`加载报表状态失败: ${err.message}`, "error");
+    }
+  }
+
+  async function generateLLMReport() {
+    const btn = $("#btn-rep-generate");
+    const date = $("#rep-date").value || todayStr();
+    const style = $("#rep-style").value;
+    const customPrompt = $("#rep-custom-prompt").value;
+
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = "⏳ 正在生成中...";
+    $("#rep-preview").innerHTML = '<div class="empty-state">正在调用大模型总结工作轨迹，请稍候...</div>';
+
+    try {
+      const res = await api("/api/report/generate-llm", {
+        method: "POST",
+        body: JSON.stringify({
+          report_type: state.repType,
+          date,
+          style,
+          custom_prompt: customPrompt,
+          save_prompt: false,
+        }),
+      });
+      if (res.ok === false) {
+        throw new Error(res.message || res.error || "生成失败");
+      }
+      const md = res.markdown || res.markdown_draft || res.report || "";
+      $("#rep-markdown").value = md;
+      $("#rep-preview").innerHTML = renderMarkdown(md);
+      toast("LLM 报告生成成功", "success");
+    } catch (err) {
+      toast(`LLM 生成报告失败: ${err.message}`, "error");
+      $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  async function saveReportPrompt() {
+    const promptVal = $("#rep-custom-prompt").value;
+    try {
+      if (!state.config) {
+        state.config = await api("/api/config");
+      }
+      const cfg = structuredClone(state.config);
+      cfg.llm = cfg.llm || {};
+      cfg.llm.report_prompt = promptVal;
+      const res = await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
+      state.config = res.config;
+      if ($("#cfg-llm-report-prompt")) {
+        $("#cfg-llm-report-prompt").value = promptVal;
+      }
+      toast("默认日报/周报提示词已保存", "success");
+    } catch (err) {
+      toast(`保存提示词失败: ${err.message}`, "error");
     }
   }
 
@@ -390,80 +730,73 @@
       .filter(Boolean);
   }
 
-  async function loadConfig() {
-    try {
-      const cfg = await api("/api/config");
-      state.config = cfg;
-      const c = cfg.collectors;
-      $("#cfg-col-window").checked = Boolean(c.window.enabled);
-      $("#cfg-col-uia").checked = Boolean(c.uia_semantic.enabled);
-      $("#cfg-col-ocr").checked = Boolean(c.ram_ocr.enabled);
-      $("#cfg-col-kbd").checked = Boolean(c.keyboard_buffer.enabled);
-      $("#cfg-col-clip").checked = Boolean(c.clipboard.enabled);
-      $("#cfg-col-feishu-local").checked = Boolean(c.feishu_local.enabled);
-      $("#cfg-col-feishu-api").checked = Boolean(c.feishu_openapi.enabled);
-      $("#cfg-col-imap").checked = Boolean(c.imap_mail.enabled);
-      $("#cfg-col-git").checked = Boolean(c.git_commits.enabled);
-      $("#cfg-col-files").checked = Boolean(c.workspace_files.enabled);
-      $("#cfg-col-ai").checked = Boolean(c.ai_agents.enabled);
+  function populateConfigForm(cfg) {
+    const c = cfg.collectors;
+    $("#cfg-col-window").checked = Boolean(c.window.enabled);
+    $("#cfg-col-uia").checked = Boolean(c.uia_semantic.enabled);
+    $("#cfg-col-ocr").checked = Boolean(c.ram_ocr.enabled);
+    $("#cfg-col-kbd").checked = Boolean(c.keyboard_buffer.enabled);
+    $("#cfg-col-clip").checked = Boolean(c.clipboard.enabled);
+    $("#cfg-col-feishu-local").checked = Boolean(c.feishu_local.enabled);
+    $("#cfg-col-feishu-api").checked = Boolean(c.feishu_openapi.enabled);
+    $("#cfg-col-imap").checked = Boolean(c.imap_mail.enabled);
+    $("#cfg-col-git").checked = Boolean(c.git_commits.enabled);
+    $("#cfg-col-files").checked = Boolean(c.workspace_files.enabled);
+    $("#cfg-col-ai").checked = Boolean(c.ai_agents.enabled);
 
-      $("#cfg-ai-agy").checked = Boolean(c.ai_agents.agy);
-      $("#cfg-ai-dsh").checked = Boolean(c.ai_agents.dsh);
-      $("#cfg-ai-codex").checked = Boolean(c.ai_agents.codex);
-      $("#cfg-ai-claude").checked = Boolean(c.ai_agents.claude);
+    $("#cfg-ai-agy").checked = Boolean(c.ai_agents.agy);
+    $("#cfg-ai-dsh").checked = Boolean(c.ai_agents.dsh);
+    $("#cfg-ai-codex").checked = Boolean(c.ai_agents.codex);
+    $("#cfg-ai-claude").checked = Boolean(c.ai_agents.claude);
 
-      $("#cfg-win-poll").value = c.window.poll_interval_sec;
-      $("#cfg-win-afk").value = c.window.afk_threshold_sec;
-      $("#cfg-ocr-poll").value = c.ram_ocr.poll_interval_sec;
-      $("#cfg-kbd-idle").value = c.keyboard_buffer.idle_flush_sec;
-      $("#cfg-ai-poll").value = c.ai_agents.poll_interval_sec;
-      $("#cfg-git-poll").value = c.git_commits.poll_interval_min;
-      $("#cfg-auto-start").checked = Boolean(cfg.server.auto_start);
+    $("#cfg-win-poll").value = c.window.poll_interval_sec;
+    $("#cfg-win-afk").value = c.window.afk_threshold_sec;
+    $("#cfg-ocr-poll").value = c.ram_ocr.poll_interval_sec;
+    $("#cfg-kbd-idle").value = c.keyboard_buffer.idle_flush_sec;
+    $("#cfg-ai-poll").value = c.ai_agents.poll_interval_sec;
+    $("#cfg-git-poll").value = c.git_commits.poll_interval_min;
+    $("#cfg-auto-start").checked = Boolean(cfg.server.auto_start);
 
-      $("#cfg-priv-pwd-guard").checked = Boolean(cfg.privacy.enable_password_guard);
-      $("#cfg-priv-retention").value = cfg.privacy.raw_retention_days;
-      $("#cfg-priv-procs").value = (cfg.privacy.blacklisted_processes || []).join("\n");
-      $("#cfg-priv-titles").value = (cfg.privacy.blacklisted_title_keywords || []).join("\n");
-      $("#cfg-priv-domains").value = (cfg.privacy.blacklisted_domains || []).join("\n");
-      $("#cfg-priv-redaction").value = JSON.stringify(cfg.privacy.redaction_rules || [], null, 2);
+    $("#cfg-priv-pwd-guard").checked = Boolean(cfg.privacy.enable_password_guard);
+    $("#cfg-priv-retention").value = cfg.privacy.raw_retention_days;
+    $("#cfg-priv-procs").value = (cfg.privacy.blacklisted_processes || []).join("\n");
+    $("#cfg-priv-titles").value = (cfg.privacy.blacklisted_title_keywords || []).join("\n");
+    $("#cfg-priv-domains").value = (cfg.privacy.blacklisted_domains || []).join("\n");
+    $("#cfg-priv-redaction").value = JSON.stringify(cfg.privacy.redaction_rules || [], null, 2);
 
-      $("#cfg-watched-dirs").value = (cfg.watched_dirs || []).join("\n");
-      $("#cfg-ai-custom-paths").value = (c.ai_agents.custom_paths || []).join("\n");
+    $("#cfg-watched-dirs").value = (cfg.watched_dirs || []).join("\n");
+    $("#cfg-ai-custom-paths").value = (c.ai_agents.custom_paths || []).join("\n");
 
-      $("#cfg-fs-appid").value = cfg.feishu_openapi.app_id || "";
-      $("#cfg-fs-secret").value = cfg.feishu_openapi.app_secret || "";
-      $("#cfg-fs-token").value = cfg.feishu_openapi.user_access_token || "";
-      $("#cfg-fs-chats").checked = Boolean(cfg.feishu_openapi.sync_chats);
-      $("#cfg-fs-mail").checked = Boolean(cfg.feishu_openapi.sync_mail);
+    $("#cfg-fs-appid").value = cfg.feishu_openapi.app_id || "";
+    $("#cfg-fs-secret").value = cfg.feishu_openapi.app_secret || "";
+    $("#cfg-fs-token").value = cfg.feishu_openapi.user_access_token || "";
+    $("#cfg-fs-chats").checked = Boolean(cfg.feishu_openapi.sync_chats);
+    $("#cfg-fs-mail").checked = Boolean(cfg.feishu_openapi.sync_mail);
 
-      $("#cfg-imap-host").value = cfg.imap.host || "";
-      $("#cfg-imap-port").value = cfg.imap.port;
-      $("#cfg-imap-box").value = cfg.imap.mailbox || "INBOX";
-      $("#cfg-imap-user").value = cfg.imap.username || "";
-      $("#cfg-imap-pass").value = cfg.imap.password || "";
-      $("#cfg-imap-ssl").checked = Boolean(cfg.imap.use_ssl);
+    $("#cfg-imap-host").value = cfg.imap.host || "";
+    $("#cfg-imap-port").value = cfg.imap.port;
+    $("#cfg-imap-box").value = cfg.imap.mailbox || "INBOX";
+    $("#cfg-imap-user").value = cfg.imap.username || "";
+    $("#cfg-imap-pass").value = cfg.imap.password || "";
+    $("#cfg-imap-ssl").checked = Boolean(cfg.imap.use_ssl);
 
-      $("#cfg-llm-enabled").checked = Boolean(cfg.llm.enabled);
-      $("#cfg-llm-url").value = cfg.llm.base_url || "";
-      $("#cfg-llm-model").value = cfg.llm.model || "";
-      $("#cfg-llm-key").value = cfg.llm.api_key || "";
-      $("#cfg-llm-interval").value = cfg.llm.schedule_interval_min;
-      $("#cfg-llm-prompt").value = cfg.llm.custom_prompt || "";
-    } catch (err) {
-      toast(`加载配置失败: ${err.message}`, "error");
-    }
+    const llm = cfg.llm || {};
+    $("#cfg-llm-enabled").checked = Boolean(llm.enabled);
+    $("#cfg-llm-url").value = llm.base_url || "";
+    $("#cfg-llm-model").value = llm.model || "";
+    $("#cfg-llm-key").value = llm.api_key || "";
+    $("#cfg-llm-interval").value = llm.schedule_interval_min;
+    $("#cfg-llm-prompt").value = llm.custom_prompt || "";
+    $("#cfg-llm-assist").checked = Boolean(llm.assist_extraction);
+    $("#cfg-llm-multimodal").checked = Boolean(llm.use_multimodal);
+    $("#cfg-llm-extract-interval").value = llm.extraction_interval_min ?? 15;
+    $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
   }
 
-  async function saveConfig() {
-    if (!state.config) return;
+  function collectConfigFromForm() {
     let redactionRules = [];
-    try {
-      const raw = $("#cfg-priv-redaction").value.trim();
-      redactionRules = raw ? JSON.parse(raw) : [];
-    } catch {
-      toast("正则脱敏规则 JSON 格式有误", "error");
-      return;
-    }
+    const raw = $("#cfg-priv-redaction").value.trim();
+    redactionRules = raw ? JSON.parse(raw) : [];
 
     const cfg = structuredClone(state.config);
     const c = cfg.collectors;
@@ -516,12 +849,39 @@
     cfg.imap.password = $("#cfg-imap-pass").value;
     cfg.imap.use_ssl = $("#cfg-imap-ssl").checked;
 
+    cfg.llm = cfg.llm || {};
     cfg.llm.enabled = $("#cfg-llm-enabled").checked;
     cfg.llm.base_url = $("#cfg-llm-url").value.trim();
     cfg.llm.model = $("#cfg-llm-model").value.trim();
     cfg.llm.api_key = $("#cfg-llm-key").value;
     cfg.llm.schedule_interval_min = Number($("#cfg-llm-interval").value || 60);
     cfg.llm.custom_prompt = $("#cfg-llm-prompt").value;
+    cfg.llm.assist_extraction = $("#cfg-llm-assist").checked;
+    cfg.llm.use_multimodal = $("#cfg-llm-multimodal").checked;
+    cfg.llm.extraction_interval_min = Number($("#cfg-llm-extract-interval").value || 15);
+    cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
+    return cfg;
+  }
+
+  async function loadConfig() {
+    try {
+      const cfg = await api("/api/config");
+      state.config = cfg;
+      populateConfigForm(cfg);
+    } catch (err) {
+      toast(`加载配置失败: ${err.message}`, "error");
+    }
+  }
+
+  async function saveConfig() {
+    if (!state.config) return;
+    let cfg;
+    try {
+      cfg = collectConfigFromForm();
+    } catch {
+      toast("正则脱敏规则 JSON 格式有误", "error");
+      return;
+    }
 
     try {
       const res = await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
@@ -665,9 +1025,15 @@
       }
     });
 
-    // Dashboard
+    // Dashboard & Work Card Click
     $("#btn-dash-refresh").addEventListener("click", loadDashboard);
     $("#dash-date").addEventListener("change", loadDashboard);
+    $("#dash-work-cards").addEventListener("click", (e) => {
+      const cardEl = e.target.closest("[data-card-idx]");
+      if (!cardEl) return;
+      const item = state.workCards[Number(cardEl.dataset.cardIdx)];
+      if (item) openDetailModal(item, true);
+    });
 
     // Timeline & Search
     $$("#tl-granularity .seg-btn").forEach((b) =>
@@ -675,18 +1041,48 @@
         $$("#tl-granularity .seg-btn").forEach((x) => x.classList.remove("active"));
         b.classList.add("active");
         state.tlGranularity = b.dataset.val;
-        loadTimeline();
+        if ($("#search-query").value.trim()) runSearch();
+        else loadTimeline();
       })
     );
-    $("#tl-date").addEventListener("change", loadTimeline);
+    $("#tl-date").addEventListener("change", () => {
+      if (!$("#search-query").value.trim()) loadTimeline();
+    });
     $("#btn-search").addEventListener("click", runSearch);
     $("#search-query").addEventListener("keydown", (e) => {
       if (e.key === "Enter") runSearch();
     });
+    $$("#search-sources input").forEach((el) =>
+      el.addEventListener("change", () => {
+        if ($("#search-query").value.trim()) runSearch();
+        else loadTimeline();
+      })
+    );
     $("#btn-clear-search").addEventListener("click", () => {
       $("#search-query").value = "";
       $$("#search-sources input").forEach((el) => (el.checked = false));
       loadTimeline();
+    });
+    $("#tl-list").addEventListener("click", (e) => {
+      const itemEl = e.target.closest("[data-tl-idx]");
+      if (!itemEl) return;
+      const item = state.timelineItems[Number(itemEl.dataset.tlIdx)];
+      if (item) openDetailModal(item, false);
+    });
+
+    // Detail Modal
+    $("#detail-modal-close-x").addEventListener("click", closeDetailModal);
+    $("#btn-detail-close").addEventListener("click", closeDetailModal);
+    $("#detail-modal-overlay").addEventListener("click", (e) => {
+      if (e.target === $("#detail-modal-overlay")) closeDetailModal();
+    });
+    $("#btn-detail-copy").addEventListener("click", () =>
+      copyText($("#detail-modal-content").textContent, "正文内容")
+    );
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("#detail-modal-overlay").classList.contains("hidden")) {
+        closeDetailModal();
+      }
     });
 
     // AI & IM
@@ -694,6 +1090,12 @@
     $("#btn-im-search").addEventListener("click", loadIMRecords);
 
     // Report
+    $("#btn-go-llm-config").addEventListener("click", () => {
+      switchTab("config");
+      setTimeout(() => {
+        $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    });
     $$("#rep-type .seg-btn").forEach((b) =>
       b.addEventListener("click", () => {
         $$("#rep-type .seg-btn").forEach((x) => x.classList.remove("active"));
@@ -702,9 +1104,19 @@
         loadReport();
       })
     );
-    $("#btn-rep-generate").addEventListener("click", loadReport);
+    $$(".rep-preset-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const preset = REPORT_PRESETS[b.dataset.preset];
+        if (preset) {
+          $("#rep-custom-prompt").value = preset;
+          toast(`已填充「${b.textContent}」提示词`);
+        }
+      })
+    );
+    $("#btn-rep-save-prompt").addEventListener("click", saveReportPrompt);
+    $("#btn-rep-generate").addEventListener("click", generateLLMReport);
     $("#rep-markdown").addEventListener("input", () => {
-      $("#rep-preview").textContent = $("#rep-markdown").value;
+      $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);
     });
     $("#btn-rep-copy").addEventListener("click", () =>
       copyText($("#rep-markdown").value, "报告内容")
@@ -728,6 +1140,23 @@
       );
     });
     $("#btn-llm-gen").addEventListener("click", () => $("#btn-gen-cards").click());
+    $("#btn-llm-extract-now").addEventListener("click", async () => {
+      const btn = $("#btn-llm-extract-now");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/llm/extract-now", { method: "POST", body: "{}" });
+        const count = res.cards_created ?? res.created ?? 0;
+        if (res.ok === false) {
+          toast(res.message || res.error || "归纳失败", "error");
+        } else {
+          toast(`活动归纳完成，新增 ${count} 张工作卡片`, "success");
+        }
+      } catch (err) {
+        toast(`立即归纳失败: ${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     $("#btn-delete-range").addEventListener("click", async () => {
       const s = $("#del-start").value;
@@ -776,7 +1205,6 @@
     $("#dash-date").value = today;
     $("#tl-date").value = today;
     $("#rep-date").value = today;
-    initTheme();
     bindEvents();
     loadDashboard();
   });

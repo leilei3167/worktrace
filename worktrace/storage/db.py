@@ -15,7 +15,7 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 
 # Mapping from table name -> (timestamp column, search_index source_type)
 _TABLE_META: dict[str, tuple[str, Optional[str]]] = {
-    "window_events": ("started_at", None),
+    "window_events": ("started_at", "window"),
     "screen_ocr_records": ("captured_at", "screen_ocr"),
     "input_buffers": ("started_at", "input_buffer"),
     "clipboard_events": ("captured_at", "clipboard"),
@@ -34,6 +34,7 @@ _RAW_TABLES = [
 ]
 
 _SOURCE_ALIASES: dict[str, str] = {
+    "window": "window",
     "ocr": "screen_ocr",
     "screen_ocr": "screen_ocr",
     "input": "input_buffer",
@@ -356,6 +357,27 @@ class WorkTraceDB:
                                 last["id"],
                             ),
                         )
+                        eff_app = last["app_name"] or app_name
+                        eff_cat = category if last["category"] == "other" else last["category"]
+                        eff_proj = last["project_hint"] or project_hint
+                        self._upsert_search_index(
+                            conn,
+                            source_type="window",
+                            source_id=int(last["id"]),
+                            timestamp=last["started_at"],
+                            title=window_title or eff_app or process_name,
+                            body=" ".join(
+                                p for p in (eff_app, process_name, window_title, url, eff_proj) if p
+                            ),
+                            metadata={
+                                "process_name": process_name,
+                                "app_name": eff_app,
+                                "category": eff_cat,
+                                "url": url,
+                                "is_afk": is_afk,
+                                "project_hint": eff_proj,
+                            },
+                        )
                         conn.commit()
                         return int(last["id"])
 
@@ -378,8 +400,27 @@ class WorkTraceDB:
                     project_hint,
                 ),
             )
+            row_id = int(cur.lastrowid)
+            self._upsert_search_index(
+                conn,
+                source_type="window",
+                source_id=row_id,
+                timestamp=timestamp,
+                title=window_title or app_name or process_name,
+                body=" ".join(
+                    p for p in (app_name, process_name, window_title, url, project_hint) if p
+                ),
+                metadata={
+                    "process_name": process_name,
+                    "app_name": app_name,
+                    "category": category,
+                    "url": url,
+                    "is_afk": is_afk,
+                    "project_hint": project_hint,
+                },
+            )
             conn.commit()
-            return int(cur.lastrowid)
+            return row_id
 
     # ------------------------------------------------------------------
     # OCR / UIA semantic records
@@ -432,6 +473,43 @@ class WorkTraceDB:
             conn.commit()
             return row_id
 
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
+
     # ------------------------------------------------------------------
     # Input buffers
     # ------------------------------------------------------------------
@@ -474,6 +552,43 @@ class WorkTraceDB:
             )
             conn.commit()
             return row_id
+
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # Clipboard events (dedup by recent content_hash)
@@ -523,6 +638,43 @@ class WorkTraceDB:
             )
             conn.commit()
             return row_id
+
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # AI sessions & turns
@@ -715,6 +867,43 @@ class WorkTraceDB:
             conn.commit()
             return row_id
 
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
+
     # ------------------------------------------------------------------
     # Git & Workspace file events
     # ------------------------------------------------------------------
@@ -775,6 +964,43 @@ class WorkTraceDB:
             conn.commit()
             return row_id
 
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
+
     # ------------------------------------------------------------------
     # Work cards
     # ------------------------------------------------------------------
@@ -830,6 +1056,43 @@ class WorkTraceDB:
             )
             conn.commit()
             return row_id
+
+    def delete_work_cards_for_date(
+        self,
+        date: str,
+        generated_by_prefix: Optional[str] = None,
+    ) -> int:
+        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return 0
+        with self._write_lock:
+            conn = self._get_conn()
+            if generated_by_prefix is not None:
+                pat = f"{_escape_like(generated_by_prefix)}%"
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    (target_date, pat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM work_cards WHERE date = ?",
+                    (target_date,),
+                ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"DELETE FROM search_index WHERE source_type = 'work_card' AND source_id IN ({placeholders})",
+                ids,
+            )
+            cur = conn.execute(
+                f"DELETE FROM work_cards WHERE id IN ({placeholders})",
+                ids,
+            )
+            conn.commit()
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # Full-text search (FTS5 + CJK substring fallback)
@@ -973,6 +1236,61 @@ class WorkTraceDB:
         params.append(limit)
         conn = self._get_conn()
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_item_detail(self, source: str, item_id: int) -> Optional[dict[str, Any]]:
+        """Return full detail record for a given source type and row ID."""
+        norm = (source or "").strip().lower()
+        source_map = {
+            "window": ("window_events", "window"),
+            "screen_ocr": ("screen_ocr_records", "screen_ocr"),
+            "ocr": ("screen_ocr_records", "screen_ocr"),
+            "input_buffer": ("input_buffers", "input_buffer"),
+            "input": ("input_buffers", "input_buffer"),
+            "clipboard": ("clipboard_events", "clipboard"),
+            "ai_session": ("ai_sessions", "ai_session"),
+            "ai": ("ai_sessions", "ai_session"),
+            "im_activity": ("im_activities", "im_activity"),
+            "im": ("im_activities", "im_activity"),
+            "feishu": ("im_activities", "im_activity"),
+            "git_file": ("git_and_file_events", "git_file"),
+            "git": ("git_and_file_events", "git_file"),
+            "file": ("git_and_file_events", "git_file"),
+            "git_commit": ("git_and_file_events", "git_file"),
+            "file_modified": ("git_and_file_events", "git_file"),
+            "file_created": ("git_and_file_events", "git_file"),
+            "file_deleted": ("git_and_file_events", "git_file"),
+            "work_card": ("work_cards", "work_card"),
+            "card": ("work_cards", "work_card"),
+        }
+        entry = source_map.get(norm)
+        if entry is None:
+            return None
+        table, canonical_source = entry
+        conn = self._get_conn()
+        row = conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["source_type"] = canonical_source
+        if canonical_source == "ai_session":
+            turns = conn.execute(
+                "SELECT * FROM ai_turns WHERE session_id = ? ORDER BY turn_index ASC, id ASC",
+                (int(item_id),),
+            ).fetchall()
+            item["turns"] = [dict(t) for t in turns]
+        elif canonical_source == "work_card":
+            for json_col, out_key in (
+                ("key_outputs_json", "key_outputs"),
+                ("source_refs_json", "source_refs"),
+            ):
+                try:
+                    item[out_key] = json.loads(item.get(json_col) or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    item[out_key] = []
+        return item
 
     def query_window_events(
         self,
@@ -1145,6 +1463,61 @@ class WorkTraceDB:
         params.append(limit)
         conn = self._get_conn()
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_item_detail(self, source: str, item_id: int) -> Optional[dict[str, Any]]:
+        """Return full detail record for a given source type and row ID."""
+        norm = (source or "").strip().lower()
+        source_map = {
+            "window": ("window_events", "window"),
+            "screen_ocr": ("screen_ocr_records", "screen_ocr"),
+            "ocr": ("screen_ocr_records", "screen_ocr"),
+            "input_buffer": ("input_buffers", "input_buffer"),
+            "input": ("input_buffers", "input_buffer"),
+            "clipboard": ("clipboard_events", "clipboard"),
+            "ai_session": ("ai_sessions", "ai_session"),
+            "ai": ("ai_sessions", "ai_session"),
+            "im_activity": ("im_activities", "im_activity"),
+            "im": ("im_activities", "im_activity"),
+            "feishu": ("im_activities", "im_activity"),
+            "git_file": ("git_and_file_events", "git_file"),
+            "git": ("git_and_file_events", "git_file"),
+            "file": ("git_and_file_events", "git_file"),
+            "git_commit": ("git_and_file_events", "git_file"),
+            "file_modified": ("git_and_file_events", "git_file"),
+            "file_created": ("git_and_file_events", "git_file"),
+            "file_deleted": ("git_and_file_events", "git_file"),
+            "work_card": ("work_cards", "work_card"),
+            "card": ("work_cards", "work_card"),
+        }
+        entry = source_map.get(norm)
+        if entry is None:
+            return None
+        table, canonical_source = entry
+        conn = self._get_conn()
+        row = conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["source_type"] = canonical_source
+        if canonical_source == "ai_session":
+            turns = conn.execute(
+                "SELECT * FROM ai_turns WHERE session_id = ? ORDER BY turn_index ASC, id ASC",
+                (int(item_id),),
+            ).fetchall()
+            item["turns"] = [dict(t) for t in turns]
+        elif canonical_source == "work_card":
+            for json_col, out_key in (
+                ("key_outputs_json", "key_outputs"),
+                ("source_refs_json", "source_refs"),
+            ):
+                try:
+                    item[out_key] = json.loads(item.get(json_col) or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    item[out_key] = []
+        return item
 
     # ------------------------------------------------------------------
     # Stats, time-range deletion, and retention cleanup

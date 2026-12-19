@@ -164,6 +164,7 @@ class WorkAggregator:
                 "app_name": app,
                 "process_name": proc,
                 "duration_sec": round(dur, 1),
+                "duration_formatted": _format_duration(dur),
                 "pct": round((dur / active_sec * 100.0), 1) if active_sec > 0 else 0.0,
             }
             for (app, proc), dur in sorted(
@@ -202,8 +203,19 @@ class WorkAggregator:
             )[:15]
         ]
 
-        # 2. Work cards
+        # 2. Work cards (deduplicate by (date, start_time, end_time, title), keeping newest id)
         raw_cards = self.db.query_work_cards(start_date=start, end_date=end, limit=100)
+        deduped_cards: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for c in raw_cards:
+            key = (
+                str(c.get("date") or ""),
+                str(c.get("start_time") or ""),
+                str(c.get("end_time") or ""),
+                str(c.get("title") or ""),
+            )
+            existing = deduped_cards.get(key)
+            if existing is None or int(c.get("id") or 0) > int(existing.get("id") or 0):
+                deduped_cards[key] = c
         work_cards = [
             {
                 "id": c.get("id"),
@@ -218,7 +230,7 @@ class WorkAggregator:
                 "source_refs": _safe_json_list(c.get("source_refs_json")),
                 "generated_by": c.get("generated_by", "rule"),
             }
-            for c in raw_cards
+            for c in deduped_cards.values()
         ]
 
         # 3. AI sessions (bounded previews)
@@ -622,126 +634,269 @@ class WorkAggregator:
         date: str,
         granularity: str = "session",
         limit: int = 100,
+        sources: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Return chronological merged timeline for ``date``."""
+        """Return newest-first merged timeline for ``date``."""
         target = (date or "").strip()[:10] or _local_today()
         gran = "raw" if granularity == "raw" else "session"
+
+        allowed_sources: set[str] | None = None
+        if sources:
+            alias_map = {
+                "window": {"window"},
+                "ai": {"ai_session", "ai_turn"},
+                "ai_session": {"ai_session", "ai_turn"},
+                "ai_turn": {"ai_turn"},
+                "im": {"im_activity"},
+                "feishu": {"im_activity"},
+                "im_activity": {"im_activity"},
+                "git": {"git_file", "git_commit", "file_modified", "file_created", "file_deleted"},
+                "file": {"git_file", "git_commit", "file_modified", "file_created", "file_deleted"},
+                "git_file": {"git_file", "git_commit", "file_modified", "file_created", "file_deleted"},
+                "card": {"work_card"},
+                "work_card": {"work_card"},
+                "ocr": {"screen_ocr"},
+                "screen_ocr": {"screen_ocr"},
+                "input": {"input_buffer"},
+                "input_buffer": {"input_buffer"},
+            }
+            allowed_sources = set()
+            for s in sources:
+                norm = s.strip().lower()
+                if norm in alias_map:
+                    allowed_sources.update(alias_map[norm])
+                elif norm:
+                    allowed_sources.add(norm)
+
         items: list[dict[str, Any]] = []
 
         # Window events
-        win_events = self.db.query_window_events(
-            start_date=target, end_date=target, include_afk=False, limit=500
-        )
-        for ev in win_events:
-            dur = _event_duration_sec(ev)
-            if gran == "session" and dur < 5.0:
-                continue
-            items.append(
-                {
-                    "timestamp": ev.get("started_at", ""),
-                    "source": "window",
-                    "title": f"{ev.get('app_name') or ev.get('process_name')} - {ev.get('window_title', '')}".strip(" -"),
-                    "detail": f"duration={_format_duration(dur)}"
-                    + (f", url={ev['url']}" if ev.get("url") else ""),
-                    "project": ev.get("project_hint", ""),
-                }
+        if allowed_sources is None or "window" in allowed_sources:
+            win_events = self.db.query_window_events(
+                start_date=target, end_date=target, include_afk=False, limit=500
             )
+            for ev in win_events:
+                dur = _event_duration_sec(ev)
+                if gran == "session" and dur < 5.0:
+                    continue
+                dur_fmt = _format_duration(dur)
+                url = str(ev.get("url") or "")
+                items.append(
+                    {
+                        "id": ev.get("id"),
+                        "timestamp": ev.get("started_at", ""),
+                        "source": "window",
+                        "title": f"{ev.get('app_name') or ev.get('process_name')} - {ev.get('window_title', '')}".strip(" -"),
+                        "detail": f"duration={dur_fmt}" + (f", url={url}" if url else ""),
+                        "duration_formatted": dur_fmt,
+                        "full_detail": (
+                            f"App: {ev.get('app_name') or ev.get('process_name')}\n"
+                            f"Window: {ev.get('window_title', '')}\n"
+                            f"Duration: {dur_fmt}"
+                            + (f"\nURL: {url}" if url else "")
+                        ),
+                        "project": ev.get("project_hint", ""),
+                        "meta": {
+                            "process_name": ev.get("process_name", ""),
+                            "app_name": ev.get("app_name", ""),
+                            "window_title": ev.get("window_title", ""),
+                            "url": url,
+                            "category": ev.get("category", ""),
+                            "duration_sec": round(dur, 1),
+                            "started_at": ev.get("started_at", ""),
+                            "ended_at": ev.get("ended_at", ""),
+                        },
+                    }
+                )
 
         # AI sessions / turns
-        ai_sessions = self.db.query_ai_sessions(
-            start_date=target, end_date=target, limit=50, include_turns=True
-        )
-        for sess in ai_sessions:
-            turns = sess.get("turns") or []
-            if gran == "raw" and turns:
-                for t in turns:
-                    ts = t.get("timestamp") or sess.get("updated_at") or sess.get("started_at") or ""
+        if allowed_sources is None or bool(allowed_sources & {"ai_session", "ai_turn"}):
+            ai_sessions = self.db.query_ai_sessions(
+                start_date=target, end_date=target, limit=50, include_turns=True
+            )
+            for sess in ai_sessions:
+                turns = sess.get("turns") or []
+                proj_name = Path(str(sess.get("workspace_path") or "")).name
+                if gran == "raw" and turns:
+                    for t in turns:
+                        ts = t.get("timestamp") or sess.get("updated_at") or sess.get("started_at") or ""
+                        user_p = str(t.get("user_prompt") or "")
+                        asst_r = str(t.get("assistant_reply") or "")
+                        full_t = f"User:\n{user_p}" + (f"\n\nAssistant:\n{asst_r}" if asst_r else "")
+                        items.append(
+                            {
+                                "id": sess.get("id"),
+                                "timestamp": ts,
+                                "source": "ai_turn",
+                                "title": f"[{sess.get('tool')}] {sess.get('title')}",
+                                "detail": _truncate(user_p, 180),
+                                "full_detail": full_t.strip(),
+                                "project": proj_name,
+                                "meta": {
+                                    "tool": sess.get("tool", ""),
+                                    "workspace_path": sess.get("workspace_path", ""),
+                                    "session_id": sess.get("id"),
+                                    "turn_index": t.get("turn_index", 0),
+                                    "model": t.get("model", ""),
+                                },
+                            }
+                        )
+                else:
+                    ts = sess.get("started_at") or sess.get("updated_at") or ""
+                    turn_previews = [
+                        f"[{t.get('turn_index', idx)}] {t.get('user_prompt') or ''}"
+                        for idx, t in enumerate(turns[:10])
+                    ]
                     items.append(
                         {
+                            "id": sess.get("id"),
                             "timestamp": ts,
-                            "source": "ai_turn",
+                            "source": "ai_session",
                             "title": f"[{sess.get('tool')}] {sess.get('title')}",
-                            "detail": _truncate(str(t.get("user_prompt") or ""), 180),
-                            "project": Path(str(sess.get("workspace_path") or "")).name,
+                            "detail": f"{sess.get('turn_count', len(turns))} turns",
+                            "full_detail": "\n\n".join(turn_previews)
+                            if turn_previews
+                            else f"{sess.get('title', '')} ({sess.get('turn_count', len(turns))} turns)",
+                            "project": proj_name,
+                            "meta": {
+                                "tool": sess.get("tool", ""),
+                                "workspace_path": sess.get("workspace_path", ""),
+                                "turn_count": sess.get("turn_count", len(turns)),
+                                "started_at": sess.get("started_at", ""),
+                                "updated_at": sess.get("updated_at", ""),
+                            },
                         }
                     )
-            else:
-                ts = sess.get("started_at") or sess.get("updated_at") or ""
-                items.append(
-                    {
-                        "timestamp": ts,
-                        "source": "ai_session",
-                        "title": f"[{sess.get('tool')}] {sess.get('title')}",
-                        "detail": f"{sess.get('turn_count', len(turns))} turns",
-                        "project": Path(str(sess.get("workspace_path") or "")).name,
-                    }
-                )
 
         # IM activities
-        im_rows = self.db.query_im_activities(start_date=target, end_date=target, limit=200)
-        for im in im_rows:
-            items.append(
-                {
-                    "timestamp": im.get("timestamp", ""),
-                    "source": "im_activity",
-                    "title": f"[{im.get('platform')}/{im.get('category')}] {im.get('peer_or_channel', '')}".strip(),
-                    "detail": _truncate(str(im.get("summary_text") or ""), 180),
-                    "project": "",
-                }
-            )
+        if allowed_sources is None or "im_activity" in allowed_sources:
+            im_rows = self.db.query_im_activities(start_date=target, end_date=target, limit=200)
+            for im in im_rows:
+                im_dur = float(im.get("duration_sec") or 0.0)
+                im_dur_fmt = _format_duration(im_dur)
+                full_im = str(im.get("summary_text") or "")
+                items.append(
+                    {
+                        "id": im.get("id"),
+                        "timestamp": im.get("timestamp", ""),
+                        "source": "im_activity",
+                        "title": f"[{im.get('platform')}/{im.get('category')}] {im.get('peer_or_channel', '')}".strip(),
+                        "detail": _truncate(full_im, 180),
+                        "duration_formatted": im_dur_fmt,
+                        "full_detail": full_im,
+                        "project": "",
+                        "meta": {
+                            "platform": im.get("platform", ""),
+                            "category": im.get("category", ""),
+                            "peer_or_channel": im.get("peer_or_channel", ""),
+                            "direction": im.get("direction", ""),
+                            "source_mode": im.get("source_mode", ""),
+                            "duration_sec": round(im_dur, 1),
+                        },
+                    }
+                )
 
         # Git & file events
-        git_rows = self.db.query_git_and_file_events(
-            start_date=target, end_date=target, limit=300
-        )
-        for gf in git_rows:
-            items.append(
-                {
-                    "timestamp": gf.get("timestamp", ""),
-                    "source": gf.get("event_type", "git_file"),
-                    "title": gf.get("title_or_path", ""),
-                    "detail": _truncate(str(gf.get("detail") or gf.get("repo_or_root") or ""), 160),
-                    "project": Path(str(gf.get("repo_or_root") or "")).name,
-                }
+        if allowed_sources is None or bool(
+            allowed_sources & {"git_file", "git_commit", "file_modified", "file_created", "file_deleted"}
+        ):
+            git_rows = self.db.query_git_and_file_events(
+                start_date=target, end_date=target, limit=300
             )
+            for gf in git_rows:
+                ev_type = gf.get("event_type", "git_file")
+                if allowed_sources is not None and ev_type not in allowed_sources and "git_file" not in allowed_sources:
+                    continue
+                full_gf = str(gf.get("detail") or gf.get("repo_or_root") or "")
+                items.append(
+                    {
+                        "id": gf.get("id"),
+                        "timestamp": gf.get("timestamp", ""),
+                        "source": ev_type,
+                        "title": gf.get("title_or_path", ""),
+                        "detail": _truncate(full_gf, 160),
+                        "full_detail": full_gf,
+                        "project": Path(str(gf.get("repo_or_root") or "")).name,
+                        "meta": {
+                            "event_type": ev_type,
+                            "repo_or_root": gf.get("repo_or_root", ""),
+                            "branch": gf.get("branch", ""),
+                            "commit_hash": gf.get("commit_hash", ""),
+                            "author": gf.get("author", ""),
+                        },
+                    }
+                )
 
         # Work cards
-        cards = self.db.query_work_cards(start_date=target, end_date=target, limit=50)
-        for c in cards:
-            ts = f"{target}T{c['start_time']}" if c.get("start_time") else f"{target}T00:00:00"
-            items.append(
-                {
-                    "timestamp": ts,
-                    "source": "work_card",
-                    "title": c.get("title", ""),
-                    "detail": _truncate(str(c.get("summary") or ""), 180),
-                    "project": c.get("project", ""),
-                }
-            )
-
-        if gran == "raw":
-            for ocr in self.db.query_ocr_records(start_date=target, end_date=target, limit=100):
+        if allowed_sources is None or "work_card" in allowed_sources:
+            cards = self.db.query_work_cards(start_date=target, end_date=target, limit=50)
+            for c in cards:
+                ts = f"{target}T{c['start_time']}" if c.get("start_time") else f"{target}T00:00:00"
+                full_card = str(c.get("summary") or "")
+                key_outputs = _safe_json_list(c.get("key_outputs_json"))
                 items.append(
                     {
-                        "timestamp": ocr.get("captured_at", ""),
-                        "source": "screen_ocr",
-                        "title": f"{ocr.get('process_name')} - {ocr.get('window_title', '')}".strip(" -"),
-                        "detail": _truncate(str(ocr.get("ocr_text") or ""), 160),
-                        "project": "",
-                    }
-                )
-            for inp in self.db.query_input_buffers(start_date=target, end_date=target, limit=100):
-                items.append(
-                    {
-                        "timestamp": inp.get("started_at", ""),
-                        "source": "input_buffer",
-                        "title": f"{inp.get('process_name')} - {inp.get('window_title', '')}".strip(" -"),
-                        "detail": _truncate(str(inp.get("text_content") or ""), 160),
-                        "project": "",
+                        "id": c.get("id"),
+                        "timestamp": ts,
+                        "source": "work_card",
+                        "title": c.get("title", ""),
+                        "detail": _truncate(full_card, 180),
+                        "full_detail": full_card,
+                        "project": c.get("project", ""),
+                        "meta": {
+                            "category": c.get("category", ""),
+                            "project": c.get("project", ""),
+                            "start_time": c.get("start_time", ""),
+                            "end_time": c.get("end_time", ""),
+                            "generated_by": c.get("generated_by", ""),
+                            "key_outputs": key_outputs,
+                        },
                     }
                 )
 
-        items.sort(key=lambda x: str(x.get("timestamp") or ""))
+        if gran == "raw" or (allowed_sources is not None and "screen_ocr" in allowed_sources):
+            if allowed_sources is None or "screen_ocr" in allowed_sources:
+                for ocr in self.db.query_ocr_records(start_date=target, end_date=target, limit=100):
+                    full_ocr = str(ocr.get("ocr_text") or "")
+                    items.append(
+                        {
+                            "id": ocr.get("id"),
+                            "timestamp": ocr.get("captured_at", ""),
+                            "source": "screen_ocr",
+                            "title": f"{ocr.get('process_name')} - {ocr.get('window_title', '')}".strip(" -"),
+                            "detail": _truncate(full_ocr, 160),
+                            "full_detail": full_ocr,
+                            "project": "",
+                            "meta": {
+                                "process_name": ocr.get("process_name", ""),
+                                "window_title": ocr.get("window_title", ""),
+                                "url": ocr.get("url", ""),
+                                "capture_method": ocr.get("capture_method", ""),
+                            },
+                        }
+                    )
+        if gran == "raw" or (allowed_sources is not None and "input_buffer" in allowed_sources):
+            if allowed_sources is None or "input_buffer" in allowed_sources:
+                for inp in self.db.query_input_buffers(start_date=target, end_date=target, limit=100):
+                    full_inp = str(inp.get("text_content") or "")
+                    items.append(
+                        {
+                            "id": inp.get("id"),
+                            "timestamp": inp.get("started_at", ""),
+                            "source": "input_buffer",
+                            "title": f"{inp.get('process_name')} - {inp.get('window_title', '')}".strip(" -"),
+                            "detail": _truncate(full_inp, 160),
+                            "full_detail": full_inp,
+                            "project": "",
+                            "meta": {
+                                "process_name": inp.get("process_name", ""),
+                                "window_title": inp.get("window_title", ""),
+                                "flush_reason": inp.get("flush_reason", ""),
+                            },
+                        }
+                    )
+
+        items.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
         return items[:limit]
 
     # ------------------------------------------------------------------

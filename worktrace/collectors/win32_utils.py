@@ -427,6 +427,35 @@ def is_focused_control_password() -> bool:
         return False
 
 
+UIA_SHELL_NOISE_TOKENS: frozenset[str] = frozenset(
+    {
+        "ContentsView",
+        "WatermarkWidget",
+        "NonClientFrameView",
+        "ClientView",
+        "BrowserRootView",
+        "BrowserView",
+        "RootView",
+        "Chrome_WidgetWin_1",
+        "Chrome_RenderWidgetHostHWND",
+        "Intermediate D3D Window",
+        "DesktopWindowXamlSource",
+        "飞书",
+        "Feishu",
+        "Lark",
+    }
+)
+_UIA_SHELL_NOISE_LOWER: frozenset[str] = frozenset(t.lower() for t in UIA_SHELL_NOISE_TOKENS)
+
+
+def is_uia_noise_text(text: str) -> bool:
+    """Return True if ``text`` is empty or a known Chromium/Electron/Qt shell widget token."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return cleaned.lower() in _UIA_SHELL_NOISE_LOWER
+
+
 def extract_uia_semantic_text(
     hwnd: int,
     max_depth: int = 4,
@@ -469,7 +498,7 @@ def extract_uia_semantic_text(
             for raw in candidates:
                 for line in raw.splitlines():
                     cleaned = line.strip()
-                    if cleaned and cleaned not in seen:
+                    if cleaned and not is_uia_noise_text(cleaned) and cleaned not in seen:
                         seen.add(cleaned)
                         lines.append(cleaned)
 
