@@ -829,25 +829,36 @@ class WorkAggregator:
                 turns = sess.get("turns") or []
                 proj_name = Path(str(sess.get("workspace_path") or "")).name
                 if gran == "raw" and turns:
+                    tool_name = str(sess.get("tool") or "")
+                    sess_title = str(sess.get("title") or "")
                     for t in turns:
                         ts = t.get("timestamp") or sess.get("updated_at") or sess.get("started_at") or ""
                         user_p = str(t.get("user_prompt") or "")
                         asst_r = str(t.get("assistant_reply") or "")
-                        full_t = f"User:\n{user_p}" + (f"\n\nAssistant:\n{asst_r}" if asst_r else "")
+                        turn_idx = int(t.get("turn_index", 0) or 0)
+                        prompt_title = _truncate(user_p, 72) if user_p.strip() else sess_title
+                        turn_title = f"[{tool_name}] #{turn_idx + 1} {prompt_title}".strip()
+                        turn_detail = (
+                            f"回复：{_truncate(asst_r, 160)}"
+                            if asst_r.strip()
+                            else f"所属会话：{_truncate(sess_title, 80)}"
+                        )
+                        full_t = f"所属会话：{sess_title}\n\n【用户提问】\n{user_p}\n\n【助手答复】\n{asst_r}"
                         items.append(
                             {
-                                "id": sess.get("id"),
+                                "id": t.get("id"),
                                 "timestamp": ts,
                                 "source": "ai_turn",
-                                "title": f"[{sess.get('tool')}] {sess.get('title')}",
-                                "detail": _truncate(user_p, 180),
+                                "title": turn_title,
+                                "detail": turn_detail,
                                 "full_detail": full_t.strip(),
                                 "project": proj_name,
                                 "meta": {
-                                    "tool": sess.get("tool", ""),
+                                    "tool": tool_name,
                                     "workspace_path": sess.get("workspace_path", ""),
                                     "session_id": sess.get("id"),
-                                    "turn_index": t.get("turn_index", 0),
+                                    "session_title": sess_title,
+                                    "turn_index": turn_idx,
                                     "model": t.get("model", ""),
                                 },
                             }

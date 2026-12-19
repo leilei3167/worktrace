@@ -133,6 +133,12 @@ class DateRequest(BaseModel):
     date: Optional[str] = None
 
 
+class GenerateCardsRequest(BaseModel):
+    date: Optional[str] = None
+    force_regenerate: bool = False
+    mode: Optional[str] = None
+
+
 class DeleteRangeRequest(BaseModel):
     start_iso: str
     end_iso: str
@@ -268,13 +274,12 @@ def create_app(
             else:
                 yield
         finally:
-            if start_collectors:
-                manager.stop_all()
+            manager.stop_all()
             db.close()
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.6",
+        version="0.1.7",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -637,10 +642,17 @@ def create_app(
 
     @app.post("/api/llm/generate-cards")
     def generate_llm_cards(
-        req: Optional[DateRequest] = Body(default=None),
+        req: Optional[GenerateCardsRequest] = Body(default=None),
     ) -> dict[str, Any]:
+        if req is None:
+            return manager.llm_summarizer.generate_work_cards(
+                date=None, force_regenerate=False
+            )
+        force = bool(req.force_regenerate) or (
+            (req.mode or "").strip().lower() == "regenerate"
+        )
         return manager.llm_summarizer.generate_work_cards(
-            date=req.date if req is not None else None
+            date=req.date, force_regenerate=force
         )
 
     @app.post("/api/llm/extract-now")

@@ -193,6 +193,57 @@ def _local_today() -> str:
     return datetime.now().astimezone().date().isoformat()
 
 
+def _parse_iso_for_cmp(ts: str) -> datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_strictly_after(ts: str, bound: str) -> bool:
+    if not bound:
+        return True
+    ts_str = (ts or "").strip()
+    if not ts_str:
+        return False
+    dt_ts = _parse_iso_for_cmp(ts_str)
+    dt_b = _parse_iso_for_cmp(bound)
+    if dt_ts is not None and dt_b is not None:
+        return dt_ts > dt_b
+    return ts_str > bound
+
+
+def _latest_ai_card_since_iso(cards: list[dict[str, Any]], target_date: str) -> str | None:
+    ai_cards = [
+        c for c in cards if str(c.get("generated_by") or "").startswith("llm")
+    ]
+    if not ai_cards:
+        return None
+    created_vals = [str(c.get("created_at") or "").strip() for c in ai_cards if str(c.get("created_at") or "").strip()]
+    if created_vals:
+        return max(created_vals)
+    end_vals = [str(c.get("end_time") or c.get("start_time") or "").strip() for c in ai_cards if str(c.get("end_time") or c.get("start_time") or "").strip()]
+    if end_vals:
+        return f"{target_date}T{max(end_vals)}"
+    return None
+
+
+def _format_existing_card_line(card: dict[str, Any]) -> str:
+    tp = str(card.get("end_time") or card.get("start_time") or "").strip()[:5]
+    if not tp:
+        created = str(card.get("created_at") or "").strip()
+        m = _HHMM_EXTRACT_RE.search(created)
+        tp = m.group(1) if m else "--:--"
+    title = str(card.get("title") or "未命名").strip()
+    return f"[{tp}] {title}"
+
+
 def _is_local_ollama(base_url: str) -> bool:
     try:
         host = (urlparse(base_url).hostname or "").lower()
@@ -355,8 +406,19 @@ class LLMSummarizer:
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
-    def generate_work_cards(self, date: str | None = None) -> dict[str, Any]:
-        """Generate and persist structured work cards for ``date`` (defaults to local today)."""
+    def generate_work_cards(
+        self,
+        date: str | None = None,
+        force_regenerate: bool = False,
+    ) -> dict[str, Any]:
+        """Generate and persist structured work cards for ``date`` (defaults to local today).
+
+        When ``force_regenerate=False`` (default), performs strictly incremental append
+        without deleting existing AI or manual cards.
+        When ``force_regenerate=True``, deletes previous AI cards (``llm*`` prefix,
+        covering both ``llm:`` and ``llm_assist:``) while preserving ``manual`` cards,
+        and regenerates the entire day's AI work cards fresh.
+        """
         target_date = (date or "").strip()[:10] or _local_today()
         ready, status, msg = self._check_ready()
         if not ready:
@@ -365,10 +427,23 @@ class LLMSummarizer:
                 "skipped": True,
                 "status": status,
                 "message": msg,
+                "mode": "regenerate" if force_regenerate else "incremental",
                 "date": target_date,
                 "cards_created": 0,
                 "cards": [],
             }
+
+        if not force_regenerate:
+            existing_cards = self._db.query_work_cards(
+                start_date=target_date, end_date=target_date, limit=200
+            )
+            inferred_since = _latest_ai_card_since_iso(existing_cards, target_date)
+            if inferred_since is None:
+                inferred_since = f"{target_date}T00:00:00"
+            return self.extract_activity_summary(
+                date=target_date,
+                since_iso=inferred_since,
+            )
 
         _, base_url, api_key, model, custom_prompt = self._get_llm_settings()
 
@@ -465,7 +540,7 @@ class LLMSummarizer:
 
         cards = [c for c in _parse_cards_json(raw_content) if not _is_hollow_comm_card(c)]
         cards = _backfill_card_times(cards, earliest_hhmm, latest_hhmm)
-        self._db.delete_work_cards_for_date(target_date, generated_by_prefix="llm:")
+        self._db.delete_work_cards_for_date(target_date, generated_by_prefix="llm")
         created_ids: list[int] = []
         created_at = _local_now_iso()
         for card in cards:
@@ -490,6 +565,7 @@ class LLMSummarizer:
         return {
             "ok": True,
             "skipped": False,
+            "mode": "regenerate",
             "date": target_date,
             "model": model,
             "cards_created": len(created_ids),
@@ -788,8 +864,12 @@ class LLMSummarizer:
         date: str | None = None,
         window_minutes: int | None = None,
         screenshot_b64: str | None = None,
+        since_iso: str | None = None,
     ) -> dict[str, Any]:
-        """Extract high-signal work cards from recent activity (with optional multimodal screenshot)."""
+        """Incrementally extract high-signal work cards from recent activity (with optional multimodal screenshot).
+
+        Always incremental: NEVER deletes existing AI or manual work cards.
+        """
         ready, status, msg = self._check_ready()
         target_date = (date or "").strip()[:10] or _local_today()
         if not ready:
@@ -797,6 +877,7 @@ class LLMSummarizer:
                 "ok": False,
                 "skipped": status,
                 "message": msg,
+                "mode": "incremental",
                 "date": target_date,
                 "cards_created": 0,
                 "cards": [],
@@ -807,32 +888,73 @@ class LLMSummarizer:
             default_win = int(self._config.llm.extraction_interval_min or 15)
             use_multimodal_cfg = bool(self._config.llm.use_multimodal)
 
+        existing_cards = self._db.query_work_cards(
+            start_date=target_date, end_date=target_date, limit=200
+        )
+
         win_min = max(1, int(window_minutes or default_win))
-        if target_date == _local_today():
-            since_iso = (
-                datetime.now().astimezone() - timedelta(minutes=win_min)
-            ).isoformat()
+        strict_after = False
+        explicit_since = (since_iso or "").strip()
+        if explicit_since:
+            effective_since = explicit_since
+            strict_after = True
+        elif window_minutes is None:
+            inferred_since = _latest_ai_card_since_iso(existing_cards, target_date)
+            if inferred_since:
+                effective_since = inferred_since
+                strict_after = True
+            elif target_date == _local_today():
+                effective_since = (
+                    datetime.now().astimezone() - timedelta(minutes=win_min)
+                ).isoformat()
+            else:
+                effective_since = f"{target_date}T00:00:00"
         else:
-            since_iso = f"{target_date}T00:00:00"
+            if target_date == _local_today():
+                effective_since = (
+                    datetime.now().astimezone() - timedelta(minutes=win_min)
+                ).isoformat()
+            else:
+                effective_since = f"{target_date}T00:00:00"
 
         window_events = self._db.query_window_events(
-            start_date=since_iso, end_date=target_date, include_afk=False, limit=100
+            start_date=effective_since, end_date=target_date, include_afk=False, limit=100
         )
         ocr_records = self._db.query_ocr_records(
-            start_date=since_iso, end_date=target_date, limit=50
+            start_date=effective_since, end_date=target_date, limit=50
         )
         input_buffers = self._db.query_input_buffers(
-            start_date=since_iso, end_date=target_date, limit=50
+            start_date=effective_since, end_date=target_date, limit=50
         )
         im_activities = self._db.query_im_activities(
-            start_date=since_iso, end_date=target_date, limit=50
+            start_date=effective_since, end_date=target_date, limit=50
         )
         ai_sessions = self._db.query_ai_sessions(
-            start_date=since_iso, end_date=target_date, limit=20, include_turns=False
+            start_date=effective_since, end_date=target_date, limit=20, include_turns=False
         )
         git_files = self._db.query_git_and_file_events(
-            start_date=since_iso, end_date=target_date, limit=100
+            start_date=effective_since, end_date=target_date, limit=100
         )
+
+        if strict_after:
+            window_events = [
+                ev for ev in window_events if _is_strictly_after(str(ev.get("started_at") or ""), effective_since)
+            ]
+            ocr_records = [
+                r for r in ocr_records if _is_strictly_after(str(r.get("captured_at") or ""), effective_since)
+            ]
+            input_buffers = [
+                b for b in input_buffers if _is_strictly_after(str(b.get("started_at") or ""), effective_since)
+            ]
+            im_activities = [
+                im for im in im_activities if _is_strictly_after(str(im.get("timestamp") or ""), effective_since)
+            ]
+            ai_sessions = [
+                s for s in ai_sessions if _is_strictly_after(str(s.get("updated_at") or s.get("started_at") or ""), effective_since)
+            ]
+            git_files = [
+                g for g in git_files if _is_strictly_after(str(g.get("timestamp") or ""), effective_since)
+            ]
 
         evidence_tokens = _collect_evidence_tokens(
             git_files, ai_sessions, input_buffers, ocr_records
@@ -871,6 +993,7 @@ class LLMSummarizer:
             return {
                 "ok": True,
                 "skipped": "no_recent_activity",
+                "mode": "incremental",
                 "date": target_date,
                 "cards_created": 0,
                 "cards": [],
@@ -939,12 +1062,25 @@ class LLMSummarizer:
             ],
         }
 
+        existing_card_lines = [_format_existing_card_line(c) for c in existing_cards]
+        if existing_card_lines:
+            recent_context["existing_cards"] = existing_card_lines
+
         system_prompt = _DEFAULT_ASSIST_PROMPT
         if custom_prompt:
             system_prompt = f"{system_prompt}\n\n补充要求：{custom_prompt}"
 
+        existing_notice = ""
+        if existing_card_lines:
+            existing_notice = (
+                "\n已有卡片，请勿重复生成相同主题：\n"
+                + "\n".join(f"- {line}" for line in existing_card_lines)
+                + "\n"
+            )
+
         text_prompt = (
-            f"以下是最近 {win_min} 分钟（{target_date}）的工作活动数据，请提取高信噪比的工作记录卡片：\n"
+            f"以下是最近增量工作活动数据（{target_date}，since={effective_since}），请仅提取尚未覆盖的高信噪比新工作记录卡片："
+            f"{existing_notice}\n"
             + json.dumps(recent_context, ensure_ascii=False)
         )
 
@@ -1016,9 +1152,6 @@ class LLMSummarizer:
 
         cards = [c for c in _parse_cards_json(raw_content) if not _is_hollow_comm_card(c)]
         cards = _backfill_card_times(cards, earliest_hhmm, latest_hhmm)
-        existing_cards = self._db.query_work_cards(
-            start_date=target_date, end_date=target_date, limit=200
-        )
         existing_keys = {
             (
                 str(c.get("date") or ""),
@@ -1027,14 +1160,22 @@ class LLMSummarizer:
             )
             for c in existing_cards
         }
+        existing_titles = {
+            str(c.get("title") or "").strip().lower()
+            for c in existing_cards
+            if str(c.get("title") or "").strip()
+        }
 
         created_cards: list[dict[str, Any]] = []
         created_at = _local_now_iso()
         for card in cards:
+            norm_title = str(card["title"] or "").strip().lower()
             dedup_key = (target_date, card["start_time"], card["title"])
-            if dedup_key in existing_keys:
+            if dedup_key in existing_keys or (norm_title and norm_title in existing_titles):
                 continue
             existing_keys.add(dedup_key)
+            if norm_title:
+                existing_titles.add(norm_title)
             card_id = self._db.insert_work_card(
                 date=target_date,
                 start_time=card["start_time"],
@@ -1054,6 +1195,7 @@ class LLMSummarizer:
         memory_path = self._aggregator.write_daily_memory(target_date)
         return {
             "ok": True,
+            "mode": "incremental",
             "date": target_date,
             "model": model,
             "used_multimodal": used_multimodal,

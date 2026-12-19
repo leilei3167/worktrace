@@ -32,7 +32,7 @@ from worktrace.web.app import create_app
 
 
 def test_version_and_llm_config_backwards_compat(tmp_path: Path) -> None:
-    assert __version__ == "0.1.6"
+    assert __version__ == "0.1.7"
 
     # Simulate an old v0.1.2 config.json missing v0.1.3 LLMConfig fields
     old_cfg = {
@@ -426,9 +426,9 @@ def test_aggregator_card_dedup_and_llm_report_and_multimodal_extract(
     )
     assert summarizer.is_configured() is True
 
-    # Re-running generate_work_cards should not duplicate llm: cards
-    r1 = summarizer.generate_work_cards(day)
-    r2 = summarizer.generate_work_cards(day)
+    # Re-running generate_work_cards with force_regenerate=True should not duplicate llm: cards
+    r1 = summarizer.generate_work_cards(day, force_regenerate=True)
+    r2 = summarizer.generate_work_cards(day, force_regenerate=True)
     assert r1["cards_created"] == 1
     assert r2["cards_created"] == 1
     llm_cards = [c for c in db.query_work_cards(start_date=day, end_date=day) if c["generated_by"].startswith("llm:")]
@@ -467,7 +467,7 @@ def test_aggregator_card_dedup_and_llm_report_and_multimodal_extract(
 
 def test_web_api_v013_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = create_app(data_dir=tmp_path)
-    assert app.version == "0.1.6"
+    assert app.version == "0.1.7"
 
     with TestClient(app) as client:
         db: WorkTraceDB = app.state.db

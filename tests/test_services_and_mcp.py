@@ -338,7 +338,7 @@ def test_llm_summarizer_disabled_and_mocked_work_cards(
     assert ok_conn["ok"] is True
     assert ok_conn["reply"] == "OK"
 
-    card_res = summarizer.generate_work_cards(day)
+    card_res = summarizer.generate_work_cards(day, force_regenerate=True)
     assert card_res["ok"] is True
     assert card_res["cards_created"] == 1
     assert Path(card_res["memory_path"]).exists()

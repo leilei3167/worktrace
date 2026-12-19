@@ -50,9 +50,9 @@ class _FakeClient:
 
 
 def test_version_bumped_to_016(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.1.6"
+    assert worktrace.__version__ == "0.1.7"
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.1.6"
+    assert app.version == "0.1.7"
 
 
 def test_resolve_time_point_helper() -> None:
@@ -269,7 +269,7 @@ def test_manual_cards_protected_from_llm_regen_and_delete_range(tmp_path: Path) 
             "worktrace.services.llm_summarizer.httpx.Client",
             return_value=_FakeClient(llm_reply),
         ):
-            res = summarizer.generate_work_cards("2026-12-19")
+            res = summarizer.generate_work_cards("2026-12-19", force_regenerate=True)
         assert res["ok"] is True
         assert res["cards_created"] == 1
 

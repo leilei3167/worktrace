@@ -82,6 +82,7 @@ class CollectorManager:
 
         self._maint_stop = threading.Event()
         self._maint_thread: Optional[threading.Thread] = None
+        self._started: bool = False
         self._last_memory_write_ts: float = 0.0
         self._last_cleanup_ts: float = 0.0
         self._last_auto_llm_ts: float = time.monotonic()
@@ -92,6 +93,7 @@ class CollectorManager:
     def start_all(self) -> None:
         """Start all enabled collectors and the background maintenance thread."""
         with self._lock:
+            self._started = True
             for collector in self.collectors.values():
                 if collector.is_enabled(self.config):
                     try:
@@ -106,6 +108,7 @@ class CollectorManager:
         """Stop the maintenance thread and all running collectors."""
         self._stop_maintenance_loop()
         with self._lock:
+            self._started = False
             collectors = list(self.collectors.values())
         for collector in collectors:
             try:
@@ -122,7 +125,10 @@ class CollectorManager:
             self.llm_summarizer.update_config(new_cfg)
             for collector in self.collectors.values():
                 try:
-                    collector.update_config(new_cfg)
+                    if self._started:
+                        collector.update_config(new_cfg)
+                    else:
+                        collector._config = new_cfg
                 except Exception as exc:
                     logger.warning(
                         "Failed to update_config on collector %s: %s",
@@ -287,6 +293,7 @@ class CollectorManager:
                         self.llm_summarizer.extract_activity_summary(
                             window_minutes=window_min,
                             screenshot_b64=screenshot_b64,
+                            since_iso=last_auto_iso,
                         )
                         triggered_iso = win32_utils.now_iso()
                         with self._lock:

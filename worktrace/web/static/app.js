@@ -29,6 +29,7 @@
     llmAutoTrigger: null,
     gitDefaults: null,
     activeDetailCard: null,
+    activeDetailText: "",
     reportPromptInitialized: false,
     reportAbortController: null,
     reportStreaming: false,
@@ -297,27 +298,89 @@
   }
 
   // Detail Modal
+  function isAiTurnItem(obj, source = "") {
+    const src = String(source || obj?.source_type || obj?.source || obj?.type || "").toLowerCase();
+    return src === "ai_turn";
+  }
+
   function buildMetaChips(obj) {
     const chips = [];
+    const meta = obj?.meta && typeof obj.meta === "object" ? obj.meta : {};
     const addChip = (label, val) => {
       if (val !== undefined && val !== null && String(val).trim() !== "") {
         chips.push(`<span class="meta-chip"><strong>${escapeHtml(label)}:</strong> ${escapeHtml(val)}</span>`);
       }
     };
+    const tool = obj.tool || meta.tool;
+    const turnIdx = obj.turn_index ?? meta.turn_index;
+    const model = obj.model || meta.model;
+    const workspace = obj.workspace_path || obj.repo_path || meta.workspace_path;
+    const sessionTitle = obj.session_title || meta.session_title;
+
+    addChip("工具", tool);
+    if (turnIdx !== undefined && turnIdx !== null && String(turnIdx).trim() !== "") {
+      addChip("轮次", `#${turnIdx}`);
+    }
     const ts = getItemTimestamp(obj);
     if (ts) addChip("时间", ts.replace("T", " ").slice(0, 19));
     if (obj.end_time) addChip("结束", String(obj.end_time).replace("T", " ").slice(0, 19));
     if (obj.duration_formatted) addChip("时长", obj.duration_formatted);
     else if (obj.duration_sec) addChip("时长", formatSeconds(obj.duration_sec));
+    addChip("模型", model);
     addChip("项目", obj.project);
     addChip("进程", obj.process_name || obj.app_name);
     addChip("平台", obj.platform);
     addChip("分类", obj.category);
     addChip("对象/频道", obj.peer_or_channel);
-    addChip("工具", obj.tool);
-    addChip("工作区", obj.workspace_path || obj.repo_path);
+    addChip("工作区", workspace);
+    addChip("所属会话", sessionTitle);
     addChip("URL", obj.url);
     return chips.join("");
+  }
+
+  function getAiTurnFields(obj) {
+    const meta = obj?.meta && typeof obj.meta === "object" ? obj.meta : {};
+    const prompt = String(
+      obj?.user_prompt ?? obj?.full_prompt ?? meta.user_prompt ?? ""
+    );
+    const reply = String(
+      obj?.assistant_reply ?? obj?.full_reply ?? meta.assistant_reply ?? ""
+    );
+    return { prompt, reply };
+  }
+
+  function renderDetailBody(contentEl, obj, source) {
+    if (isAiTurnItem(obj, source)) {
+      const { prompt, reply } = getAiTurnFields(obj);
+      if (prompt || reply) {
+        contentEl.classList.add("is-structured");
+        const sections = [];
+        const plainParts = [];
+        if (prompt) {
+          sections.push(
+            `<div class="turn-detail-section is-prompt"><div class="turn-detail-heading">【用户提问】</div><div class="turn-detail-text">${escapeHtml(prompt)}</div></div>`
+          );
+          plainParts.push(`【用户提问】\n${prompt}`);
+        }
+        if (reply) {
+          sections.push(
+            `<div class="turn-detail-section is-reply"><div class="turn-detail-heading">【助手答复】</div><div class="turn-detail-text">${escapeHtml(reply)}</div></div>`
+          );
+          plainParts.push(`【助手答复】\n${reply}`);
+        }
+        contentEl.innerHTML = sections.join("");
+        state.activeDetailText = plainParts.join("\n\n");
+        return true;
+      }
+    }
+    contentEl.classList.remove("is-structured");
+    const text = extractDetailText(obj);
+    state.activeDetailText = text;
+    if (text) {
+      contentEl.textContent = text;
+      return true;
+    }
+    return false;
   }
 
   function extractDetailText(obj) {
@@ -353,6 +416,9 @@
 
   function closeDetailModal() {
     state.activeDetailCard = null;
+    state.activeDetailText = "";
+    const contentEl = $("#detail-modal-content");
+    contentEl?.classList.remove("is-structured");
     $("#btn-detail-delete")?.classList.add("hidden");
     $("#detail-modal-overlay").classList.add("hidden");
   }
@@ -385,8 +451,10 @@
     titleEl.textContent = item.title || item.summary || item.peer_or_channel || "(无标题)";
     metaEl.innerHTML = buildMetaChips(item);
 
-    const fallbackText = extractDetailText(item);
-    contentEl.textContent = fallbackText || "加载完整内容中...";
+    const hasFallback = renderDetailBody(contentEl, item, source);
+    if (!hasFallback) {
+      contentEl.textContent = "加载完整内容中...";
+    }
     overlay.classList.remove("hidden");
 
     if (source && id !== "" && id !== null && id !== undefined) {
@@ -394,19 +462,33 @@
         const detailData = await api(
           `/api/item-detail?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`
         );
-        const merged = { ...item, ...(detailData?.item || detailData || {}) };
+        const rawDetail = detailData?.item || detailData || {};
+        const merged = {
+          ...item,
+          ...rawDetail,
+          meta: {
+            ...(item?.meta && typeof item.meta === "object" ? item.meta : {}),
+            ...(rawDetail?.meta && typeof rawDetail.meta === "object" ? rawDetail.meta : {}),
+          },
+        };
         titleEl.textContent = merged.title || titleEl.textContent;
         const chipsHtml = buildMetaChips(merged);
         if (chipsHtml) metaEl.innerHTML = chipsHtml;
-        const fullText = extractDetailText(merged);
-        contentEl.textContent = fullText || fallbackText || "(无正文内容)";
+        if (!renderDetailBody(contentEl, merged, source)) {
+          if (!hasFallback) {
+            contentEl.textContent = "(无正文内容)";
+            state.activeDetailText = "";
+          }
+        }
       } catch {
-        if (!fallbackText) {
+        if (!hasFallback) {
           contentEl.textContent = "(暂无更多正文内容)";
+          state.activeDetailText = "";
         }
       }
-    } else if (!fallbackText) {
+    } else if (!hasFallback) {
       contentEl.textContent = "(暂无更多正文内容)";
+      state.activeDetailText = "";
     }
   }
 
@@ -778,7 +860,22 @@
     }
   }
 
-  async function generateCardsForDate(date, triggerBtn) {
+  function hasExistingCardsForDate(date) {
+    if (state.tab === "timeline" && ($("#wc-date").value || todayStr()) === date) {
+      return (state.timelineWorkCards || []).length > 0;
+    }
+    if (state.tab === "dashboard" && ($("#dash-date").value || todayStr()) === date) {
+      return (state.workCards || []).length > 0;
+    }
+    return false;
+  }
+
+  async function generateCardsForDate(date, triggerBtn, forceRegenerate = true) {
+    if (forceRegenerate && hasExistingCardsForDate(date)) {
+      if (!confirm("将重新生成当日所有 AI 工作卡片（手工记录的卡片会保留），确认继续？")) {
+        return;
+      }
+    }
     const origText = triggerBtn ? triggerBtn.textContent : "";
     if (triggerBtn) {
       triggerBtn.disabled = true;
@@ -787,7 +884,7 @@
     try {
       const res = await api("/api/llm/generate-cards", {
         method: "POST",
-        body: JSON.stringify({ date }),
+        body: JSON.stringify({ date, force_regenerate: forceRegenerate }),
       });
       if (res.ok) {
         toast(`已生成 ${res.cards_created} 张工作卡片`, "success");
@@ -798,6 +895,37 @@
       }
     } catch (err) {
       toast(`生成工作卡片失败: ${err.message}`, "error");
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
+  }
+
+  async function runIncrementalExtract(triggerBtn) {
+    const origText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "⏳ 归纳中...";
+    }
+    try {
+      const res = await api("/api/llm/extract-now", { method: "POST", body: "{}" });
+      if (res.ok === false) {
+        toast(res.message || res.error || "归纳失败", "error");
+      } else {
+        const count = Number(res.cards_created ?? res.created ?? 0);
+        if (count > 0) {
+          toast(`增量归纳完成，新增 ${count} 张工作卡片`, "success");
+        } else {
+          toast(res.message || "暂无新增活动需要归纳", "info");
+        }
+        if (state.tab === "timeline") await loadWorkCardsTimeline();
+        else if (state.tab === "dashboard") await loadDashboard();
+        else api("/api/status").then(updatePrivacyUI).catch(() => null);
+      }
+    } catch (err) {
+      toast(`增量归纳失败: ${err.message}`, "error");
     } finally {
       if (triggerBtn) {
         triggerBtn.disabled = false;
@@ -876,19 +1004,25 @@
       return;
     }
     list.innerHTML = items
-      .map(
-        (it, idx) => `
+      .map((it, idx) => {
+        const src = it.source_type || it.type || it.source || "event";
+        const sessionTitle = String(it.meta?.session_title || "").trim();
+        const itemTitle = String(it.title || it.summary || "").trim();
+        const showSessionTag =
+          isAiTurnItem(it, src) && sessionTitle && sessionTitle !== itemTitle;
+        return `
         <div class="timeline-item clickable" data-tl-idx="${idx}">
           <div class="timeline-head">
-            <span class="source-pill">${escapeHtml(it.source_type || it.type || it.source || "event")}</span>
+            <span class="source-pill">${escapeHtml(src)}</span>
             <span>${escapeHtml((it.timestamp || it.started_at || "").slice(0, 19).replace("T", " "))}</span>
             ${it.duration_formatted ? `<span>· ${escapeHtml(it.duration_formatted)}</span>` : ""}
+            ${showSessionTag ? `<span class="session-tag" title="${escapeHtml(sessionTitle)}">会话: ${escapeHtml(sessionTitle)}</span>` : ""}
             <span class="detail-hint">查看详情 →</span>
           </div>
           <div class="timeline-title">${escapeHtml(it.title || it.summary || "")}</div>
           ${it.detail || it.body ? `<div class="timeline-detail">${escapeHtml(it.detail || it.body)}</div>` : ""}
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
   }
 
@@ -1638,7 +1772,7 @@
         state.tab === "timeline"
           ? $("#wc-date").value || todayStr()
           : $("#dash-date").value || todayStr();
-      generateCardsForDate(date, $("#btn-gen-cards"));
+      generateCardsForDate(date, $("#btn-gen-cards"), true);
     });
 
     // Dashboard & Work Card Click
@@ -1654,9 +1788,12 @@
     // Tab 2: Vertical Work Cards Timeline
     $("#wc-date").addEventListener("change", loadWorkCardsTimeline);
     $("#wc-filter-query").addEventListener("input", renderWorkCardsTimeline);
+    $("#btn-wc-incremental")?.addEventListener("click", () => {
+      runIncrementalExtract($("#btn-wc-incremental"));
+    });
     $("#btn-wc-generate").addEventListener("click", () => {
       const date = $("#wc-date").value || todayStr();
-      generateCardsForDate(date, $("#btn-wc-generate"));
+      generateCardsForDate(date, $("#btn-wc-generate"), true);
     });
     $("#btn-wc-add-manual")?.addEventListener("click", openManualCardModal);
     $("#btn-jump-raw-explorer").addEventListener("click", () => {
@@ -1685,7 +1822,7 @@
           }, 60);
         } else {
           const date = $("#wc-date").value || todayStr();
-          generateCardsForDate(date, emptyBtn);
+          generateCardsForDate(date, emptyBtn, true);
         }
         return;
       }
@@ -1742,7 +1879,7 @@
       }
     });
     $("#btn-detail-copy").addEventListener("click", () =>
-      copyText($("#detail-modal-content").textContent, "正文内容")
+      copyText(state.activeDetailText || $("#detail-modal-content").textContent, "正文内容")
     );
     // Manual Work Card Modal
     $("#mc-modal-close-x")?.addEventListener("click", closeManualCardModal);
@@ -1857,22 +1994,8 @@
       );
     });
     $("#btn-llm-gen").addEventListener("click", () => $("#btn-gen-cards").click());
-    $("#btn-llm-extract-now").addEventListener("click", async () => {
-      const btn = $("#btn-llm-extract-now");
-      btn.disabled = true;
-      try {
-        const res = await api("/api/llm/extract-now", { method: "POST", body: "{}" });
-        const count = res.cards_created ?? res.created ?? 0;
-        if (res.ok === false) {
-          toast(res.message || res.error || "归纳失败", "error");
-        } else {
-          toast(`活动归纳完成，新增 ${count} 张工作卡片`, "success");
-        }
-      } catch (err) {
-        toast(`立即归纳失败: ${err.message}`, "error");
-      } finally {
-        btn.disabled = false;
-      }
+    $("#btn-llm-extract-now").addEventListener("click", () => {
+      runIncrementalExtract($("#btn-llm-extract-now"));
     });
 
     $("#btn-delete-range").addEventListener("click", async () => {
