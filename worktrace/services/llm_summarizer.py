@@ -15,11 +15,18 @@ from worktrace.config import AppConfig
 from worktrace.services.aggregator import WorkAggregator
 from worktrace.storage.db import WorkTraceDB
 
-_DEFAULT_SYSTEM_PROMPT = """你是一个工作活动整理助手。请根据提供的本地工作记录，归纳出 2~6 张高信噪比的工作事件卡片（Work Cards）。
+_ANTI_HALLUCINATION_RULES = """严格质量与反幻觉规则：
+- 仅总结用户真人实际参与操作并有明确主题/产出的工作活动；
+- 严禁将累计停留不足 1 分钟且无实际编辑/输入/提交佐证的短暂误切窗口（如误点 VS Code、资源管理器、截图工具）单独生成工作卡片；
+- 严禁生成没有具体沟通对象/议题/结论的空壳沟通卡片（如仅笼统写“在飞书/微信查看回复消息”必须直接忽略不生成！）；
+- 每张卡片必须准确填写基于原始事件时间的 start_time 和 end_time（HH:MM 格式）。"""
+
+_DEFAULT_SYSTEM_PROMPT = f"""你是一个工作活动整理助手。请根据提供的本地工作记录，归纳出 2~6 张高信噪比的工作事件卡片（Work Cards）。
+{_ANTI_HALLUCINATION_RULES}
 严格输出 JSON 数组，不要输出多余解释。每张卡片包含以下字段：
 - title: 简短工作标题（中文或中英混合）
-- start_time: 开始时间（HH:MM，如 "09:30"，未知可留空 ""）
-- end_time: 结束时间（HH:MM，如 "11:45"，未知可留空 ""）
+- start_time: 开始时间（HH:MM，如 "09:30"，必须基于原始事件时间）
+- end_time: 结束时间（HH:MM，如 "11:45"，必须基于原始事件时间）
 - category: 分类（coding / ai_collab / communication / meeting / research / ops / other）
 - project: 所属项目名（未知可留空 ""）
 - summary: 1~2 句客观总结，严禁编造未记录的事实
@@ -31,17 +38,150 @@ _DEFAULT_REPORT_PROMPT = """你是一个专业的研发与办公工作总结助�
 2. 包含「核心产出与进展」、「AI 协作与开发记录」、「沟通与会议」、「时间分布概览」等小节（无数据的部分可简略或跳过）。
 3. 语言精炼专业，突出实际产出与关键结论。"""
 
-_DEFAULT_ASSIST_PROMPT = """你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话、Git 提交及可选屏幕截图，提取 1~3 张高信噪比的工作事件卡片。
+_DEFAULT_ASSIST_PROMPT = f"""你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话、Git 提交及可选屏幕截图，提取 1~3 张高信噪比的工作事件卡片。
+{_ANTI_HALLUCINATION_RULES}
 严格输出 JSON 数组，不要输出多余解释。每张卡片包含：
 - title: 简短工作标题
-- start_time: 开始时间（HH:MM，未知可留空 ""）
-- end_time: 结束时间（HH:MM，未知可留空 ""）
+- start_time: 开始时间（HH:MM，必须基于原始事件时间）
+- end_time: 结束时间（HH:MM，必须基于原始事件时间）
 - category: coding / ai_collab / communication / meeting / research / ops / other
 - project: 所属项目名（未知可留空 ""）
 - summary: 1~2 句客观总结，严禁编造
 - key_outputs: 关键产出字符串数组"""
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_NOISE_CARD_PROCESSES: frozenset[str] = frozenset(
+    {
+        "snipaste.exe",
+        "explorer.exe",
+        "searchhost.exe",
+        "worktrace.exe",
+        "shellexperiencehost.exe",
+        "lockapp.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "applicationframehost.exe",
+    }
+)
+_GENERIC_IM_PEERS: frozenset[str] = frozenset({"", "feishu", "飞书", "lark", "wechat", "微信"})
+_HOLLOW_COMM_RE = re.compile(r"(?:查看|回复|浏览|刷|收发).{0,6}(?:消息|聊天|通知|飞书|微信)")
+_HHMM_EXTRACT_RE = re.compile(r"T(\d{2}:\d{2})")
+
+
+def _extract_hhmm_from_iso(ts: str) -> str:
+    m = _HHMM_EXTRACT_RE.search(ts or "")
+    return m.group(1) if m else ""
+
+
+def _is_hollow_im_item(peer: str, summary: str) -> bool:
+    s = (summary or "").strip()
+    if not s:
+        return True
+    p = (peer or "").strip().lower()
+    if p in _GENERIC_IM_PEERS and len(s) < 6:
+        return True
+    return False
+
+
+def _is_hollow_comm_card(card: dict[str, Any]) -> bool:
+    summary = str(card.get("summary") or "").strip()
+    title = str(card.get("title") or "").strip()
+    category = str(card.get("category") or "").strip().lower()
+    if category == "communication" or "飞书" in title or "微信" in title or "消息" in title:
+        if len(summary) < 25 and _HOLLOW_COMM_RE.search(summary):
+            # If it mentions no concrete topic markers (quotes, colon, file, PR, bug, meeting, doc)
+            if not re.search(r"[「」“”\"'：:《》]|bug|pr|api|需求|评审|设计|发布|修复|对接", summary, re.IGNORECASE):
+                return True
+    return False
+
+
+def _backfill_card_times(
+    cards: list[dict[str, Any]],
+    earliest_hhmm: str,
+    latest_hhmm: str,
+) -> list[dict[str, Any]]:
+    fallback_start = earliest_hhmm or latest_hhmm or datetime.now().astimezone().strftime("%H:%M")
+    fallback_end = latest_hhmm or earliest_hhmm or fallback_start
+    for card in cards:
+        if not str(card.get("start_time") or "").strip():
+            card["start_time"] = fallback_start
+        if not str(card.get("end_time") or "").strip():
+            card["end_time"] = fallback_end
+    return cards
+
+
+def _collect_evidence_tokens(
+    git_commits: list[dict[str, Any]],
+    ai_sessions: list[dict[str, Any]],
+    input_buffers: list[dict[str, Any]],
+    ocr_records: list[dict[str, Any]],
+) -> set[str]:
+    tokens: set[str] = set()
+    for g in git_commits:
+        for key in ("repo", "repo_or_root", "title_or_path", "message"):
+            v = str(g.get(key) or "").strip().lower()
+            if v:
+                tokens.add(v)
+    for s in ai_sessions:
+        for key in ("workspace_path", "workspace", "title"):
+            v = str(s.get(key) or "").strip().lower()
+            if v:
+                tokens.add(v)
+    for b in input_buffers:
+        if len(str(b.get("text_content") or b.get("text") or "").strip()) >= 2:
+            p = str(b.get("process_name") or b.get("process") or "").strip().lower()
+            if p:
+                tokens.add(p)
+    for r in ocr_records:
+        if len(str(r.get("ocr_text") or r.get("text") or "").strip()) >= 20:
+            p = str(r.get("process_name") or r.get("process") or "").strip().lower()
+            if p:
+                tokens.add(p)
+    return tokens
+
+
+def _has_corroborating_evidence(proc: str, project: str, evidence_tokens: set[str]) -> bool:
+    p = (proc or "").strip().lower()
+    if p and p in evidence_tokens:
+        return True
+    proj = (project or "").strip().lower()
+    if proj:
+        for tok in evidence_tokens:
+            if proj in tok or tok in proj:
+                return True
+    return False
+
+
+def _filter_im_grouped(im_grouped: dict[str, Any]) -> dict[str, Any]:
+    by_plat = im_grouped.get("by_platform") or {}
+    filtered_plat: dict[str, Any] = {}
+    total = 0
+    for plat, pdata in by_plat.items():
+        new_cats: dict[str, Any] = {}
+        plat_total = 0
+        for cat, cdata in (pdata.get("by_category") or {}).items():
+            items = [
+                it
+                for it in (cdata.get("items") or [])
+                if not _is_hollow_im_item(
+                    str(it.get("peer_or_channel") or ""),
+                    str(it.get("summary_text") or ""),
+                )
+            ]
+            if items:
+                new_cats[cat] = {"count": len(items), "items": items}
+                plat_total += len(items)
+        if plat_total:
+            filtered_plat[plat] = {"total": plat_total, "by_category": new_cats}
+            total += plat_total
+    return {"total": total, "by_platform": filtered_plat}
+
+
+def _time_bounds_from_timestamps(timestamps: list[str]) -> tuple[str, str]:
+    hhmms = sorted(h for h in (_extract_hhmm_from_iso(t) for t in timestamps) if h)
+    if not hhmms:
+        return "", ""
+    return hhmms[0], hhmms[-1]
 
 
 def _local_now_iso() -> str:
@@ -236,16 +376,49 @@ class LLMSummarizer:
         )
         timeline = self._aggregator.get_timeline(target_date, granularity="session", limit=80)
 
+        raw_details = summary.get("raw_details") or {}
+        evidence_tokens = _collect_evidence_tokens(
+            summary.get("git_commits") or [],
+            summary.get("ai_sessions") or [],
+            raw_details.get("input_buffers") or [],
+            raw_details.get("ocr_snippets") or [],
+        )
+        filtered_apps = [
+            app
+            for app in (summary.get("top_apps") or [])
+            if str(app.get("process_name") or "").strip().lower() not in _NOISE_CARD_PROCESSES
+            and (
+                float(app.get("duration_sec") or 0.0) >= 60.0
+                or _has_corroborating_evidence(str(app.get("process_name") or ""), "", evidence_tokens)
+            )
+        ]
+        filtered_projects = [
+            proj
+            for proj in (summary.get("top_projects") or [])
+            if float(proj.get("duration_sec") or 0.0) >= 60.0
+            or _has_corroborating_evidence("", str(proj.get("project") or ""), evidence_tokens)
+        ]
+        filtered_timeline = [
+            item
+            for item in timeline[:60]
+            if str((item.get("meta") or {}).get("process_name") or "").strip().lower()
+            not in _NOISE_CARD_PROCESSES
+        ]
+
+        timestamps = [str(it.get("timestamp") or "") for it in timeline if it.get("timestamp")]
+        timestamps.extend(str(g.get("timestamp") or "") for g in (summary.get("git_commits") or []))
+        earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
+
         compact_context = {
             "date": target_date,
             "total_active": summary["total_active_formatted"],
-            "top_apps": summary["top_apps"][:8],
-            "top_projects": summary["top_projects"][:8],
+            "top_apps": filtered_apps[:8],
+            "top_projects": filtered_projects[:8],
             "git_commits": summary["git_commits"][:20],
             "top_modified_files": summary["top_modified_files"][:12],
             "ai_sessions": summary["ai_sessions"][:10],
-            "im_activities": summary["im_activities"],
-            "timeline": timeline[:60],
+            "im_activities": _filter_im_grouped(summary["im_activities"]),
+            "timeline": filtered_timeline[:60],
         }
 
         system_prompt = _DEFAULT_SYSTEM_PROMPT
@@ -289,7 +462,8 @@ class LLMSummarizer:
         if choices and isinstance(choices[0], dict):
             raw_content = str((choices[0].get("message") or {}).get("content") or "")
 
-        cards = _parse_cards_json(raw_content)
+        cards = [c for c in _parse_cards_json(raw_content) if not _is_hollow_comm_card(c)]
+        cards = _backfill_card_times(cards, earliest_hhmm, latest_hhmm)
         self._db.delete_work_cards_for_date(target_date, generated_by_prefix="llm:")
         created_ids: list[int] = []
         created_at = _local_now_iso()
@@ -643,11 +817,36 @@ class LLMSummarizer:
             start_date=since_iso, end_date=target_date, limit=100
         )
 
+        evidence_tokens = _collect_evidence_tokens(
+            git_files, ai_sessions, input_buffers, ocr_records
+        )
+        filtered_windows = [
+            ev
+            for ev in window_events
+            if str(ev.get("process_name") or "").strip().lower() not in _NOISE_CARD_PROCESSES
+            and (
+                float(ev.get("duration_sec") or 0.0) >= 60.0
+                or _has_corroborating_evidence(
+                    str(ev.get("process_name") or ""),
+                    str(ev.get("project_hint") or ""),
+                    evidence_tokens,
+                )
+            )
+        ]
+        filtered_im = [
+            im
+            for im in im_activities
+            if not _is_hollow_im_item(
+                str(im.get("peer_or_channel") or ""),
+                str(im.get("summary_text") or ""),
+            )
+        ]
+
         if (
-            not window_events
+            not filtered_windows
             and not ocr_records
             and not input_buffers
-            and not im_activities
+            and not filtered_im
             and not ai_sessions
             and not git_files
             and not screenshot_b64
@@ -660,6 +859,15 @@ class LLMSummarizer:
                 "cards": [],
             }
 
+        timestamps: list[str] = []
+        timestamps.extend(str(ev.get("started_at") or "") for ev in filtered_windows)
+        timestamps.extend(str(r.get("captured_at") or "") for r in ocr_records)
+        timestamps.extend(str(b.get("started_at") or "") for b in input_buffers)
+        timestamps.extend(str(im.get("timestamp") or "") for im in filtered_im)
+        timestamps.extend(str(s.get("updated_at") or s.get("started_at") or "") for s in ai_sessions)
+        timestamps.extend(str(g.get("timestamp") or "") for g in git_files)
+        earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
+
         recent_context = {
             "date": target_date,
             "window_minutes": win_min,
@@ -670,7 +878,7 @@ class LLMSummarizer:
                     "url": ev.get("url", ""),
                     "duration_sec": ev.get("duration_sec", 0),
                 }
-                for ev in window_events[:25]
+                for ev in filtered_windows[:25]
             ],
             "screen_ocr": [
                 {
@@ -694,7 +902,7 @@ class LLMSummarizer:
                     "peer": im.get("peer_or_channel", ""),
                     "summary": str(im.get("summary_text") or "")[:300],
                 }
-                for im in im_activities[:15]
+                for im in filtered_im[:15]
             ],
             "ai_sessions": [
                 {
@@ -789,7 +997,8 @@ class LLMSummarizer:
         if choices and isinstance(choices[0], dict):
             raw_content = str((choices[0].get("message") or {}).get("content") or "")
 
-        cards = _parse_cards_json(raw_content)
+        cards = [c for c in _parse_cards_json(raw_content) if not _is_hollow_comm_card(c)]
+        cards = _backfill_card_times(cards, earliest_hhmm, latest_hhmm)
         existing_cards = self._db.query_work_cards(
             start_date=target_date, end_date=target_date, limit=200
         )

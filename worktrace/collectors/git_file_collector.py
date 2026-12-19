@@ -35,9 +35,97 @@ IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         ".ruff_cache",
     }
 )
+_GIT_SCAN_IGNORED_DIRS: frozenset[str] = IGNORED_DIR_NAMES | frozenset({"AppData"})
+
+COMMON_WORKSPACE_DIR_NAMES: tuple[str, ...] = (
+    "Desktop",
+    "work",
+    "workspace",
+    "projects",
+    "code",
+    "dev",
+    "src",
+    "Documents",
+)
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _GIT_LOG_FORMAT = "%H%x1f%an%x1f%ad%x1f%D%x1f%s"
+
+
+def detect_local_git_identity() -> dict[str, str]:
+    """Detect local global Git user.name and user.email without opening a console window."""
+    result = {"name": "", "email": ""}
+    for key, field_name in (("user.name", "name"), ("user.email", "email")):
+        try:
+            proc = subprocess.run(
+                ["git", "config", "--global", key],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                result[field_name] = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return result
+
+
+def discover_git_repos(watched_dirs: list[str], max_depth: int = 2) -> list[Path]:
+    """Discover git repositories at ``watched_dirs`` roots or up to ``max_depth`` levels deep."""
+    repos: list[Path] = []
+    seen: set[Path] = set()
+    depth_limit = max(0, int(max_depth))
+
+    def _scan(directory: Path, depth: int) -> None:
+        if depth > depth_limit:
+            return
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return
+        if (resolved / ".git").exists():
+            if resolved not in seen:
+                seen.add(resolved)
+                repos.append(resolved)
+            return
+        if depth == depth_limit:
+            return
+        try:
+            children = sorted(resolved.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir():
+                continue
+            if child.name in _GIT_SCAN_IGNORED_DIRS or child.name.startswith("."):
+                continue
+            _scan(child, depth + 1)
+
+    for raw_dir in watched_dirs:
+        if not raw_dir or not str(raw_dir).strip():
+            continue
+        root = Path(raw_dir).expanduser()
+        if not root.is_dir():
+            continue
+        _scan(root, 0)
+
+    return repos
+
+
+def discover_common_workspace_dirs(home_dir: Optional[Path] = None) -> list[str]:
+    """Return existing common workspace folders under ``home_dir`` that contain at least one Git repo."""
+    base = (home_dir or Path.home()).expanduser()
+    found: list[str] = []
+    for name in COMMON_WORKSPACE_DIR_NAMES:
+        candidate = base / name
+        if not candidate.is_dir():
+            continue
+        if discover_git_repos([str(candidate)], max_depth=2):
+            found.append(str(candidate.resolve()))
+    return found
 
 
 def _to_local_iso(iso_str: str) -> str:
@@ -56,34 +144,6 @@ def _to_local_iso(iso_str: str) -> str:
 def _is_ignored_path(path: Path) -> bool:
     """Return True if any path segment is in ``IGNORED_DIR_NAMES``."""
     return any(part in IGNORED_DIR_NAMES for part in path.parts)
-
-
-def discover_git_repos(watched_dirs: list[str]) -> list[Path]:
-    """Discover git repositories at ``watched_dirs`` roots or 1-level children."""
-    repos: list[Path] = []
-    seen: set[Path] = set()
-
-    for raw_dir in watched_dirs:
-        if not raw_dir or not str(raw_dir).strip():
-            continue
-        root = Path(raw_dir).expanduser()
-        if not root.is_dir():
-            continue
-        resolved_root = root.resolve()
-        if (resolved_root / ".git").exists() and resolved_root not in seen:
-            seen.add(resolved_root)
-            repos.append(resolved_root)
-
-        try:
-            for child in sorted(resolved_root.iterdir()):
-                if child.is_dir() and child.name not in IGNORED_DIR_NAMES:
-                    if (child / ".git").exists() and child not in seen:
-                        seen.add(child)
-                        repos.append(child)
-        except OSError:
-            continue
-
-    return repos
 
 
 class GitCommitsCollector(BaseCollector):
@@ -123,15 +183,37 @@ class GitCommitsCollector(BaseCollector):
         if self._privacy.is_paused():
             return {"paused": True, "repos_scanned": 0, "commits_inserted": 0}
 
-        repos = discover_git_repos(self._config.watched_dirs)
+        if self._config.watched_dirs:
+            effective_dirs = self._config.watched_dirs
+        elif self._config.collectors.git_commits.auto_discover_common_dirs:
+            effective_dirs = discover_common_workspace_dirs()
+        else:
+            effective_dirs = []
+
+        raw_author_filter = (self._config.collectors.git_commits.author_filter or "").strip()
+        if raw_author_filter == "*":
+            author_filters: list[str] = []
+        elif raw_author_filter:
+            author_filters = [a.strip() for a in raw_author_filter.split(",") if a.strip()]
+        else:
+            detected_name = detect_local_git_identity().get("name", "").strip()
+            author_filters = [detected_name] if detected_name else []
+
+        repos = discover_git_repos(effective_dirs, max_depth=2)
         commits_inserted = 0
 
         for repo in repos:
             branch = self._current_branch(repo)
-            log_out = self._run_git(
-                repo,
-                ["log", "-n", "50", "--date=iso-strict", f"--pretty=format:{_GIT_LOG_FORMAT}"],
-            )
+            git_args = [
+                "log",
+                "-n",
+                "50",
+                "--date=iso-strict",
+                f"--pretty=format:{_GIT_LOG_FORMAT}",
+            ]
+            for af in author_filters:
+                git_args.append(f"--author={af}")
+            log_out = self._run_git(repo, git_args)
             if not log_out:
                 continue
 

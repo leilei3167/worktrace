@@ -555,7 +555,14 @@ class FeishuLocalCollector(BaseCollector):
             parts.append(" | ".join(clean_snippets[:8]))
 
         raw_summary = "\n".join(parts).strip()
-        if not raw_summary and not peer and duration_sec < 1.0:
+        if not raw_summary:
+            return None
+        is_generic_peer = (peer or "").strip().lower() in _GENERIC_FEISHU_PEERS
+        has_meaningful_body = any(
+            len(x.strip()) >= 6
+            for x in (*input_texts, *clean_ocr_lines, *clean_snippets)
+        )
+        if is_generic_peer and not has_meaningful_body:
             return None
 
         has_input = bool(input_texts)

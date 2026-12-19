@@ -149,7 +149,10 @@
         <div class="card">
           <div class="card-header">
             <h2 id="wc-panel-title">工作时间轴</h2>
-            <span class="muted" id="wc-count">0 张卡片</span>
+            <div class="header-right-meta">
+              <span class="trigger-pill hidden" id="wc-llm-trigger-pill"></span>
+              <span class="muted" id="wc-count">0 张卡片</span>
+            </div>
           </div>
           <div class="card-body" id="wc-timeline-body">
             <div class="empty-state">加载中...</div>
@@ -453,6 +456,19 @@
                 <textarea id="cfg-watched-dirs" rows="4" placeholder="C:\Users\me\projects\my-app"></textarea>
               </label>
               <label class="field">
+                <span>Git 提交作者过滤（留空则自动使用本机 git user.name，填 * 不过滤）</span>
+                <input type="text" id="cfg-git-author" placeholder="留空自动检测本机 git user.name，或填 * 不过滤" />
+              </label>
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-git-autodiscover" />
+                <span>未手动配置目录时，自动扫描本机常见开发目录中的 Git 仓库</span>
+              </label>
+              <div class="git-helper-bar">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-git-scan-defaults">🔍 扫描本机 Git 配置与常见工作区</button>
+                <span class="muted small-text">自动检测本机 user.name 与包含 .git 仓库的常见开发目录</span>
+              </div>
+              <div class="sub-box git-defaults-box hidden" id="git-defaults-panel"></div>
+              <label class="field">
                 <span>自定义 AI 对话日志路径（每行一个目录或文件）</span>
                 <textarea id="cfg-ai-custom-paths" rows="3"></textarea>
               </label>
@@ -509,6 +525,19 @@
                   <input type="checkbox" id="cfg-llm-multimodal" />
                   <span>附带纯内存画面截图供多模态模型理解（不落盘、受隐私黑名单与密码框保护）</span>
                 </label>
+                <div class="field-grid-2">
+                  <label class="field">
+                    <span>触发归纳的最小新活动条数</span>
+                    <input type="number" min="5" max="500" id="cfg-llm-min-events" placeholder="20" />
+                  </label>
+                  <label class="field">
+                    <span>距上次自动归纳最短间隔（分钟，≥10）</span>
+                    <input type="number" min="10" max="240" id="cfg-llm-min-interval" placeholder="10" />
+                  </label>
+                </div>
+                <div class="trigger-status-box">
+                  <span class="trigger-pill" id="llm-trigger-status">触发规则：累计 ≥ 20 条新活动 且 距上次 ≥ 10 分钟（等待状态同步...）</span>
+                </div>
                 <label class="field">
                   <span>定期归纳间隔（分钟）</span>
                   <input type="number" min="1" id="cfg-llm-extract-interval" placeholder="15" />
@@ -586,6 +615,7 @@
         <pre class="detail-modal-content" id="detail-modal-content"></pre>
       </div>
       <div class="detail-modal-footer">
+        <button class="btn btn-danger btn-sm hidden" id="btn-detail-delete">🗑️ 删除卡片</button>
         <button class="btn btn-secondary btn-sm" id="btn-detail-copy">📋 复制正文</button>
         <button class="btn btn-primary btn-sm" id="btn-detail-close">关闭</button>
       </div>

@@ -401,6 +401,7 @@ def test_git_commits_collector_real_repo_and_dedup(env_setup):
     _git("commit", "-m", "Initial commit with token ghp_1234567890abcdefghij1234")
 
     cfg.watched_dirs = [str(parent_ws)]
+    cfg.collectors.git_commits.author_filter = "*"
     assert discover_git_repos(cfg.watched_dirs) == [repo_dir.resolve()]
 
     collector = GitCommitsCollector(cfg, db, privacy)

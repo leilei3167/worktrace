@@ -26,6 +26,9 @@
     timelineWorkCards: [],
     filteredWorkCards: [],
     llmConfigured: false,
+    llmAutoTrigger: null,
+    gitDefaults: null,
+    activeDetailCard: null,
     reportPromptInitialized: false,
     reportAbortController: null,
     reportStreaming: false,
@@ -226,6 +229,54 @@
     else if (tab === "config") {
       loadConfig();
       loadMCPSnippets();
+      scanGitDefaults(false);
+    }
+  }
+
+  function formatCooldown(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s <= 0) return "已就绪";
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m > 0) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+    return `${rem}s`;
+  }
+
+  function updateLlmTriggerUI(status) {
+    const info = status?.llm_auto_trigger;
+    if (info && typeof info === "object") {
+      state.llmAutoTrigger = info;
+    }
+    const trig = state.llmAutoTrigger;
+    const cfgPill = $("#llm-trigger-status");
+    const wcPill = $("#wc-llm-trigger-pill");
+    if (!trig) return;
+
+    const minEvents = Number(trig.min_events_to_trigger ?? 20);
+    const newEvents = Number(trig.new_events_since_last ?? 0);
+    const minIntervalMin = Math.max(10, Math.round(Number(trig.min_interval_sec ?? 600) / 60));
+    const cooldownSec = Math.max(0, Number(trig.cooldown_remaining_sec ?? 0));
+    const cooldownText = formatCooldown(cooldownSec);
+    const isReady = Boolean(trig.enabled && newEvents >= minEvents && cooldownSec <= 0);
+
+    if (cfgPill) {
+      cfgPill.classList.toggle("is-off", !trig.enabled);
+      cfgPill.classList.toggle("is-ready", isReady);
+      if (trig.enabled) {
+        cfgPill.textContent = `触发规则：累计 ≥ ${minEvents} 条新活动 且 距上次 ≥ ${minIntervalMin} 分钟（当前已累积 ${newEvents} / ${minEvents} 条 · 冷却剩余 ${cooldownText}）`;
+      } else {
+        cfgPill.textContent = `触发规则：累计 ≥ ${minEvents} 条新活动 且 距上次 ≥ ${minIntervalMin} 分钟（自动归纳未开启）`;
+      }
+    }
+
+    if (wcPill) {
+      wcPill.classList.toggle("hidden", !trig.enabled);
+      wcPill.classList.toggle("is-ready", isReady);
+      if (trig.enabled) {
+        wcPill.textContent = isReady
+          ? `✨ 自动归纳已就绪（${newEvents} / ${minEvents} 条）`
+          : `🤖 自动归纳：${newEvents} / ${minEvents} 条 · 冷却 ${cooldownText}`;
+      }
     }
   }
 
@@ -242,6 +293,7 @@
     const tables = status?.db_stats?.tables || {};
     const total = Object.values(tables).reduce((a, b) => a + Number(b || 0), 0);
     $("#sidebar-db-mini").textContent = `本地记录: ${total} 条`;
+    updateLlmTriggerUI(status);
   }
 
   // Detail Modal
@@ -300,6 +352,8 @@
   }
 
   function closeDetailModal() {
+    state.activeDetailCard = null;
+    $("#btn-detail-delete")?.classList.add("hidden");
     $("#detail-modal-overlay").classList.add("hidden");
   }
 
@@ -309,11 +363,20 @@
     const titleEl = $("#detail-modal-title");
     const metaEl = $("#detail-modal-meta");
     const contentEl = $("#detail-modal-content");
+    const delBtn = $("#btn-detail-delete");
 
     const source = isCard
       ? "card"
       : item.source_type || item.source || item.type || "record";
     const id = item.id ?? item.record_id ?? "";
+    const isWorkCard = Boolean(
+      (isCard || source === "card" || source === "work_card") &&
+        id !== "" &&
+        id !== null &&
+        id !== undefined
+    );
+    state.activeDetailCard = isWorkCard ? { id, title: item.title || "" } : null;
+    if (delBtn) delBtn.classList.toggle("hidden", !isWorkCard);
 
     badgesEl.innerHTML = `<span class="source-pill">${escapeHtml(source)}</span>`;
     if (item.category) {
@@ -570,7 +633,14 @@
             <div class="v-timeline-card" data-wc-idx="${idx}">
               <div class="v-card-head">
                 <h3 class="v-card-title">${escapeHtml(card.title || "(无标题)")}</h3>
-                <span class="detail-hint">查看详情 →</span>
+                <div class="v-card-head-actions">
+                  ${
+                    card.id !== undefined && card.id !== null && card.id !== ""
+                      ? `<button type="button" class="btn-card-delete" data-delete-card-id="${escapeHtml(card.id)}" title="删除这张工作卡片" aria-label="删除工作卡片">🗑️ 删除</button>`
+                      : ""
+                  }
+                  <span class="detail-hint">查看详情 →</span>
+                </div>
               </div>
               <p class="v-card-summary">${escapeHtml(card.summary || "")}</p>
               ${outputsHtml}
@@ -603,6 +673,23 @@
       renderWorkCardsTimeline();
     } catch (err) {
       toast(`加载工作时间轴失败: ${err.message}`, "error");
+    }
+  }
+
+  async function deleteWorkCard(cardId) {
+    if (cardId === undefined || cardId === null || String(cardId).trim() === "") return;
+    if (!confirm("确定删除这张工作卡片？")) return;
+    try {
+      await api(`/api/work-cards/${encodeURIComponent(cardId)}`, {
+        method: "DELETE",
+      });
+      toast("已删除工作卡片", "success");
+      if (!$("#detail-modal-overlay").classList.contains("hidden")) {
+        closeDetailModal();
+      }
+      await Promise.all([loadWorkCardsTimeline(), loadDashboard()]);
+    } catch (err) {
+      toast(`删除工作卡片失败: ${err.message}`, "error");
     }
   }
 
@@ -1110,6 +1197,12 @@
     $("#cfg-priv-redaction").value = JSON.stringify(cfg.privacy.redaction_rules || [], null, 2);
 
     $("#cfg-watched-dirs").value = (cfg.watched_dirs || []).join("\n");
+    if ($("#cfg-git-author")) {
+      $("#cfg-git-author").value = c.git_commits?.author_filter ?? "";
+    }
+    if ($("#cfg-git-autodiscover")) {
+      $("#cfg-git-autodiscover").checked = c.git_commits?.auto_discover_common_dirs !== false;
+    }
     $("#cfg-ai-custom-paths").value = (c.ai_agents.custom_paths || []).join("\n");
 
     $("#cfg-fs-appid").value = cfg.feishu_openapi.app_id || "";
@@ -1135,6 +1228,12 @@
     $("#cfg-llm-assist").checked = Boolean(llm.assist_extraction);
     $("#cfg-llm-multimodal").checked = Boolean(llm.use_multimodal);
     $("#cfg-llm-extract-interval").value = llm.extraction_interval_min ?? 15;
+    if ($("#cfg-llm-min-events")) {
+      $("#cfg-llm-min-events").value = llm.min_events_to_trigger ?? 20;
+    }
+    if ($("#cfg-llm-min-interval")) {
+      $("#cfg-llm-min-interval").value = Math.max(10, Number(llm.min_trigger_interval_min ?? 10));
+    }
     $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
   }
 
@@ -1183,6 +1282,12 @@
     cfg.privacy.redaction_rules = redactionRules;
 
     cfg.watched_dirs = linesToArr($("#cfg-watched-dirs").value);
+    if ($("#cfg-git-author")) {
+      c.git_commits.author_filter = $("#cfg-git-author").value.trim();
+    }
+    if ($("#cfg-git-autodiscover")) {
+      c.git_commits.auto_discover_common_dirs = $("#cfg-git-autodiscover").checked;
+    }
 
     cfg.feishu_openapi.app_id = $("#cfg-fs-appid").value.trim();
     cfg.feishu_openapi.app_secret = $("#cfg-fs-secret").value.trim();
@@ -1207,15 +1312,98 @@
     cfg.llm.assist_extraction = $("#cfg-llm-assist").checked;
     cfg.llm.use_multimodal = $("#cfg-llm-multimodal").checked;
     cfg.llm.extraction_interval_min = Number($("#cfg-llm-extract-interval").value || 15);
+    if ($("#cfg-llm-min-events")) {
+      cfg.llm.min_events_to_trigger = Math.max(5, Math.min(500, Number($("#cfg-llm-min-events").value || 20)));
+    }
+    if ($("#cfg-llm-min-interval")) {
+      cfg.llm.min_trigger_interval_min = Math.max(10, Math.min(240, Number($("#cfg-llm-min-interval").value || 10)));
+    }
     cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
     return cfg;
   }
 
+  function renderGitDefaultsPanel(data) {
+    const panel = $("#git-defaults-panel");
+    const authorInput = $("#cfg-git-author");
+    if (!panel) return;
+
+    const author = String(data?.detected_author || "").trim();
+    const email = String(data?.detected_email || "").trim();
+    const suggestedDirs = Array.isArray(data?.suggested_dirs) ? data.suggested_dirs : [];
+    const detectedRepos = Array.isArray(data?.detected_repos) ? data.detected_repos : [];
+
+    if (author && authorInput) {
+      authorInput.placeholder = `留空自动使用本机 git user.name: ${author}`;
+    }
+
+    const identityText = author
+      ? email
+        ? `本机 Git 用户：${author} <${email}>`
+        : `本机 Git 用户：${author}`
+      : "未检测到本机全局 git user.name";
+
+    const fillBtnHtml =
+      author && authorInput && !authorInput.value.trim()
+        ? `<button type="button" class="btn btn-secondary btn-xs" id="btn-git-fill-author">填入本机用户名</button>`
+        : "";
+
+    const dirsHtml = suggestedDirs.length
+      ? `<ul class="git-dir-list">${suggestedDirs.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul>`
+      : `<div class="muted small-text">暂未在常见开发目录发现包含 .git 的工作区</div>`;
+
+    const addDirsBtnHtml = suggestedDirs.length
+      ? `<button type="button" class="btn btn-primary btn-xs" id="btn-git-add-dirs">一键添加到监听目录</button>`
+      : "";
+
+    panel.innerHTML = `
+      <div class="git-defaults-row">
+        <span class="git-identity-badge">${escapeHtml(identityText)}</span>
+        ${fillBtnHtml}
+      </div>
+      <div class="git-defaults-row">
+        <span class="muted small-text">发现 ${suggestedDirs.length} 个常见工作区目录 · 共检测到 ${detectedRepos.length} 个 Git 仓库</span>
+        ${addDirsBtnHtml}
+      </div>
+      ${dirsHtml}
+    `;
+    panel.classList.remove("hidden");
+  }
+
+  async function scanGitDefaults(showToast = true) {
+    const btn = $("#btn-git-scan-defaults");
+    const origText = btn ? btn.textContent : "";
+    if (btn && showToast) {
+      btn.disabled = true;
+      btn.textContent = "⏳ 扫描中...";
+    }
+    try {
+      const data = await api("/api/git/defaults");
+      state.gitDefaults = data;
+      renderGitDefaultsPanel(data);
+      if (showToast) {
+        const repoCount = (data?.detected_repos || []).length;
+        toast(`扫描完成：发现 ${repoCount} 个 Git 仓库`, "success");
+      }
+    } catch (err) {
+      if (showToast) toast(`扫描本机 Git 配置失败: ${err.message}`, "error");
+    } finally {
+      if (btn && showToast) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
   async function loadConfig() {
     try {
-      const cfg = await api("/api/config");
+      const [cfg, status] = await Promise.all([
+        api("/api/config"),
+        api("/api/status").catch(() => null),
+      ]);
       state.config = cfg;
       populateConfigForm(cfg);
+      if (status) updatePrivacyUI(status);
+      if (state.gitDefaults) renderGitDefaultsPanel(state.gitDefaults);
     } catch (err) {
       toast(`加载配置失败: ${err.message}`, "error");
     }
@@ -1236,6 +1424,7 @@
       state.config = res.config;
       toast("配置已保存并热重载生效", "success");
       loadMCPSnippets();
+      api("/api/status").then(updatePrivacyUI).catch(() => null);
     } catch (err) {
       toast(`保存配置失败: ${err.message}`, "error");
     }
@@ -1390,6 +1579,12 @@
       switchTab("raw-explorer");
     });
     $("#wc-timeline-body").addEventListener("click", (e) => {
+      const delBtn = e.target.closest("[data-delete-card-id]");
+      if (delBtn) {
+        e.stopPropagation();
+        deleteWorkCard(delBtn.dataset.deleteCardId);
+        return;
+      }
       const emptyBtn = e.target.closest("#btn-wc-empty-action");
       if (emptyBtn) {
         if (emptyBtn.dataset.action === "config") {
@@ -1450,6 +1645,11 @@
     $("#detail-modal-overlay").addEventListener("click", (e) => {
       if (e.target === $("#detail-modal-overlay")) closeDetailModal();
     });
+    $("#btn-detail-delete")?.addEventListener("click", () => {
+      if (state.activeDetailCard) {
+        deleteWorkCard(state.activeDetailCard.id);
+      }
+    });
     $("#btn-detail-copy").addEventListener("click", () =>
       copyText($("#detail-modal-content").textContent, "正文内容")
     );
@@ -1509,6 +1709,43 @@
 
     // Config & MCP
     $("#btn-save-config").addEventListener("click", saveConfig);
+    $("#btn-git-scan-defaults")?.addEventListener("click", () => scanGitDefaults(true));
+    $("#cfg-git-author")?.addEventListener("input", () => {
+      if (state.gitDefaults) renderGitDefaultsPanel(state.gitDefaults);
+    });
+    $("#git-defaults-panel")?.addEventListener("click", (e) => {
+      if (e.target.closest("#btn-git-fill-author")) {
+        const author = String(state.gitDefaults?.detected_author || "").trim();
+        if (author && $("#cfg-git-author")) {
+          $("#cfg-git-author").value = author;
+          renderGitDefaultsPanel(state.gitDefaults);
+          toast(`已填入本机 Git 用户名：${author}`, "success");
+        }
+        return;
+      }
+      if (e.target.closest("#btn-git-add-dirs")) {
+        const suggested = Array.isArray(state.gitDefaults?.suggested_dirs)
+          ? state.gitDefaults.suggested_dirs
+          : [];
+        if (!suggested.length) return;
+        const existing = linesToArr($("#cfg-watched-dirs").value);
+        const seen = new Set(existing.map((p) => p.replace(/[\\/]+$/, "").toLowerCase()));
+        let added = 0;
+        for (const dir of suggested) {
+          const norm = String(dir || "").trim().replace(/[\\/]+$/, "").toLowerCase();
+          if (norm && !seen.has(norm)) {
+            existing.push(String(dir).trim());
+            seen.add(norm);
+            added += 1;
+          }
+        }
+        $("#cfg-watched-dirs").value = existing.join("\n");
+        toast(
+          added > 0 ? `已添加 ${added} 个监听目录，记得点击「保存配置并热重载」` : "发现的目录均已在监听列表中",
+          added > 0 ? "success" : "info"
+        );
+      }
+    });
     $("#btn-llm-test").addEventListener("click", async () => {
       const res = await api("/api/llm/test", { method: "POST" });
       toast(

@@ -86,6 +86,8 @@ class ImapMailCollectorConfig(BaseModel):
 class GitCommitsCollectorConfig(BaseModel):
     enabled: bool = True
     poll_interval_min: int = 10
+    author_filter: str = ""
+    auto_discover_common_dirs: bool = True
 
 
 class WorkspaceFilesCollectorConfig(BaseModel):
@@ -229,6 +231,8 @@ class LLMConfig(BaseModel):
     assist_extraction: bool = False
     use_multimodal: bool = True
     extraction_interval_min: int = 15
+    min_events_to_trigger: int = 20
+    min_trigger_interval_min: int = 10
     report_prompt: str = ""
 
 

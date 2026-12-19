@@ -11,6 +11,33 @@ from worktrace.collectors import win32_utils
 from worktrace.collectors.base import BaseCollector
 from worktrace.config import AppConfig
 
+_ZERO_WIDTH_CHARS = ("\u200b", "\ufeff")
+_IM_PLACEHOLDER_PATTERNS = (
+    "按住 右 alt 说话",
+    "发送给 ",
+    "按 enter 发送",
+    "输入消息",
+    "type a message",
+)
+
+
+def sanitize_input_text(text: str) -> str:
+    """Strip zero-width chars and filter out IM/Feishu input box placeholder strings."""
+    cleaned = text or ""
+    for ch in _ZERO_WIDTH_CHARS:
+        cleaned = cleaned.replace(ch, "")
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    kept: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if any(pat in low for pat in _IM_PLACEHOLDER_PATTERNS):
+            continue
+        kept.append(ln)
+    return "\n".join(kept).strip()
+
 
 class KeyboardBufferCollector(BaseCollector):
     """Captures committed IME text (default) and optionally aggregates raw keystrokes."""
@@ -96,7 +123,7 @@ class KeyboardBufferCollector(BaseCollector):
         reason: str,
         started_at: Optional[str] = None,
     ) -> Optional[int]:
-        cleaned = (text or "").strip()
+        cleaned = sanitize_input_text(text)
         if not cleaned:
             return None
         if self._privacy.is_paused():
@@ -141,7 +168,7 @@ class KeyboardBufferCollector(BaseCollector):
                 self._last_focused_text = ""
                 self._last_focused_changed_at = None
             return None
-        if not text or not text.strip():
+        if not text or not sanitize_input_text(text):
             return None
         return self._persist_committed_text(
             hwnd=info.hwnd,
@@ -252,7 +279,10 @@ class KeyboardBufferCollector(BaseCollector):
         if self._privacy.is_paused():
             return None
 
-        redacted = self._privacy.redact(text)
+        cleaned = sanitize_input_text(text)
+        if not cleaned:
+            return None
+        redacted = self._privacy.redact(cleaned)
         safe_title = self._privacy.redact(title)
         now_ts = win32_utils.now_iso()
 
@@ -316,8 +346,8 @@ class KeyboardBufferCollector(BaseCollector):
                 self._last_focused_hwnd = info.hwnd
                 self._last_focused_proc = info.process_name
                 self._last_focused_title = info.window_title
-                if not blocked and not is_pwd and text.strip():
-                    self._last_focused_text = text.strip()
+                if not blocked and not is_pwd and sanitize_input_text(text):
+                    self._last_focused_text = sanitize_input_text(text)
                     self._last_focused_changed_at = now
                     self._last_focused_started_at = win32_utils.now_iso()
                 else:
@@ -329,7 +359,7 @@ class KeyboardBufferCollector(BaseCollector):
                 self._last_focused_changed_at = None
                 self._last_focused_started_at = None
             else:
-                cleaned = (text or "").strip()
+                cleaned = sanitize_input_text(text)
                 if cleaned != self._last_focused_text:
                     self._last_focused_text = cleaned
                     self._last_focused_proc = info.process_name

@@ -84,8 +84,9 @@ class CollectorManager:
         self._maint_thread: Optional[threading.Thread] = None
         self._last_memory_write_ts: float = 0.0
         self._last_cleanup_ts: float = 0.0
-        self._last_llm_ts: float = 0.0
-        self._last_assist_extract_ts: float = 0.0
+        self._last_auto_llm_ts: float = time.monotonic()
+        self._last_auto_llm_iso: str = win32_utils.now_iso()
+        self._last_auto_llm_triggered_at: Optional[str] = None
         self._last_maintenance_error: Optional[str] = None
 
     def start_all(self) -> None:
@@ -185,10 +186,19 @@ class CollectorManager:
             until = self.privacy.paused_until()
             auto_start = bool(self.config.server.auto_start)
             llm_enabled = bool(self.config.llm.enabled)
+            assist_enabled = bool(self.config.llm.enabled and self.config.llm.assist_extraction)
+            min_events = max(1, int(self.config.llm.min_events_to_trigger or 20))
+            min_interval_sec = max(10, int(self.config.llm.min_trigger_interval_min or 10)) * 60
+            elapsed_sec = max(0.0, time.monotonic() - self._last_auto_llm_ts)
+            last_iso = self._last_auto_llm_iso
+            last_triggered_at = self._last_auto_llm_triggered_at
             maint_alive = (
                 self._maint_thread is not None and self._maint_thread.is_alive()
             )
             maint_error = self._last_maintenance_error
+
+        new_events_count = self.db.count_activities_since(last_iso)
+        cooldown_remaining = max(0, int(round(min_interval_sec - elapsed_sec)))
 
         return {
             "collectors": collector_status,
@@ -197,6 +207,15 @@ class CollectorManager:
             "db_stats": self.db.get_stats(),
             "auto_start": auto_start,
             "llm_enabled": llm_enabled,
+            "llm_auto_trigger": {
+                "enabled": assist_enabled,
+                "new_events_since_last": new_events_count,
+                "min_events_to_trigger": min_events,
+                "seconds_since_last": int(round(elapsed_sec)),
+                "min_interval_sec": min_interval_sec,
+                "cooldown_remaining_sec": cooldown_remaining,
+                "last_triggered_at": last_triggered_at,
+            },
             "maintenance_running": maint_alive,
             "maintenance_error": maint_error,
         }
@@ -227,13 +246,13 @@ class CollectorManager:
         with self._lock:
             retention_days = int(self.config.privacy.raw_retention_days)
             llm_enabled = bool(self.config.llm.enabled)
-            llm_interval_sec = max(
-                60.0, float(self.config.llm.schedule_interval_min) * 60.0
-            )
             assist_extraction = bool(self.config.llm.assist_extraction)
             use_multimodal = bool(self.config.llm.use_multimodal)
-            extraction_interval_min = max(1, int(self.config.llm.extraction_interval_min or 15))
-            extraction_interval_sec = max(60.0, float(extraction_interval_min) * 60.0)
+            min_events = max(1, int(self.config.llm.min_events_to_trigger or 20))
+            min_interval_min = max(10, int(self.config.llm.min_trigger_interval_min or 10))
+            min_interval_sec = float(min_interval_min) * 60.0
+            last_auto_ts = self._last_auto_llm_ts
+            last_auto_iso = self._last_auto_llm_iso
 
         # 1. Refresh today's daily Markdown memory every 5 minutes
         if now - self._last_memory_write_ts >= 300.0:
@@ -245,35 +264,35 @@ class CollectorManager:
             self.db.cleanup_old_raw_data(retention_days)
             self._last_cleanup_ts = now
 
-        # 3. Scheduled LLM work-card generation
-        if llm_enabled and (now - self._last_llm_ts >= llm_interval_sec):
-            self.llm_summarizer.generate_work_cards()
-            self._last_llm_ts = now
-
-        # 4. Periodic LLM assisted extraction (with privacy-guarded in-memory screenshot)
-        if (
-            llm_enabled
-            and assist_extraction
-            and (now - self._last_assist_extract_ts >= extraction_interval_sec)
-        ):
-            info = win32_utils.get_foreground_window_info()
-            is_pwd = win32_utils.is_focused_control_password()
-            url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
-            blocked, _ = self.privacy.is_blocked(
-                process_name=info.process_name,
-                window_title=info.window_title,
-                url=url or None,
-                is_password=is_pwd,
-            )
-            if not blocked:
-                screenshot_b64 = (
-                    capture_redacted_screenshot_jpeg_b64() if use_multimodal else None
-                )
-                self.llm_summarizer.extract_activity_summary(
-                    window_minutes=extraction_interval_min,
-                    screenshot_b64=screenshot_b64,
-                )
-            self._last_assist_extract_ts = now
+        # 3. Unified Dual-Condition Smart Auto-Trigger for AI Work Cards
+        if llm_enabled and assist_extraction and not self.privacy.is_paused():
+            elapsed_sec = now - last_auto_ts
+            if elapsed_sec >= min_interval_sec:
+                new_events = self.db.count_activities_since(last_auto_iso)
+                if new_events >= min_events:
+                    info = win32_utils.get_foreground_window_info()
+                    is_pwd = win32_utils.is_focused_control_password()
+                    url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
+                    blocked, _ = self.privacy.is_blocked(
+                        process_name=info.process_name,
+                        window_title=info.window_title,
+                        url=url or None,
+                        is_password=is_pwd,
+                    )
+                    if not blocked:
+                        screenshot_b64 = (
+                            capture_redacted_screenshot_jpeg_b64() if use_multimodal else None
+                        )
+                        window_min = max(min_interval_min, int(round(elapsed_sec / 60.0)))
+                        self.llm_summarizer.extract_activity_summary(
+                            window_minutes=window_min,
+                            screenshot_b64=screenshot_b64,
+                        )
+                        triggered_iso = win32_utils.now_iso()
+                        with self._lock:
+                            self._last_auto_llm_ts = now
+                            self._last_auto_llm_iso = triggered_iso
+                            self._last_auto_llm_triggered_at = triggered_iso
 
         self._last_maintenance_error = None
 

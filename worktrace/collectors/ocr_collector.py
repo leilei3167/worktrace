@@ -19,8 +19,21 @@ _MIN_UIA_TEXT_CHARS = 20
 _MAX_OCR_WIDTH = 1280
 _WINDOW_STABLE_WAIT_SEC = 1.5
 _VISUAL_PRIORITY_PROCESSES: frozenset[str] = frozenset(
-    {"feishu.exe", "lark.exe", "weixin.exe", "wechat.exe"}
+    {"feishu.exe", "lark.exe", "dingtalk.exe", "wxwork.exe"}
 )
+_NOISE_OCR_PROCESSES: frozenset[str] = frozenset(
+    {
+        "snipaste.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "lockapp.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "applicationframehost.exe",
+    }
+)
+_FEISHU_PANE_CROP_RATIO = 0.28
+_FEISHU_PANE_CROP_MIN_WIDTH = 700
 
 
 def _create_mss_instance() -> Any:
@@ -36,7 +49,24 @@ def _is_visual_priority_process(process_name: str) -> bool:
     proc_lower = (process_name or "").strip().lower()
     if proc_lower in _VISUAL_PRIORITY_PROCESSES:
         return True
-    return any(tok in proc_lower for tok in ("feishu", "lark", "weixin", "wechat"))
+    return any(tok in proc_lower for tok in ("feishu", "lark", "dingtalk", "wxwork"))
+
+
+def _is_feishu_process(process_name: str) -> bool:
+    proc_lower = (process_name or "").strip().lower()
+    return proc_lower in ("feishu.exe", "lark.exe") or any(
+        tok in proc_lower for tok in ("feishu", "lark")
+    )
+
+
+def _crop_feishu_right_pane(img: Image.Image, process_name: str) -> Image.Image:
+    """Crop out the left 28% navigation rail & unread chat list on Feishu/Lark windows."""
+    if _is_feishu_process(process_name) and img.width >= _FEISHU_PANE_CROP_MIN_WIDTH:
+        crop_left = int(img.width * _FEISHU_PANE_CROP_RATIO)
+        if 0 < crop_left < img.width - 100:
+            cropped = img.crop((crop_left, 0, img.width, img.height))
+            return cropped
+    return img
 
 
 def _clamp_window_region(
@@ -275,6 +305,9 @@ class ScreenContentCollector(BaseCollector):
         if blocked:
             return self._record_skip(reason)
 
+        if (info.process_name or "").strip().lower() in _NOISE_OCR_PROCESSES:
+            return self._record_skip("noise_process")
+
         safe_title = self._privacy.redact(info.window_title)
         safe_url = self._privacy.redact(url)
         uia_cfg = self._config.collectors.uia_semantic
@@ -333,6 +366,10 @@ class ScreenContentCollector(BaseCollector):
             img = self._capture_screen_pil(info.hwnd)
             if img is None:
                 return self._record_skip("capture_failed")
+            cropped = _crop_feishu_right_pane(img, info.process_name)
+            if cropped is not img:
+                img.close()
+                img = cropped
             try:
                 dhash = compute_dhash(img)
                 prev_dhash = self._last_dhash_by_hwnd.get(info.hwnd, "")

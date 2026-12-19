@@ -1522,6 +1522,42 @@ class WorkTraceDB:
     # ------------------------------------------------------------------
     # Stats, time-range deletion, and retention cleanup
     # ------------------------------------------------------------------
+    def delete_work_card(self, card_id: int) -> bool:
+        """Delete a single work card by id and its search_index row. Return True if deleted."""
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute(
+                "DELETE FROM search_index WHERE source_type = 'work_card' AND source_id = ?",
+                (int(card_id),),
+            )
+            cur = conn.execute(
+                "DELETE FROM work_cards WHERE id = ?",
+                (int(card_id),),
+            )
+            conn.commit()
+            return int(cur.rowcount) > 0
+
+    def count_activities_since(self, since_iso: str) -> int:
+        """Count new meaningful activity records created/updated strictly after ``since_iso``."""
+        bound = (since_iso or "").strip()
+        if not bound:
+            return 0
+        conn = self._get_conn()
+        queries = (
+            ("SELECT COUNT(*) FROM window_events WHERE is_afk = 0 AND duration_sec >= 5 AND started_at > ?", (bound,)),
+            ("SELECT COUNT(*) FROM screen_ocr_records WHERE captured_at > ?", (bound,)),
+            ("SELECT COUNT(*) FROM input_buffers WHERE started_at > ?", (bound,)),
+            ("SELECT COUNT(*) FROM im_activities WHERE timestamp > ?", (bound,)),
+            ("SELECT COUNT(*) FROM git_and_file_events WHERE timestamp > ?", (bound,)),
+            ("SELECT COUNT(*) FROM ai_sessions WHERE updated_at > ?", (bound,)),
+        )
+        total = 0
+        for sql, params in queries:
+            row = conn.execute(sql, params).fetchone()
+            if row is not None:
+                total += int(row[0] or 0)
+        return total
+
     def get_stats(self) -> dict[str, Any]:
         conn = self._get_conn()
         counts: dict[str, int] = {}

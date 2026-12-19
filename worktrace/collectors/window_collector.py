@@ -102,6 +102,9 @@ _DESIGN_PROCESSES = frozenset(
 )
 
 _WIN_PATH_RE = re.compile(r"([A-Za-z]:\\[^\r\n\"*?<>|]+)")
+_NOISE_WINDOW_TITLES = frozenset(
+    {"系统托盘溢出窗口", "搜索", "search", "program manager"}
+)
 
 
 def classify_window(process_name: str, window_title: str = "", url: str = "") -> str:
@@ -185,6 +188,8 @@ class WindowCollector(BaseCollector):
         info = win32_utils.get_foreground_window_info()
         if not info.process_name and not info.window_title:
             return {"skipped": "no_window"}
+        if (info.window_title or "").strip().lower() in _NOISE_WINDOW_TITLES:
+            return {"skipped": "noise_window"}
 
         idle_sec = win32_utils.get_idle_seconds()
         win_cfg = self._config.collectors.window

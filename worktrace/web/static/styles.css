@@ -298,6 +298,88 @@ textarea { resize: vertical; }
   border-bottom: 1px solid var(--border);
 }
 .card-header h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.card-header h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.header-right-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.trigger-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  border: 1px solid #bfdbfe;
+}
+.trigger-pill.is-off {
+  background: #f1f5f9;
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+.trigger-pill.is-ready {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: #bbf7d0;
+}
+.trigger-status-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.trigger-status-box .trigger-pill {
+  border-radius: 8px;
+  padding: 6px 10px;
+  word-break: break-word;
+}
+.git-helper-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.git-defaults-box {
+  gap: 8px;
+  background: #f8fbff;
+  border-color: #dbeafe;
+}
+.git-defaults-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.git-identity-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: #ffffff;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+.git-dir-list {
+  margin: 0;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.git-dir-list li {
+  margin: 2px 0;
+  word-break: break-all;
+}
 .card-body { padding: 16px 18px; }
 
 /* Bars & Health Badges */
@@ -594,6 +676,29 @@ textarea { resize: vertical; }
   font-weight: 700;
   color: var(--text);
   line-height: 1.4;
+}
+.v-card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.btn-card-delete {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.btn-card-delete:hover {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: #fecaca;
 }
 .v-card-summary {
   margin: 0;
@@ -928,6 +1033,9 @@ textarea { resize: vertical; }
   padding: 12px 20px;
   border-top: 1px solid var(--border);
   background: var(--bg-elev);
+}
+#btn-detail-delete {
+  margin-right: auto;
 }
 
 /* Toast */

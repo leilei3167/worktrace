@@ -232,7 +232,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.4",
+        version="0.1.5",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -297,6 +297,33 @@ def create_app(
             "count": len(cards),
             "llm_configured": manager.llm_summarizer.is_configured(),
             "cards": cards,
+        }
+
+    @app.delete("/api/work-cards/{card_id}")
+    def delete_work_card(card_id: int) -> dict[str, Any]:
+        deleted = db.delete_work_card(card_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Work card not found")
+        return {"ok": True, "deleted_id": card_id}
+
+    @app.get("/api/git/defaults")
+    def get_git_defaults() -> dict[str, Any]:
+        from worktrace.collectors.git_file_collector import (
+            detect_local_git_identity,
+            discover_common_workspace_dirs,
+            discover_git_repos,
+        )
+
+        identity = detect_local_git_identity()
+        suggested_dirs = discover_common_workspace_dirs()
+        detected_repos = [
+            str(p) for p in discover_git_repos(suggested_dirs, max_depth=2)
+        ]
+        return {
+            "detected_author": identity["name"],
+            "detected_email": identity["email"],
+            "suggested_dirs": suggested_dirs,
+            "detected_repos": detected_repos,
         }
 
     @app.get("/api/timeline")

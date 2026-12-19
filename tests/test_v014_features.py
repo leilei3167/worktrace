@@ -56,9 +56,9 @@ def _make_img(size: tuple[int, int] = (200, 120), variant: int = 1) -> Image.Ima
 # 0. Version bump
 # ----------------------------------------------------------------------
 def test_version_bumped_to_014(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.1.4"
+    assert worktrace.__version__ == "0.1.5"
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.1.4"
+    assert app.version == "0.1.5"
 
 
 # ----------------------------------------------------------------------
