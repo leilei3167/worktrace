@@ -228,11 +228,12 @@ class LLMConfig(BaseModel):
     model: str = "gpt-4o-mini"
     schedule_interval_min: int = 60
     custom_prompt: str = ""
-    assist_extraction: bool = False
+    assist_extraction: bool = True
     use_multimodal: bool = True
     extraction_interval_min: int = 15
     min_events_to_trigger: int = 20
     min_trigger_interval_min: int = 10
+    max_stale_interval_min: int = 45
     report_prompt: str = ""
 
 

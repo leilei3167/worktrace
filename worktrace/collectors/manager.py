@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -36,6 +37,33 @@ from worktrace.storage.db import WorkTraceDB
 logger = logging.getLogger("worktrace.collectors.manager")
 
 _DEFAULT_SYNC_TARGETS = ("ai_agents", "git_commits", "feishu_openapi", "imap_mail")
+_STATE_KEY_WATERMARK = "auto_card_watermark_iso"
+_STATE_KEY_LAST_TRIGGERED = "auto_card_last_triggered_at"
+_STATE_KEY_LAST_REASON = "auto_card_last_reason"
+_STATE_KEY_EMPTY_STREAK = "auto_card_empty_streak"
+
+
+def _parse_iso_dt(ts: str | None) -> Optional[datetime]:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return dt
+    except ValueError:
+        return None
+
+
+def _get_idle_seconds_safe() -> float:
+    fn = getattr(win32_utils, "get_idle_seconds", None)
+    if callable(fn):
+        try:
+            return float(fn() or 0.0)
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 class CollectorManager:
@@ -88,7 +116,131 @@ class CollectorManager:
         self._last_auto_llm_ts: float = time.monotonic()
         self._last_auto_llm_iso: str = win32_utils.now_iso()
         self._last_auto_llm_triggered_at: Optional[str] = None
+        self._last_auto_llm_reason: Optional[str] = None
+        self._auto_card_empty_streak: int = 0
         self._last_maintenance_error: Optional[str] = None
+        self._init_auto_card_state()
+
+    def _init_auto_card_state(self) -> None:
+        """Recover persisted watermark, elapsed time, and backoff state across restarts."""
+        now_dt = datetime.now().astimezone()
+        today = now_dt.date().isoformat()
+        min_interval_sec = max(10, int(self.config.llm.min_trigger_interval_min or 10)) * 60
+
+        persisted_wm = (self.db.get_state(_STATE_KEY_WATERMARK) or "").strip()
+        latest_card_at = (self.db.get_latest_ai_card_created_at(today) or "").strip()
+        last_triggered = (self.db.get_state(_STATE_KEY_LAST_TRIGGERED) or "").strip() or None
+        last_reason = (self.db.get_state(_STATE_KEY_LAST_REASON) or "").strip() or None
+        try:
+            empty_streak = max(0, min(3, int(self.db.get_state(_STATE_KEY_EMPTY_STREAK, "0") or 0)))
+        except ValueError:
+            empty_streak = 0
+
+        candidates: list[tuple[datetime, str]] = []
+        for ts in (persisted_wm, latest_card_at):
+            if not ts or not ts.startswith(today):
+                continue
+            dt = _parse_iso_dt(ts)
+            if dt is not None:
+                candidates.append((dt, ts))
+
+        if candidates:
+            best_dt, best_ts = max(candidates, key=lambda pair: pair[0])
+            elapsed_sec = max(0.0, (now_dt - best_dt).total_seconds())
+            self._last_auto_llm_iso = best_ts
+            self._last_auto_llm_ts = time.monotonic() - elapsed_sec
+        elif self.db.count_activities_since(f"{today}T00:00:00") > 0:
+            self._last_auto_llm_iso = f"{today}T00:00:00"
+            self._last_auto_llm_ts = time.monotonic() - float(min_interval_sec)
+        else:
+            self._last_auto_llm_iso = win32_utils.now_iso()
+            self._last_auto_llm_ts = time.monotonic()
+
+        self._last_auto_llm_triggered_at = last_triggered
+        self._last_auto_llm_reason = last_reason
+        self._auto_card_empty_streak = empty_streak
+
+    def mark_auto_card_synced(self, reason: str = "manual", reset_streak: bool = True) -> None:
+        """Advance and persist the auto-card watermark after a successful manual or API generation."""
+        now_mono = time.monotonic()
+        now_iso = win32_utils.now_iso()
+        with self._lock:
+            self._last_auto_llm_ts = now_mono
+            self._last_auto_llm_iso = now_iso
+            self._last_auto_llm_triggered_at = now_iso
+            self._last_auto_llm_reason = reason
+            if reset_streak:
+                self._auto_card_empty_streak = 0
+            streak = self._auto_card_empty_streak
+        self.db.set_state(_STATE_KEY_WATERMARK, now_iso)
+        self.db.set_state(_STATE_KEY_LAST_TRIGGERED, now_iso)
+        self.db.set_state(_STATE_KEY_LAST_REASON, reason)
+        self.db.set_state(_STATE_KEY_EMPTY_STREAK, str(streak))
+
+    @staticmethod
+    def _evaluate_auto_card_trigger(
+        *,
+        elapsed_sec: float,
+        snapshot: dict[str, Any],
+        idle_sec: float,
+        min_events: int,
+        min_interval_min: int,
+        max_stale_min: int,
+        empty_streak: int,
+    ) -> dict[str, Any]:
+        """Adaptive boundary-aware decision for auto-updating AI work cards."""
+        base_interval_sec = max(10, int(min_interval_min)) * 60
+        git_commits = int(snapshot.get("git_commits") or 0)
+        ai_turns = int(snapshot.get("ai_turns") or 0)
+        context_switched = bool(snapshot.get("context_switched"))
+        focused_minutes = float(snapshot.get("focused_minutes") or 0.0)
+        score = int(snapshot.get("signal_score") or 0)
+        events = int(snapshot.get("meaningful_events") or 0)
+
+        high_signal_break = (git_commits > 0 or ai_turns > 0 or context_switched)
+        if empty_streak > 0 and not high_signal_break:
+            effective_interval_sec = base_interval_sec * min(3, 1 + empty_streak)
+        else:
+            effective_interval_sec = base_interval_sec
+
+        cooldown_remaining_sec = max(0, int(round(effective_interval_sec - elapsed_sec)))
+        elapsed_min = elapsed_sec / 60.0
+
+        should_trigger = False
+        reason = "low_signal_waiting"
+        if cooldown_remaining_sec > 0:
+            reason = "cooldown"
+        elif (git_commits >= 1 or ai_turns >= 2) and score >= 35:
+            should_trigger = True
+            reason = "milestone_boundary"
+        elif context_switched and score >= 45:
+            should_trigger = True
+            reason = "context_switch"
+        elif idle_sec >= 120.0 and score >= 40:
+            should_trigger = True
+            reason = "idle_boundary"
+        elif score >= 80 or (events >= min_events and (score >= 40 or min_events < 15)):
+            should_trigger = True
+            reason = "threshold_reached"
+        elif elapsed_min >= max(min_interval_min, max_stale_min) and score >= 25:
+            should_trigger = True
+            reason = "max_stale_catchup"
+
+        return {
+            "should_trigger": should_trigger,
+            "reason": reason,
+            "signal_score": score,
+            "score_threshold": 80,
+            "new_events_since_last": events,
+            "effective_interval_sec": effective_interval_sec,
+            "min_interval_sec": base_interval_sec,
+            "cooldown_remaining_sec": cooldown_remaining_sec,
+            "empty_streak": empty_streak,
+            "context_switched": context_switched,
+            "focused_minutes": focused_minutes,
+            "git_commits": git_commits,
+            "ai_turns": ai_turns,
+        }
 
     def start_all(self) -> None:
         """Start all enabled collectors and the background maintenance thread."""
@@ -194,17 +346,29 @@ class CollectorManager:
             llm_enabled = bool(self.config.llm.enabled)
             assist_enabled = bool(self.config.llm.enabled and self.config.llm.assist_extraction)
             min_events = max(1, int(self.config.llm.min_events_to_trigger or 20))
-            min_interval_sec = max(10, int(self.config.llm.min_trigger_interval_min or 10)) * 60
+            min_interval_min = max(10, int(self.config.llm.min_trigger_interval_min or 10))
+            max_stale_min = max(min_interval_min, int(self.config.llm.max_stale_interval_min or 45))
             elapsed_sec = max(0.0, time.monotonic() - self._last_auto_llm_ts)
             last_iso = self._last_auto_llm_iso
             last_triggered_at = self._last_auto_llm_triggered_at
+            last_trigger_reason = self._last_auto_llm_reason
+            empty_streak = self._auto_card_empty_streak
             maint_alive = (
                 self._maint_thread is not None and self._maint_thread.is_alive()
             )
             maint_error = self._last_maintenance_error
 
-        new_events_count = self.db.count_activities_since(last_iso)
-        cooldown_remaining = max(0, int(round(min_interval_sec - elapsed_sec)))
+        snapshot = self.db.get_activity_signal_snapshot(last_iso)
+        idle_sec = _get_idle_seconds_safe()
+        decision = self._evaluate_auto_card_trigger(
+            elapsed_sec=elapsed_sec,
+            snapshot=snapshot,
+            idle_sec=idle_sec,
+            min_events=min_events,
+            min_interval_min=min_interval_min,
+            max_stale_min=max_stale_min,
+            empty_streak=empty_streak,
+        )
 
         return {
             "collectors": collector_status,
@@ -215,12 +379,21 @@ class CollectorManager:
             "llm_enabled": llm_enabled,
             "llm_auto_trigger": {
                 "enabled": assist_enabled,
-                "new_events_since_last": new_events_count,
+                "new_events_since_last": decision["new_events_since_last"],
                 "min_events_to_trigger": min_events,
                 "seconds_since_last": int(round(elapsed_sec)),
-                "min_interval_sec": min_interval_sec,
-                "cooldown_remaining_sec": cooldown_remaining,
+                "min_interval_sec": decision["min_interval_sec"],
+                "cooldown_remaining_sec": decision["cooldown_remaining_sec"],
                 "last_triggered_at": last_triggered_at,
+                "signal_score": decision["signal_score"],
+                "score_threshold": decision["score_threshold"],
+                "trigger_reason": decision["reason"],
+                "last_trigger_reason": last_trigger_reason,
+                "effective_interval_sec": decision["effective_interval_sec"],
+                "empty_streak": decision["empty_streak"],
+                "context_switched": decision["context_switched"],
+                "focused_minutes": decision["focused_minutes"],
+                "watermark_iso": last_iso,
             },
             "maintenance_running": maint_alive,
             "maintenance_error": maint_error,
@@ -256,9 +429,10 @@ class CollectorManager:
             use_multimodal = bool(self.config.llm.use_multimodal)
             min_events = max(1, int(self.config.llm.min_events_to_trigger or 20))
             min_interval_min = max(10, int(self.config.llm.min_trigger_interval_min or 10))
-            min_interval_sec = float(min_interval_min) * 60.0
+            max_stale_min = max(min_interval_min, int(self.config.llm.max_stale_interval_min or 45))
             last_auto_ts = self._last_auto_llm_ts
             last_auto_iso = self._last_auto_llm_iso
+            empty_streak = self._auto_card_empty_streak
 
         # 1. Refresh today's daily Markdown memory every 5 minutes
         if now - self._last_memory_write_ts >= 300.0:
@@ -270,36 +444,62 @@ class CollectorManager:
             self.db.cleanup_old_raw_data(retention_days)
             self._last_cleanup_ts = now
 
-        # 3. Unified Dual-Condition Smart Auto-Trigger for AI Work Cards
+        # 3. Adaptive Boundary-Aware Auto-Trigger for AI Work Cards
         if llm_enabled and assist_extraction and not self.privacy.is_paused():
-            elapsed_sec = now - last_auto_ts
-            if elapsed_sec >= min_interval_sec:
-                new_events = self.db.count_activities_since(last_auto_iso)
-                if new_events >= min_events:
-                    info = win32_utils.get_foreground_window_info()
-                    is_pwd = win32_utils.is_focused_control_password()
-                    url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
-                    blocked, _ = self.privacy.is_blocked(
-                        process_name=info.process_name,
-                        window_title=info.window_title,
-                        url=url or None,
-                        is_password=is_pwd,
-                    )
-                    if not blocked:
-                        screenshot_b64 = (
-                            capture_redacted_screenshot_jpeg_b64() if use_multimodal else None
-                        )
-                        window_min = max(min_interval_min, int(round(elapsed_sec / 60.0)))
-                        self.llm_summarizer.extract_activity_summary(
-                            window_minutes=window_min,
-                            screenshot_b64=screenshot_b64,
-                            since_iso=last_auto_iso,
-                        )
-                        triggered_iso = win32_utils.now_iso()
-                        with self._lock:
-                            self._last_auto_llm_ts = now
-                            self._last_auto_llm_iso = triggered_iso
-                            self._last_auto_llm_triggered_at = triggered_iso
+            elapsed_sec = max(0.0, now - last_auto_ts)
+            snapshot = self.db.get_activity_signal_snapshot(last_auto_iso)
+            idle_sec = _get_idle_seconds_safe()
+            decision = self._evaluate_auto_card_trigger(
+                elapsed_sec=elapsed_sec,
+                snapshot=snapshot,
+                idle_sec=idle_sec,
+                min_events=min_events,
+                min_interval_min=min_interval_min,
+                max_stale_min=max_stale_min,
+                empty_streak=empty_streak,
+            )
+            if decision["should_trigger"]:
+                info = win32_utils.get_foreground_window_info()
+                is_pwd = win32_utils.is_focused_control_password()
+                url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
+                blocked, _ = self.privacy.is_blocked(
+                    process_name=info.process_name,
+                    window_title=info.window_title,
+                    url=url or None,
+                    is_password=is_pwd,
+                )
+                # Privacy guard only suppresses screenshot capture; DB text events are still extracted.
+                screenshot_b64 = (
+                    capture_redacted_screenshot_jpeg_b64()
+                    if (use_multimodal and not blocked)
+                    else None
+                )
+                window_min = max(min_interval_min, int(round(elapsed_sec / 60.0)))
+                res = self.llm_summarizer.extract_activity_summary(
+                    window_minutes=window_min,
+                    screenshot_b64=screenshot_b64,
+                    since_iso=last_auto_iso,
+                )
+                if isinstance(res, dict) and res.get("ok") is False:
+                    # Failed LLM call: do NOT advance watermark, only bump retry timer.
+                    with self._lock:
+                        self._last_auto_llm_ts = now
+                else:
+                    triggered_iso = win32_utils.now_iso()
+                    new_streak = empty_streak
+                    if isinstance(res, dict):
+                        changed = int(res.get("cards_created") or 0) + int(res.get("cards_updated") or 0)
+                        new_streak = 0 if changed > 0 else min(3, empty_streak + 1)
+                    with self._lock:
+                        self._last_auto_llm_ts = now
+                        self._last_auto_llm_iso = triggered_iso
+                        self._last_auto_llm_triggered_at = triggered_iso
+                        self._last_auto_llm_reason = decision["reason"]
+                        self._auto_card_empty_streak = new_streak
+                    self.db.set_state(_STATE_KEY_WATERMARK, triggered_iso)
+                    self.db.set_state(_STATE_KEY_LAST_TRIGGERED, triggered_iso)
+                    self.db.set_state(_STATE_KEY_LAST_REASON, decision["reason"])
+                    self.db.set_state(_STATE_KEY_EMPTY_STREAK, str(new_streak))
 
         self._last_maintenance_error = None
 

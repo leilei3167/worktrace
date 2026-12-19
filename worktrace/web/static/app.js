@@ -33,6 +33,10 @@
     reportPromptInitialized: false,
     reportAbortController: null,
     reportStreaming: false,
+    lastPollAt: 0,
+    lastAutoTriggeredAt: null,
+    lastWorkCardCount: null,
+    autoRefreshTimer: null,
   };
 
   function todayStr() {
@@ -244,6 +248,9 @@
   }
 
   function updateLlmTriggerUI(status) {
+    if (typeof status?.llm_configured === "boolean") {
+      state.llmConfigured = status.llm_configured;
+    }
     const info = status?.llm_auto_trigger;
     if (info && typeof info === "object") {
       state.llmAutoTrigger = info;
@@ -255,30 +262,105 @@
 
     const minEvents = Number(trig.min_events_to_trigger ?? 20);
     const newEvents = Number(trig.new_events_since_last ?? 0);
-    const minIntervalMin = Math.max(10, Math.round(Number(trig.min_interval_sec ?? 600) / 60));
+    const score = Number(trig.signal_score ?? 0);
+    const scoreThreshold = Number(trig.score_threshold ?? 80);
+    const effectiveIntervalMin = Math.max(
+      10,
+      Math.round(Number(trig.effective_interval_sec ?? trig.min_interval_sec ?? 600) / 60)
+    );
+    const emptyStreak = Number(trig.empty_streak ?? 0);
     const cooldownSec = Math.max(0, Number(trig.cooldown_remaining_sec ?? 0));
     const cooldownText = formatCooldown(cooldownSec);
-    const isReady = Boolean(trig.enabled && newEvents >= minEvents && cooldownSec <= 0);
+    const lastHM = extractHM(trig.last_triggered_at || "");
+    const triggerReason = String(trig.trigger_reason || "");
+    const isReady = Boolean(
+      trig.enabled &&
+        cooldownSec <= 0 &&
+        triggerReason &&
+        triggerReason !== "cooldown" &&
+        triggerReason !== "low_signal_waiting"
+    );
+    const backoffText = emptyStreak > 0 ? ` · 退避 ${Math.min(3, 1 + emptyStreak)}x` : "";
+    const lastText = lastHM ? ` · 上次更新 ${lastHM}` : "";
 
     if (cfgPill) {
       cfgPill.classList.toggle("is-off", !trig.enabled);
       cfgPill.classList.toggle("is-ready", isReady);
       if (trig.enabled) {
-        cfgPill.textContent = `触发规则：累计 ≥ ${minEvents} 条新活动 且 距上次 ≥ ${minIntervalMin} 分钟（当前已累积 ${newEvents} / ${minEvents} 条 · 冷却剩余 ${cooldownText}）`;
+        cfgPill.textContent = `智能触发：信号分 ${score}/${scoreThreshold} · 活跃 ${newEvents}/${minEvents} 条 · 冷却 ${cooldownText}（周期 ${effectiveIntervalMin}m${backoffText}${lastText}）`;
       } else {
-        cfgPill.textContent = `触发规则：累计 ≥ ${minEvents} 条新活动 且 距上次 ≥ ${minIntervalMin} 分钟（自动归纳未开启）`;
+        cfgPill.textContent = `自动更新未开启（当前信号分 ${score}/${scoreThreshold} · 活跃 ${newEvents} 条，开启后自动识别里程碑/切换/停顿更新卡片）`;
       }
     }
 
     if (wcPill) {
-      wcPill.classList.toggle("hidden", !trig.enabled);
+      const showPill = Boolean(state.llmConfigured || trig.enabled);
+      wcPill.classList.toggle("hidden", !showPill);
+      wcPill.classList.toggle("is-off", !trig.enabled);
       wcPill.classList.toggle("is-ready", isReady);
       if (trig.enabled) {
         wcPill.textContent = isReady
-          ? `✨ 自动归纳已就绪（${newEvents} / ${minEvents} 条）`
-          : `🤖 自动归纳：${newEvents} / ${minEvents} 条 · 冷却 ${cooldownText}`;
+          ? `✨ 自动更新就绪（信号分 ${score}/${scoreThreshold}${lastText}）`
+          : `🤖 信号分 ${score}/${scoreThreshold} · 冷却 ${cooldownText}${backoffText}${lastText}`;
+      } else if (showPill) {
+        wcPill.textContent = "自动更新未开启（点击配置）";
       }
     }
+  }
+
+  function isAnyModalOpen() {
+    const detailOpen = Boolean($("#detail-modal-overlay") && !$("#detail-modal-overlay").classList.contains("hidden"));
+    const manualOpen = Boolean($("#manual-card-modal") && !$("#manual-card-modal").classList.contains("hidden"));
+    return detailOpen || manualOpen;
+  }
+
+  async function pollStatusOnce() {
+    if (document.visibilityState !== "visible") return;
+    state.lastPollAt = Date.now();
+    try {
+      const status = await api("/api/status");
+      const newTriggeredAt = status?.llm_auto_trigger?.last_triggered_at || null;
+      const newCardCount = Number(status?.db_stats?.tables?.work_cards ?? 0);
+      const prevTriggeredAt = state.lastAutoTriggeredAt;
+      const prevCardCount = state.lastWorkCardCount;
+
+      updatePrivacyUI(status);
+
+      const triggeredAdvanced = Boolean(newTriggeredAt && prevTriggeredAt !== null && newTriggeredAt !== prevTriggeredAt);
+      const countChanged = Boolean(prevCardCount !== null && newCardCount !== prevCardCount);
+
+      state.lastAutoTriggeredAt = newTriggeredAt;
+      state.lastWorkCardCount = newCardCount;
+
+      if ((triggeredAdvanced || countChanged) && !isAnyModalOpen() && !state.reportStreaming) {
+        if (state.tab === "timeline") {
+          await loadWorkCardsTimeline();
+        } else if (state.tab === "dashboard") {
+          await loadDashboard();
+        }
+        if (triggeredAdvanced) {
+          toast("✨ 工作时间轴已自动更新", "info");
+        }
+      }
+    } catch {
+      // silent background poll failure
+    }
+  }
+
+  function startAutoRefreshLoop() {
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+    }
+    state.autoRefreshTimer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        pollStatusOnce();
+      }
+    }, 30000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && Date.now() - state.lastPollAt > 15000) {
+        pollStatusOnce();
+      }
+    });
   }
 
   function updatePrivacyUI(status) {
@@ -294,6 +376,12 @@
     const tables = status?.db_stats?.tables || {};
     const total = Object.values(tables).reduce((a, b) => a + Number(b || 0), 0);
     $("#sidebar-db-mini").textContent = `本地记录: ${total} 条`;
+    if (status?.db_stats?.tables?.work_cards !== undefined && state.lastWorkCardCount === null) {
+      state.lastWorkCardCount = Number(status.db_stats.tables.work_cards);
+    }
+    if (status?.llm_auto_trigger?.last_triggered_at && state.lastAutoTriggeredAt === null) {
+      state.lastAutoTriggeredAt = status.llm_auto_trigger.last_triggered_at;
+    }
     updateLlmTriggerUI(status);
   }
 
@@ -914,9 +1002,10 @@
       if (res.ok === false) {
         toast(res.message || res.error || "归纳失败", "error");
       } else {
-        const count = Number(res.cards_created ?? res.created ?? 0);
-        if (count > 0) {
-          toast(`增量归纳完成，新增 ${count} 张工作卡片`, "success");
+        const created = Number(res.cards_created ?? res.created ?? 0);
+        const updated = Number(res.cards_updated ?? 0);
+        if (created > 0 || updated > 0) {
+          toast(`增量归纳完成：新增 ${created} 张，合并更新 ${updated} 张`, "success");
         } else {
           toast(res.message || "暂无新增活动需要归纳", "info");
         }
@@ -1997,6 +2086,19 @@
     $("#btn-llm-extract-now").addEventListener("click", () => {
       runIncrementalExtract($("#btn-llm-extract-now"));
     });
+    $("#cfg-llm-enabled")?.addEventListener("change", (e) => {
+      if (e.target.checked && $("#cfg-llm-assist")) {
+        $("#cfg-llm-assist").checked = true;
+      }
+    });
+    $("#wc-llm-trigger-pill")?.addEventListener("click", () => {
+      if (!state.llmAutoTrigger?.enabled) {
+        switchTab("config");
+        setTimeout(() => {
+          $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 60);
+      }
+    });
 
     $("#btn-delete-range").addEventListener("click", async () => {
       const s = $("#del-start").value;
@@ -2048,5 +2150,6 @@
     $("#rep-date").value = today;
     bindEvents();
     loadDashboard();
+    startAutoRefreshLoop();
   });
 })();

@@ -279,7 +279,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.7",
+        version="0.1.8",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -645,15 +645,19 @@ def create_app(
         req: Optional[GenerateCardsRequest] = Body(default=None),
     ) -> dict[str, Any]:
         if req is None:
-            return manager.llm_summarizer.generate_work_cards(
+            res = manager.llm_summarizer.generate_work_cards(
                 date=None, force_regenerate=False
             )
-        force = bool(req.force_regenerate) or (
-            (req.mode or "").strip().lower() == "regenerate"
-        )
-        return manager.llm_summarizer.generate_work_cards(
-            date=req.date, force_regenerate=force
-        )
+        else:
+            force = bool(req.force_regenerate) or (
+                (req.mode or "").strip().lower() == "regenerate"
+            )
+            res = manager.llm_summarizer.generate_work_cards(
+                date=req.date, force_regenerate=force
+            )
+        if isinstance(res, dict) and res.get("ok"):
+            manager.mark_auto_card_synced(reason="manual_generate", reset_streak=True)
+        return res
 
     @app.post("/api/llm/extract-now")
     def extract_llm_now(
@@ -684,10 +688,13 @@ def create_app(
         screenshot_b64 = (
             capture_redacted_screenshot_jpeg_b64() if want_mm else None
         )
-        return manager.llm_summarizer.extract_activity_summary(
+        res = manager.llm_summarizer.extract_activity_summary(
             window_minutes=req.window_minutes if req is not None else None,
             screenshot_b64=screenshot_b64,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            manager.mark_auto_card_synced(reason="manual_extract", reset_streak=True)
+        return res
 
     @app.post("/api/memory/write")
     def write_memory(req: Optional[DateRequest] = Body(default=None)) -> dict[str, Any]:

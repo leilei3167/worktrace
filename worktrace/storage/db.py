@@ -176,6 +176,12 @@ CREATE TABLE IF NOT EXISTS work_cards (
 );
 CREATE INDEX IF NOT EXISTS idx_work_cards_date ON work_cards(date);
 
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     source_type,
     source_id UNINDEXED,
@@ -186,6 +192,36 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     tokenize='unicode61'
 );
 """
+
+
+_NOISE_SIGNAL_PROCESSES: tuple[str, ...] = (
+    "snipaste.exe",
+    "explorer.exe",
+    "searchhost.exe",
+    "worktrace.exe",
+    "shellexperiencehost.exe",
+    "lockapp.exe",
+    "startmenuexperiencehost.exe",
+    "textinputhost.exe",
+    "applicationframehost.exe",
+)
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def _later_hhmm(old_val: str, new_val: str) -> str:
+    old_s = (old_val or "").strip()
+    new_s = (new_val or "").strip()
+    if not new_s:
+        return old_s
+    if not old_s:
+        return new_s
+    m_old = _HHMM_RE.match(old_s)
+    m_new = _HHMM_RE.match(new_s)
+    if m_old and m_new:
+        old_min = int(m_old.group(1)) * 60 + int(m_old.group(2))
+        new_min = int(m_new.group(1)) * 60 + int(m_new.group(2))
+        return new_s if new_min >= old_min else old_s
+    return new_s if new_s >= old_s else old_s
 
 
 def _parse_iso(ts: str) -> Optional[datetime]:
@@ -873,6 +909,127 @@ class WorkTraceDB:
             conn.commit()
             return row_id
 
+    def update_work_card(
+        self,
+        card_id: int,
+        *,
+        end_time: Optional[str] = None,
+        title: Optional[str] = None,
+        category: Optional[str] = None,
+        project: Optional[str] = None,
+        summary: Optional[str] = None,
+        key_outputs: Optional[list[Any]] = None,
+    ) -> bool:
+        """Update an existing non-manual work card in place and refresh its search_index entry.
+
+        HARD GUARD: returns False and makes no changes if the card does not exist or has
+        ``generated_by == 'manual'``.
+        """
+        with self._write_lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                "SELECT * FROM work_cards WHERE id = ?",
+                (int(card_id),),
+            ).fetchone()
+            if row is None or str(row["generated_by"] or "") == "manual":
+                return False
+
+            new_end_time = _later_hhmm(str(row["end_time"] or ""), end_time or "")
+            new_title = title if (title is not None and title.strip()) else str(row["title"] or "")
+            new_category = (
+                category if (category is not None and category.strip()) else str(row["category"] or "")
+            )
+            new_project = project if project is not None else str(row["project"] or "")
+            new_summary = summary if summary is not None else str(row["summary"] or "")
+            if key_outputs is not None:
+                outputs_json = json.dumps(key_outputs, ensure_ascii=False)
+            else:
+                outputs_json = str(row["key_outputs_json"] or "[]")
+
+            conn.execute(
+                """
+                UPDATE work_cards
+                SET end_time = ?,
+                    title = ?,
+                    category = ?,
+                    project = ?,
+                    summary = ?,
+                    key_outputs_json = ?
+                WHERE id = ?
+                """,
+                (
+                    new_end_time,
+                    new_title,
+                    new_category,
+                    new_project,
+                    new_summary,
+                    outputs_json,
+                    int(card_id),
+                ),
+            )
+            date_val = str(row["date"] or "")
+            start_val = str(row["start_time"] or "")
+            self._upsert_search_index(
+                conn,
+                source_type="work_card",
+                source_id=int(card_id),
+                timestamp=f"{date_val}T{start_val}" if start_val else date_val,
+                title=new_title,
+                body=f"{new_project} {new_summary}".strip(),
+                metadata={
+                    "category": new_category,
+                    "project": new_project,
+                    "generated_by": str(row["generated_by"] or ""),
+                },
+            )
+            conn.commit()
+            return True
+
+    def get_latest_ai_card_created_at(self, date: str) -> Optional[str]:
+        """Return MAX(created_at) for LLM-generated work cards on ``date``."""
+        target_date = (date or "").strip()[:10]
+        if not target_date:
+            return None
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT MAX(created_at) FROM work_cards WHERE date = ? AND generated_by LIKE 'llm%'",
+            (target_date,),
+        ).fetchone()
+        if row is None or not row[0]:
+            return None
+        return str(row[0])
+
+    # ------------------------------------------------------------------
+    # Persistent key-value app_state
+    # ------------------------------------------------------------------
+    def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Read a persisted key from ``app_state``."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT value FROM app_state WHERE key = ?",
+            (str(key),),
+        ).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def set_state(self, key: str, value: str) -> None:
+        """Upsert a persisted key-value pair into ``app_state``."""
+        now_iso = datetime.now().astimezone().isoformat()
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute(
+                """
+                INSERT INTO app_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(key), str(value), now_iso),
+            )
+            conn.commit()
+
     def delete_work_cards_for_date(
         self,
         date: str,
@@ -1152,6 +1309,32 @@ class WorkTraceDB:
                 sess["turns"] = [dict(t) for t in turns]
         return sessions
 
+    def query_ai_turns_since(
+        self,
+        since_iso: str,
+        end_date: Optional[str] = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Query AI conversation turns strictly after ``since_iso`` joined with their session metadata."""
+        bound = (since_iso or "").strip()
+        clauses = ["t.timestamp > ?"]
+        params: list[Any] = [bound]
+        end_bound = _normalize_date_bound(end_date, end_of_day=True)
+        if end_bound:
+            clauses.append("t.timestamp <= ?")
+            params.append(end_bound)
+        params.append(int(limit))
+        sql = (
+            "SELECT t.id, t.session_id, t.turn_index, t.timestamp, "
+            "t.user_prompt, t.assistant_reply, t.model, "
+            "s.tool, s.title AS session_title, s.workspace_path "
+            "FROM ai_turns t JOIN ai_sessions s ON s.id = t.session_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY t.timestamp DESC, t.id DESC LIMIT ?"
+        )
+        conn = self._get_conn()
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
     def query_im_activities(
         self,
         start_date: Optional[str] = None,
@@ -1350,6 +1533,189 @@ class WorkTraceDB:
             if row is not None:
                 total += int(row[0] or 0)
         return total
+
+    def get_activity_signal_snapshot(self, since_iso: str) -> dict[str, Any]:
+        """Compute weighted activity signal metrics and context-switch state strictly after ``since_iso``."""
+        bound = (since_iso or "").strip()
+        empty = {
+            "git_commits": 0,
+            "ai_turns": 0,
+            "im_activities": 0,
+            "unique_files": 0,
+            "focused_minutes": 0.0,
+            "input_buffers": 0,
+            "distinct_ocr": 0,
+            "signal_score": 0,
+            "meaningful_events": 0,
+            "context_switched": False,
+            "prev_context": "",
+            "curr_context": "",
+        }
+        if not bound:
+            return empty
+
+        conn = self._get_conn()
+        noise_placeholders = ",".join("?" for _ in _NOISE_SIGNAL_PROCESSES)
+
+        git_commits = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(*) FROM git_and_file_events "
+                    "WHERE event_type = 'git_commit' AND timestamp > ?",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+        ai_turns = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(*) FROM ai_turns "
+                    "WHERE timestamp > ? AND length(trim(user_prompt)) > 0",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+        im_activities = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(*) FROM im_activities "
+                    "WHERE timestamp > ? AND length(trim(summary_text)) >= 6",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+        unique_files = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(DISTINCT title_or_path) FROM git_and_file_events "
+                    "WHERE event_type != 'git_commit' AND timestamp > ?",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+        focused_sec = float(
+            (
+                conn.execute(
+                    f"SELECT COALESCE(SUM(duration_sec), 0.0) FROM window_events "
+                    f"WHERE is_afk = 0 AND duration_sec >= 30 "
+                    f"AND lower(process_name) NOT IN ({noise_placeholders}) "
+                    f"AND (started_at > ? OR ended_at > ?)",
+                    (*_NOISE_SIGNAL_PROCESSES, bound, bound),
+                ).fetchone()
+                or (0.0,)
+            )[0]
+            or 0.0
+        )
+        focused_minutes = focused_sec / 60.0
+        input_buffers = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(*) FROM input_buffers "
+                    "WHERE started_at > ? AND length(trim(text_content)) >= 4",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+        distinct_ocr = int(
+            (
+                conn.execute(
+                    "SELECT COUNT(DISTINCT COALESCE(NULLIF(frame_hash, ''), CAST(id AS TEXT))) "
+                    "FROM screen_ocr_records WHERE captured_at > ? AND char_count >= 20",
+                    (bound,),
+                ).fetchone()
+                or (0,)
+            )[0]
+            or 0
+        )
+
+        # Weighted capped signal score
+        raw_score = (
+            git_commits * 35.0
+            + min(80.0, ai_turns * 20.0)
+            + min(54.0, im_activities * 18.0)
+            + min(40.0, unique_files * 10.0)
+            + min(60.0, focused_minutes * 5.0)
+            + min(24.0, input_buffers * 4.0)
+            + min(20.0, distinct_ocr * 2.0)
+        )
+        signal_score = int(round(raw_score))
+        meaningful_events = self.count_activities_since(bound)
+
+        # Context switch detection on non-AFK, non-noise window events >= 20s
+        win_rows = conn.execute(
+            f"SELECT project_hint, app_name, process_name, duration_sec "
+            f"FROM window_events "
+            f"WHERE is_afk = 0 AND duration_sec >= 20 "
+            f"AND lower(process_name) NOT IN ({noise_placeholders}) "
+            f"AND (started_at > ? OR ended_at > ?) "
+            f"ORDER BY started_at ASC, id ASC",
+            (*_NOISE_SIGNAL_PROCESSES, bound, bound),
+        ).fetchall()
+
+        context_switched = False
+        prev_context = ""
+        curr_context = ""
+        if win_rows:
+            segments: list[tuple[str, float]] = []
+            for r in win_rows:
+                ctx = (
+                    str(r["project_hint"] or "").strip()
+                    or str(r["app_name"] or "").strip()
+                    or str(r["process_name"] or "").strip()
+                ).lower()
+                if not ctx:
+                    continue
+                dur = float(r["duration_sec"] or 0.0)
+                if segments and segments[-1][0] == ctx:
+                    segments[-1] = (ctx, segments[-1][1] + dur)
+                else:
+                    segments.append((ctx, dur))
+
+            if len(segments) >= 2:
+                latest_ctx, latest_dur = segments[-1]
+                # Walk backwards to check if latest context totals >= 60s
+                # and an earlier different context accumulated >= 180s
+                earlier_totals: dict[str, float] = {}
+                for ctx, dur in segments[:-1]:
+                    if ctx != latest_ctx:
+                        earlier_totals[ctx] = earlier_totals.get(ctx, 0.0) + dur
+                if latest_dur >= 60.0 and earlier_totals:
+                    best_prev_ctx, best_prev_dur = max(
+                        earlier_totals.items(), key=lambda kv: kv[1]
+                    )
+                    if best_prev_dur >= 180.0:
+                        context_switched = True
+                        prev_context = best_prev_ctx
+                        curr_context = latest_ctx
+                if not curr_context:
+                    curr_context = latest_ctx
+            elif segments:
+                curr_context = segments[-1][0]
+
+        return {
+            "git_commits": git_commits,
+            "ai_turns": ai_turns,
+            "im_activities": im_activities,
+            "unique_files": unique_files,
+            "focused_minutes": round(focused_minutes, 1),
+            "input_buffers": input_buffers,
+            "distinct_ocr": distinct_ocr,
+            "signal_score": signal_score,
+            "meaningful_events": meaningful_events,
+            "context_switched": context_switched,
+            "prev_context": prev_context,
+            "curr_context": curr_context,
+        }
 
     def get_stats(self) -> dict[str, Any]:
         conn = self._get_conn()

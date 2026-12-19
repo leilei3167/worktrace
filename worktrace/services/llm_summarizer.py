@@ -39,9 +39,16 @@ _DEFAULT_REPORT_PROMPT = """你是一个专业的研发与办公工作总结助�
 3. 语言精炼专业，突出实际产出与关键结论。
 4. 工作卡片中标记 `is_manual: true` / `[手动记录]` 的条目为用户手动补充的关键事项，必须优先保留与体现，并沿用其 `time_point` 时间点。"""
 
-_DEFAULT_ASSIST_PROMPT = f"""你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话、Git 提交及可选屏幕截图，提取 1~3 张高信噪比的工作事件卡片。
+_DEFAULT_ASSIST_PROMPT = f"""你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话（含最新轮次）、Git 提交及可选屏幕截图，提取高信噪比的工作事件卡片变更。
 {_ANTI_HALLUCINATION_RULES}
-严格输出 JSON 数组，不要输出多余解释。每张卡片包含：
+增量更新与去重规则：
+- 若新活动是某张已有且 `editable: true` 卡片的直接延续（同一项目/主题），请返回 `"action": "update"` 并填写 `"target_card_id": <已有卡片id>`，更新其 `end_time`、`summary` 和 `key_outputs`；
+- 严禁修改 `editable: false`（手动记录）的卡片，也不要为其生成 `action: "update"`；
+- 若是全新主题/项目的工作活动，返回 `"action": "create"`；
+- 若没有实质性的新工作活动（例如仅短暂切换或重复内容），请直接返回空数组 `[]`。
+严格输出 JSON 数组，不要输出多余解释。每项包含：
+- action: "create" 或 "update"（默认 "create"）
+- target_card_id: 当 action 为 "update" 时必填（整数，来自 existing_cards 的 id）
 - title: 简短工作标题
 - start_time: 开始时间（HH:MM，必须基于原始事件时间）
 - end_time: 结束时间（HH:MM，必须基于原始事件时间）
@@ -67,6 +74,110 @@ _NOISE_CARD_PROCESSES: frozenset[str] = frozenset(
 _GENERIC_IM_PEERS: frozenset[str] = frozenset({"", "feishu", "飞书", "lark", "wechat", "微信"})
 _HOLLOW_COMM_RE = re.compile(r"(?:查看|回复|浏览|刷|收发).{0,6}(?:消息|聊天|通知|飞书|微信)")
 _HHMM_EXTRACT_RE = re.compile(r"T(\d{2}:\d{2})")
+
+
+_NORM_TITLE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_HHMM_PARSE_RE = re.compile(r"^(\d{1,2}):(\d{2})")
+
+
+def _normalize_title_for_sim(title: str) -> str:
+    return _NORM_TITLE_RE.sub("", (title or "").strip().lower())
+
+
+def _title_similarity(a: str, b: str) -> float:
+    na = _normalize_title_for_sim(a)
+    nb = _normalize_title_for_sim(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if len(na) == 1 or len(nb) == 1:
+        return 1.0 if na == nb else 0.0
+    grams_a = {na[i : i + 2] for i in range(len(na) - 1)}
+    grams_b = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    if not grams_a or not grams_b:
+        return 0.0
+    inter = len(grams_a & grams_b)
+    return (2.0 * inter) / (len(grams_a) + len(grams_b))
+
+
+def _merge_outputs(old: list[str], new: list[str], cap: int = 10) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for src in (old, new):
+        for item in src or []:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            key = text.lower()
+            if key not in seen:
+                seen.add(key)
+                merged.append(text)
+                if len(merged) >= cap:
+                    return merged
+    return merged
+
+
+def _merge_summaries(old_summary: str, new_summary: str) -> str:
+    old_s = (old_summary or "").strip()
+    new_s = (new_summary or "").strip()
+    if not old_s:
+        return new_s
+    if not new_s:
+        return old_s
+    if new_s.lower() in old_s.lower():
+        return old_s
+    if old_s.lower() in new_s.lower():
+        return new_s
+    if len(new_s) >= len(old_s) * 1.2:
+        return new_s
+    combined = f"{old_s}；{new_s}"
+    return combined[:500]
+
+
+def _hhmm_diff_minutes(t1: str, t2: str) -> int | None:
+    m1 = _HHMM_PARSE_RE.match((t1 or "").strip())
+    m2 = _HHMM_PARSE_RE.match((t2 or "").strip())
+    if not m1 or not m2:
+        return None
+    min1 = int(m1.group(1)) * 60 + int(m1.group(2))
+    min2 = int(m2.group(1)) * 60 + int(m2.group(2))
+    return abs(min2 - min1)
+
+
+def _decode_card_outputs(card: dict[str, Any]) -> list[str]:
+    raw = card.get("key_outputs")
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    raw_json = card.get("key_outputs_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def _format_existing_card_struct(card: dict[str, Any]) -> dict[str, Any]:
+    tp = str(card.get("end_time") or card.get("start_time") or "").strip()[:5]
+    if not tp:
+        created = str(card.get("created_at") or "").strip()
+        m = _HHMM_EXTRACT_RE.search(created)
+        tp = m.group(1) if m else "--:--"
+    return {
+        "id": card.get("id"),
+        "time": tp,
+        "start_time": str(card.get("start_time") or "").strip(),
+        "end_time": str(card.get("end_time") or "").strip(),
+        "project": str(card.get("project") or "").strip(),
+        "category": str(card.get("category") or "").strip(),
+        "title": str(card.get("title") or "未命名").strip(),
+        "summary": str(card.get("summary") or "").strip()[:180],
+        "key_outputs": _decode_card_outputs(card)[:5],
+        "editable": str(card.get("generated_by") or "") != "manual",
+    }
 
 
 def _extract_hhmm_from_iso(ts: str) -> str:
@@ -296,8 +407,19 @@ def _parse_cards_json(raw_text: str) -> list[dict[str, Any]]:
         key_outputs = item.get("key_outputs")
         if not isinstance(key_outputs, list):
             key_outputs = [str(key_outputs)] if key_outputs else []
+        raw_action = str(item.get("action") or "create").strip().lower()
+        action = "update" if raw_action == "update" else "create"
+        raw_target_id = item.get("target_card_id")
+        target_card_id: int | None = None
+        if raw_target_id is not None and str(raw_target_id).strip() != "":
+            try:
+                target_card_id = int(raw_target_id)
+            except (TypeError, ValueError):
+                target_card_id = None
         cards.append(
             {
+                "action": action,
+                "target_card_id": target_card_id,
                 "title": title or "工作事件",
                 "start_time": str(item.get("start_time") or "").strip()[:16],
                 "end_time": str(item.get("end_time") or "").strip()[:16],
@@ -917,8 +1039,13 @@ class LLMSummarizer:
             else:
                 effective_since = f"{target_date}T00:00:00"
 
+        win_query_start = (
+            target_date
+            if effective_since[:10] == target_date
+            else effective_since
+        )
         window_events = self._db.query_window_events(
-            start_date=effective_since, end_date=target_date, include_afk=False, limit=100
+            start_date=win_query_start, end_date=target_date, include_afk=False, limit=150
         )
         ocr_records = self._db.query_ocr_records(
             start_date=effective_since, end_date=target_date, limit=50
@@ -932,13 +1059,19 @@ class LLMSummarizer:
         ai_sessions = self._db.query_ai_sessions(
             start_date=effective_since, end_date=target_date, limit=20, include_turns=False
         )
+        ai_turns = self._db.query_ai_turns_since(
+            effective_since, end_date=target_date, limit=25
+        )
         git_files = self._db.query_git_and_file_events(
             start_date=effective_since, end_date=target_date, limit=100
         )
 
         if strict_after:
             window_events = [
-                ev for ev in window_events if _is_strictly_after(str(ev.get("started_at") or ""), effective_since)
+                ev
+                for ev in window_events
+                if _is_strictly_after(str(ev.get("started_at") or ""), effective_since)
+                or _is_strictly_after(str(ev.get("ended_at") or ""), effective_since)
             ]
             ocr_records = [
                 r for r in ocr_records if _is_strictly_after(str(r.get("captured_at") or ""), effective_since)
@@ -951,6 +1084,9 @@ class LLMSummarizer:
             ]
             ai_sessions = [
                 s for s in ai_sessions if _is_strictly_after(str(s.get("updated_at") or s.get("started_at") or ""), effective_since)
+            ]
+            ai_turns = [
+                t for t in ai_turns if _is_strictly_after(str(t.get("timestamp") or ""), effective_since)
             ]
             git_files = [
                 g for g in git_files if _is_strictly_after(str(g.get("timestamp") or ""), effective_since)
@@ -987,6 +1123,7 @@ class LLMSummarizer:
             and not input_buffers
             and not filtered_im
             and not ai_sessions
+            and not ai_turns
             and not git_files
             and not screenshot_b64
         ):
@@ -996,7 +1133,9 @@ class LLMSummarizer:
                 "mode": "incremental",
                 "date": target_date,
                 "cards_created": 0,
+                "cards_updated": 0,
                 "cards": [],
+                "updated_cards": [],
             }
 
         timestamps: list[str] = []
@@ -1005,6 +1144,7 @@ class LLMSummarizer:
         timestamps.extend(str(b.get("started_at") or "") for b in input_buffers)
         timestamps.extend(str(im.get("timestamp") or "") for im in filtered_im)
         timestamps.extend(str(s.get("updated_at") or s.get("started_at") or "") for s in ai_sessions)
+        timestamps.extend(str(t.get("timestamp") or "") for t in ai_turns)
         timestamps.extend(str(g.get("timestamp") or "") for g in git_files)
         earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
 
@@ -1052,6 +1192,17 @@ class LLMSummarizer:
                 }
                 for s in ai_sessions[:10]
             ],
+            "ai_turns": [
+                {
+                    "time": _extract_hhmm_from_iso(str(t.get("timestamp") or "")),
+                    "tool": t.get("tool", ""),
+                    "workspace": t.get("workspace_path", ""),
+                    "session_title": t.get("session_title", ""),
+                    "user_prompt": str(t.get("user_prompt") or "")[:240],
+                    "assistant_reply": str(t.get("assistant_reply") or "")[:280],
+                }
+                for t in ai_turns[:20]
+            ],
             "git_and_files": [
                 {
                     "type": g.get("event_type", ""),
@@ -1063,8 +1214,9 @@ class LLMSummarizer:
         }
 
         existing_card_lines = [_format_existing_card_line(c) for c in existing_cards]
-        if existing_card_lines:
-            recent_context["existing_cards"] = existing_card_lines
+        existing_card_structs = [_format_existing_card_struct(c) for c in existing_cards]
+        if existing_card_structs:
+            recent_context["existing_cards"] = existing_card_structs
 
         system_prompt = _DEFAULT_ASSIST_PROMPT
         if custom_prompt:
@@ -1165,14 +1317,101 @@ class LLMSummarizer:
             for c in existing_cards
             if str(c.get("title") or "").strip()
         }
+        editable_by_id: dict[int, dict[str, Any]] = {}
+        for c in existing_cards:
+            if str(c.get("generated_by") or "") != "manual" and c.get("id") is not None:
+                cid = int(c["id"])
+                editable_by_id[cid] = {
+                    **c,
+                    "id": cid,
+                    "key_outputs": _decode_card_outputs(c),
+                }
+
+        def _apply_merge_into(target_id: int, target: dict[str, Any], card: dict[str, Any]) -> dict[str, Any] | None:
+            merged_outputs = _merge_outputs(
+                _decode_card_outputs(target),
+                card.get("key_outputs") or [],
+            )
+            merged_summary = _merge_summaries(
+                str(target.get("summary") or ""),
+                str(card.get("summary") or ""),
+            )
+            new_end_time = str(card.get("end_time") or card.get("start_time") or "").strip()
+            new_project = str(target.get("project") or "").strip() or str(card.get("project") or "").strip()
+            new_category = str(target.get("category") or "").strip() or str(card.get("category") or "").strip()
+            updated_ok = self._db.update_work_card(
+                target_id,
+                end_time=new_end_time or None,
+                project=new_project,
+                category=new_category,
+                summary=merged_summary,
+                key_outputs=merged_outputs,
+            )
+            if not updated_ok:
+                return None
+            refreshed = {
+                **target,
+                "end_time": max(str(target.get("end_time") or ""), new_end_time) if new_end_time else str(target.get("end_time") or ""),
+                "project": new_project,
+                "category": new_category,
+                "summary": merged_summary,
+                "key_outputs": merged_outputs,
+                "action": "update",
+                "target_card_id": target_id,
+            }
+            editable_by_id[target_id] = refreshed
+            return refreshed
 
         created_cards: list[dict[str, Any]] = []
+        updated_cards: list[dict[str, Any]] = []
         created_at = _local_now_iso()
         for card in cards:
+            action = str(card.get("action") or "create").strip().lower()
+            target_card_id = card.get("target_card_id")
+
+            # Case A: explicit in-place update on an existing editable AI card
+            if action == "update" and target_card_id is not None:
+                target = editable_by_id.get(int(target_card_id))
+                if target is None:
+                    # Strictly skip manual cards or invalid IDs (never fall back to duplicate create)
+                    continue
+                refreshed = _apply_merge_into(int(target_card_id), target, card)
+                if refreshed is not None:
+                    updated_cards.append(refreshed)
+                continue
+
+            # Case B: create (exact dedup -> fuzzy merge guard -> insert)
             norm_title = str(card["title"] or "").strip().lower()
             dedup_key = (target_date, card["start_time"], card["title"])
             if dedup_key in existing_keys or (norm_title and norm_title in existing_titles):
                 continue
+
+            matched_id: int | None = None
+            card_proj = str(card.get("project") or "").strip().lower()
+            card_cat = str(card.get("category") or "").strip().lower()
+            card_start = str(card.get("start_time") or card.get("end_time") or "").strip()
+            for old_id, old in editable_by_id.items():
+                old_title = str(old.get("title") or "")
+                sim = _title_similarity(card["title"], old_title)
+                old_proj = str(old.get("project") or "").strip().lower()
+                old_cat = str(old.get("category") or "").strip().lower()
+                same_proj = bool(card_proj and old_proj and card_proj == old_proj)
+                same_cat = bool(card_cat and old_cat and card_cat == old_cat)
+                old_ref_time = str(old.get("end_time") or old.get("start_time") or "").strip()
+                time_gap = _hhmm_diff_minutes(old_ref_time, card_start)
+                within_window = time_gap is None or time_gap <= 120
+                if within_window and (
+                    sim >= 0.72 or (same_proj and same_cat and sim >= 0.45)
+                ):
+                    matched_id = old_id
+                    break
+
+            if matched_id is not None:
+                refreshed = _apply_merge_into(matched_id, editable_by_id[matched_id], card)
+                if refreshed is not None:
+                    updated_cards.append(refreshed)
+                continue
+
             existing_keys.add(dedup_key)
             if norm_title:
                 existing_titles.add(norm_title)
@@ -1191,15 +1430,34 @@ class LLMSummarizer:
             )
             card["id"] = card_id
             created_cards.append(card)
+            editable_by_id[card_id] = {
+                **card,
+                "id": card_id,
+                "date": target_date,
+                "generated_by": f"llm_assist:{model}",
+            }
 
-        memory_path = self._aggregator.write_daily_memory(target_date)
-        return {
+        memory_path_str: str | None = None
+        if created_cards or updated_cards:
+            memory_path_str = str(self._aggregator.write_daily_memory(target_date))
+        else:
+            existing_mem = getattr(self._aggregator, "memory_dir", None)
+            if existing_mem is not None:
+                candidate = existing_mem / f"{target_date}.md"
+                if candidate.exists():
+                    memory_path_str = str(candidate)
+
+        result: dict[str, Any] = {
             "ok": True,
             "mode": "incremental",
             "date": target_date,
             "model": model,
             "used_multimodal": used_multimodal,
             "cards_created": len(created_cards),
+            "cards_updated": len(updated_cards),
             "cards": created_cards,
-            "memory_path": str(memory_path),
+            "updated_cards": updated_cards,
         }
+        if memory_path_str is not None:
+            result["memory_path"] = memory_path_str
+        return result

@@ -50,9 +50,9 @@ class _FakeClient:
 
 
 def test_version_bumped_to_016(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.1.7"
+    assert worktrace.__version__ == "0.1.8"
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.1.7"
+    assert app.version == "0.1.8"
 
 
 def test_resolve_time_point_helper() -> None:
