@@ -431,8 +431,17 @@
 
           <!-- MCP One-Click Copy Panel -->
           <div class="card">
-            <div class="card-header"><h2>MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude）</h2></div>
+            <div class="card-header"><h2>MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude / Cursor）</h2></div>
             <div class="card-body form-stack">
+              <p class="muted small-text">
+                单文件 <code>WorkTrace.exe</code> 启动即自动开启内置 Streamable HTTP MCP 服务（默认 <code>http://127.0.0.1:18765/mcp</code>），也支持通过 <code>WorkTrace.exe --mcp-stdio</code> 以 stdio 模式接入。
+              </p>
+              <div class="filter-bar">
+                <button class="btn btn-primary btn-sm" id="btn-auto-setup-mcp">⚡ 一键自动配置本机 AI 客户端</button>
+                <span class="muted small-text">自动检测已安装的 Antigravity / Codex / Claude / Cursor 并备份原配置（.bak）</span>
+              </div>
+              <div class="sub-box hidden" id="mcp-auto-setup-result"></div>
+
               <div class="filter-bar">
                 <div class="segmented" id="mcp-mode-seg">
                   <button class="seg-btn active" data-val="streamable_http">Streamable HTTP（推荐）</button>
@@ -444,7 +453,7 @@
                   <option value="dsh">DSH</option>
                   <option value="claude_desktop">Claude Desktop</option>
                 </select>
-                <button class="btn btn-primary btn-sm" id="btn-copy-mcp">📋 复制配置 JSON</button>
+                <button class="btn btn-secondary btn-sm" id="btn-copy-mcp">📋 复制配置 JSON</button>
               </div>
               <pre class="code-block" id="mcp-snippet-pre">加载中...</pre>
 

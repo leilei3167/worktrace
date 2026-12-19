@@ -3,7 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 dist/
+dist_*/
 build/
+build_*/
 *.egg-info/
 .scratch/
 *.db

@@ -1,8 +1,12 @@
-"""Unified CLI entry point for WorkTrace (--tray, --headless, --mcp-stdio)."""
+"""Unified CLI entry point for WorkTrace (--tray, --headless, --mcp-stdio, --setup-mcp)."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.wintypes
+import io
+import json
 import logging
 import os
 import sys
@@ -14,7 +18,60 @@ from typing import Any, Sequence
 
 import uvicorn
 
-from worktrace.config import get_data_dir
+from worktrace.config import get_data_dir, load_config
+
+
+def _reattach_stdio_pipes() -> None:
+    """Reattach inherited Windows stdio pipes in console=False frozen executables.
+
+    PyInstaller ``console=False`` builds start with ``sys.stdin``, ``sys.stdout``,
+    and ``sys.stderr`` set to ``None`` even when the parent process spawns the
+    executable with redirected pipes. Reattaching the underlying Win32 standard
+    handles lets ``WorkTrace.exe --mcp-stdio`` speak clean JSON-RPC 2.0 over
+    stdin/stdout with zero console window.
+    """
+    if sys.platform != "win32":
+        return
+
+    import msvcrt
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetStdHandle.argtypes = [ctypes.wintypes.DWORD]
+    kernel32.GetStdHandle.restype = ctypes.c_void_p
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    def _attach_stream(std_handle_id: int, os_flags: int, mode: str) -> Any | None:
+        handle = kernel32.GetStdHandle(std_handle_id)
+        if not handle or handle == invalid_handle:
+            return None
+        try:
+            fd = msvcrt.open_osfhandle(int(handle), os_flags)
+            raw = os.fdopen(fd, mode, buffering=0)
+            return io.TextIOWrapper(
+                raw,
+                encoding="utf-8",
+                line_buffering=(mode == "wb"),
+                write_through=(mode == "wb"),
+            )
+        except OSError:
+            return None
+
+    if sys.stdin is None or not hasattr(sys.stdin, "buffer"):
+        reattached_in = _attach_stream(-10, os.O_RDONLY, "rb")
+        if reattached_in is not None:
+            sys.stdin = reattached_in
+
+    if sys.stdout is None or not hasattr(sys.stdout, "buffer"):
+        reattached_out = _attach_stream(-11, os.O_WRONLY, "wb")
+        if reattached_out is not None:
+            sys.stdout = reattached_out
+
+    if sys.stderr is None or not hasattr(sys.stderr, "buffer"):
+        reattached_err = _attach_stream(-12, os.O_WRONLY, "wb")
+        if reattached_err is not None:
+            sys.stderr = reattached_err
+        else:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def _has_isatty(stream: object) -> bool:
@@ -98,6 +155,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the WorkTrace MCP server over stdio (JSON-RPC 2.0).",
     )
+    mode_group.add_argument(
+        "--setup-mcp",
+        action="store_true",
+        help="Auto-configure WorkTrace MCP in detected local AI clients.",
+    )
+    parser.add_argument(
+        "--client",
+        default="all",
+        choices=["all", "agy", "codex", "claude-desktop", "claude-code", "cursor"],
+        help="Target AI client for --setup-mcp (default: all).",
+    )
+    parser.add_argument(
+        "--transport",
+        default="http",
+        choices=["http", "stdio"],
+        help="MCP transport for --setup-mcp (default: http).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --setup-mcp changes without modifying any files.",
+    )
     parser.add_argument(
         "--host",
         default=None,
@@ -139,9 +218,32 @@ def main(argv: Sequence[str] | None = None) -> None:
         os.environ["WORKTRACE_DATA_DIR"] = str(args.data_dir)
 
     if args.mcp_stdio:
+        _reattach_stdio_pipes()
         from worktrace.mcp_server import main as mcp_stdio_main
 
         mcp_stdio_main()
+        return
+
+    if args.setup_mcp:
+        if sys.stdout is None or not hasattr(sys.stdout, "buffer"):
+            _reattach_stdio_pipes()
+        if sys.stdout is None:
+            ensure_stdio_streams(args.data_dir)
+
+        from worktrace.mcp_setup import setup_mcp_clients
+
+        cfg = load_config(get_data_dir(args.data_dir))
+        host = args.host or cfg.server.host or "127.0.0.1"
+        port = int(args.port or cfg.server.port or 18765)
+        http_url = f"http://{host}:{port}/mcp"
+        result = setup_mcp_clients(
+            client=args.client,
+            transport=args.transport,
+            http_url=http_url,
+            data_dir=args.data_dir,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     ensure_stdio_streams(args.data_dir)

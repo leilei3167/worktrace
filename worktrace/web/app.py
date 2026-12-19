@@ -94,6 +94,12 @@ class DeleteRangeRequest(BaseModel):
     tables: Optional[list[str]] = None
 
 
+class McpAutoSetupRequest(BaseModel):
+    client: str = "all"
+    transport: str = "http"
+    dry_run: bool = False
+
+
 def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
     host = cfg.server.host or "127.0.0.1"
     port = int(cfg.server.port or 18765)
@@ -104,15 +110,15 @@ def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
         "url": http_url,
     }
     if getattr(sys, "frozen", False):
-        mcp_exe = str(Path(sys.executable).with_name("WorkTrace-mcp.exe"))
+        worktrace_exe = str(Path(sys.executable))
         stdio_entry = {
-            "command": mcp_exe,
-            "args": [],
+            "command": worktrace_exe,
+            "args": ["--mcp-stdio"],
             "env": {
                 "WORKTRACE_DATA_DIR": str(data_dir),
             },
         }
-        stdio_command = f'"{mcp_exe}"'
+        stdio_command = f'"{worktrace_exe}" --mcp-stdio'
     else:
         python_exe = str(Path(sys.executable))
         stdio_entry = {
@@ -208,7 +214,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.1",
+        version="0.1.2",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -436,5 +442,22 @@ def create_app(
     @app.get("/api/mcp-snippets")
     def get_mcp_snippets() -> dict[str, Any]:
         return _build_mcp_snippets(manager.config, resolved_dir)
+
+    @app.post("/api/mcp/auto-setup")
+    def auto_setup_mcp(
+        req: McpAutoSetupRequest = Body(default_factory=McpAutoSetupRequest),
+    ) -> dict[str, Any]:
+        from worktrace.mcp_setup import setup_mcp_clients
+
+        host = manager.config.server.host or "127.0.0.1"
+        port = int(manager.config.server.port or 18765)
+        http_url = f"http://{host}:{port}/mcp"
+        return setup_mcp_clients(
+            client=req.client,
+            transport=req.transport,
+            http_url=http_url,
+            data_dir=resolved_dir,
+            dry_run=req.dry_run,
+        )
 
     return app

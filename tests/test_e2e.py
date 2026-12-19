@@ -393,18 +393,18 @@ def test_frozen_mode_mcp_snippets_and_static_dir(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
     assert _resolve_static_dir() == fake_static
 
-    # Frozen mode _build_mcp_snippets points to WorkTrace-mcp.exe with args=[]
+    # Frozen mode _build_mcp_snippets points to single WorkTrace.exe with args=["--mcp-stdio"]
     fake_exe = tmp_path / "WorkTrace.exe"
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(fake_exe))
 
     snippets = _build_mcp_snippets(AppConfig(), tmp_path)
-    expected_mcp_exe = str(tmp_path / "WorkTrace-mcp.exe")
-    assert snippets["stdio_command"] == f'"{expected_mcp_exe}"'
+    expected_exe = str(fake_exe)
+    assert snippets["stdio_command"] == f'"{expected_exe}" --mcp-stdio'
     for client_key in ("agy", "codex", "dsh", "claude_desktop"):
         stdio_cfg = snippets["clients"][client_key]["stdio"]["mcpServers"]["worktrace"]
-        assert stdio_cfg["command"] == expected_mcp_exe
-        assert stdio_cfg["args"] == []
+        assert stdio_cfg["command"] == expected_exe
+        assert stdio_cfg["args"] == ["--mcp-stdio"]
         assert stdio_cfg["env"]["WORKTRACE_DATA_DIR"] == str(tmp_path)
 
 

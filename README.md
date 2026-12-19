@@ -6,22 +6,38 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](#方式二源码运行开发者)
 
-本地优先、隐私保护的 Windows 工作活动记录与 MCP 服务工具，用于自动沉淀日常工作轨迹并辅助生成日报、周报与工作回顾。
+本地优先、隐私保护的 Windows 无感工作记忆与 MCP 服务 —— 单文件 `WorkTrace.exe` 开箱即用，自动沉淀编码、AI 对话、飞书沟通与 Git 轨迹，让你的 AI 助手 10 秒生成日报/周报并精准回溯任何工作细节。
+
+---
+
+## 🤖 把仓库扔给 AI，自动安装并配好 MCP（推荐）
+
+如果你正在使用 **Antigravity / Codex / Claude Code / Cursor** 等 AI 编程助手，直接把下面这段话发给它，AI 会自动完成下载校验、启动托盘服务并配置好本地 MCP：
+
+```text
+请阅读 https://github.com/leilei3167/worktrace/blob/master/llms.txt 并帮我在本机 Windows 上安装 WorkTrace、启动后台托盘服务，并自动配置好当前 AI 客户端的 MCP 连接，最后调用 get_collector_status 验证连通性。
+```
+
+或者直接在 PowerShell 中执行一行命令完成全自动安装与 MCP 配置：
+
+```powershell
+irm https://raw.githubusercontent.com/leilei3167/worktrace/master/scripts/install.ps1 | iex
+```
+
+> AI 专属安装指引见 [llms.txt](llms.txt)。安装脚本会自动从 GitHub Releases 下载最新便携包、校验 `SHA256SUMS.txt`、创建开始菜单快捷方式、启动 `WorkTrace.exe --tray` 并执行 `WorkTrace.exe --setup-mcp`（修改前自动生成 `.bak` 备份）。
 
 ---
 
 ## 快速开始
 
-### 方式一：直接下载 Windows Release（免安装 Python，推荐）
+### 方式一：下载单 `WorkTrace.exe` 便携包（免安装 Python，推荐）
 
-1. 前往 [GitHub Releases](https://github.com/leilei3167/worktrace/releases) 下载最新便携压缩包 `WorkTrace-vX.Y.Z-windows-x64.zip`。
-2. 解压到任意目录（例如 `D:\Tools\WorkTrace\`），目录内包含：
-   - `WorkTrace.exe`：系统托盘主程序（内嵌 Web 配置控制台 + HTTP MCP 服务 + 采集器）
-   - `WorkTrace-mcp.exe`：独立 stdio MCP 入口（供不支持 HTTP MCP 的客户端按需拉起，无需安装 Python）
-3. 双击运行 `WorkTrace.exe`：
-   - 首次启动会自动初始化配置并在默认浏览器打开 **Web 配置与查询控制台**（`http://127.0.0.1:18765/`）。
-   - 右键系统托盘图标可随时打开控制台、切换「隐私模式（暂停 30 分钟）」、立即同步或开启「开机自动启动」。
-4. 在 Web 控制台的 **MCP 接入向导** 中一键复制配置，接入你的 AI 客户端（`http://127.0.0.1:18765/mcp` 或 `WorkTrace-mcp.exe`）。
+1. 前往 [GitHub Releases](https://github.com/leilei3167/worktrace/releases) 下载最新 `WorkTrace-vX.Y.Z-windows-x64.zip`。
+2. 解压到任意目录（例如 `D:\Tools\WorkTrace\`），双击运行 **`WorkTrace.exe`**：
+   - **单一可执行文件**：同时启动 Windows 系统托盘、10 路本地采集器、Web 配置与查询控制台（`http://127.0.0.1:18765/`），以及内置的 **Streamable HTTP MCP 服务**（`http://127.0.0.1:18765/mcp`）。
+   - 首次启动会自动初始化配置并在默认浏览器打开 Web 控制台。
+   - 右键系统托盘图标可随时打开控制台、开启「隐私模式（暂停 30 分钟）」、立即同步、生成今日工作卡片或设置「开机自动启动」。
+3. 在 Web 控制台的 **配置中心与 MCP** 页面点击 **「一键自动配置本机 AI 客户端」**，或复制配置片段接入你的 AI 客户端。
 
 ### 方式二：源码运行（开发者）
 
@@ -34,33 +50,90 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-1. **托盘无黑框模式（推荐日常使用）**
-   双击 `start_tray.vbs`，或命令行执行：
-   ```powershell
-   .venv\Scripts\pythonw.exe -m worktrace.main --tray
-   ```
-2. **控制台模式（调试与查看日志）**
-   双击 `start.bat`（自动打开浏览器），或命令行执行：
-   ```powershell
-   .venv\Scripts\python.exe -m worktrace.main --headless --open-browser
-   ```
+- **托盘无黑框模式（推荐日常使用）**：双击 `start_tray.vbs` 或运行 `.venv\Scripts\pythonw.exe -m worktrace.main --tray`
+- **控制台调试模式**：双击 `start.bat` 或运行 `.venv\Scripts\python.exe -m worktrace.main --headless --open-browser`
 
 ---
 
-## 核心功能
+## 工作原理（Architecture & How It Works）
 
-- **多维本地采集**：窗口时长与 AFK 检测、UIA 语义文本 + 内存态 RapidOCR 兜底、键盘输入缓冲、剪贴板、飞书本地上下文 / OpenAPI、IMAP 邮件、Git 提交与工作区文件变更、AI 编程助手会话（Antigravity / DSH / Codex / Claude Code）。
-- **每日 Markdown 记忆**：自动按天汇总生成 `memories/YYYY-MM-DD.md`，支持工作卡片（LLM 可选）与结构化日报 / 周报上下文生成。
-- **现代中文 Web 控制台**：内置工作总览、时间线、全文检索（支持中文）、隐私与配置热更新、数据清理及 MCP 接入向导。
-- **双传输 MCP 服务**：同时支持 Streamable HTTP（`/mcp`）与标准 `stdio`（JSON-RPC 2.0），开箱即可接入主流 AI 客户端。
-- **Windows 系统托盘**：右键菜单支持打开控制台、暂停/恢复采集、隐私模式（30 分钟）、立即同步、生成今日工作卡片、开机自启与优雅退出。
+WorkTrace 采用「**多源无感采集 → 本地隐私网关 → 双层本地存储 → 默认内置 MCP**」四段式本地闭环架构，所有原始数据均不离开本机：
 
-## 隐私与安全设计
+```mermaid
+flowchart LR
+    subgraph S1["1. 多源无感采集 (10 Collectors)"]
+        A1["Win32 窗口心跳合并 + AFK 检测"]
+        A2["限深 UIA 语义优先 + 内存 RapidOCR 兜底"]
+        A3["密码框熔断键盘缓冲 + 剪贴板"]
+        A4["AGY / DSH / Codex / Claude 增量解析"]
+        A5["飞书 UIA/OpenAPI + IMAP 邮件 + Git/文件监控"]
+    end
 
-- **100% 本地存储**：所有数据默认保存在 `%LOCALAPPDATA%\WorkTrace`（可通过 `WORKTRACE_DATA_DIR` 覆盖），不主动上传任何原始屏幕或输入内容。
-- **密码与敏感窗口屏蔽**：自动识别密码框（`UIA IsPassword`）与密码管理器 / 网银 / 无痕窗口黑名单；支持自定义正则脱敏规则（`PrivacyGuard`）。
-- **内存态 OCR**：屏幕截图仅在内存中完成 dHash 去重与 RapidOCR 提取，**绝不写入磁盘**。
-- **一键隐私暂停与区间删除**：支持托盘或 Web 控制台一键暂停 30 分钟，并支持按时间范围清理历史记录。
+    subgraph S2["2. 本地隐私网关 (PrivacyGuard)"]
+        B1["应用 / 窗口标题 / 域名黑名单"]
+        B2["UIA IsPassword 硬熔断"]
+        B3["正则凭据脱敏 (API Key / Token)"]
+    end
+
+    subgraph S3["3. 本地双层存储 (Local Storage)"]
+        C1["SQLite WAL + FTS5 中文全文索引"]
+        C2["memories/YYYY-MM-DD.md 每日记忆 + LLM 工作卡片"]
+    end
+
+    subgraph S4["4. 单 EXE 内置 MCP 服务"]
+        D1["默认 HTTP: http://127.0.0.1:18765/mcp"]
+        D2["按需 stdio: WorkTrace.exe --mcp-stdio"]
+    end
+
+    S1 --> S2 --> S3 --> S4
+```
+
+1. **多源无感采集**：
+   - **桌面与语义采集**：Win32 窗口心跳自动合并连续停留时长；借鉴 Codex Computer History 的限深 UIA 语义树优先提取文本，仅在画面发生实质变化（dHash 汉明距离）时于**纯内存**中运行 RapidOCR 兜底（**零原图落盘**）；键盘输入缓冲在遇到密码框时硬熔断丢弃。
+   - **AI 与研发协同**：增量解析 Antigravity (AGY)、DSH、Codex、Claude Code 本地会话日志；采集飞书本地 UIA 上下文 / OpenAPI 消息与 IMAP 邮件；监控本地 Git 提交与工作区文件变更。
+2. **本地隐私网关（PrivacyGuard）**：
+   - 采集入库前实时经过进程名/窗口标题/浏览器域名黑名单、密码框硬熔断、以及正则凭据脱敏（自动将 `sk-...`、Bearer Token 等替换为 `[REDACTED]`）。
+3. **本地双层存储**：
+   - 结构化事件写入 `%LOCALAPPDATA%\WorkTrace\worktrace.db`（SQLite WAL 模式 + FTS5 全文索引），同时自动聚合生成人类与 AI 均易读的每日 `memories/YYYY-MM-DD.md`，并支持可选 LLM 工作卡片提炼。
+4. **默认内置 MCP 服务**：
+   - 单个 `WorkTrace.exe` 启动即自动暴露 `http://127.0.0.1:18765/mcp`（Streamable HTTP），同时支持通过 `WorkTrace.exe --mcp-stdio` 以无黑框管道方式运行标准 JSON-RPC 2.0 stdio MCP。
+
+---
+
+## 使用举例（真实日常工作流）
+
+### 例 1：下班前 10 秒生成日报
+
+- **你对 AI 说**：`帮我总结今天的工作并生成一份简洁日报`
+- **AI 自动调用**：`generate_report_context(report_type="daily")`
+- **输出示例**：
+  ```markdown
+  ### 今日工作日报
+  1. **WorkTrace v0.1.2 单文件架构升级**（VS Code / Git）
+     - 完成 `WorkTrace.exe` 单入口整合，移除独立 `WorkTrace-mcp.exe` 并实现 `--mcp-stdio` 管道重连。
+     - 新增 `--setup-mcp` 自动配置器与 `scripts/install.ps1` 一键安装脚本，提交 3 次 Git commit。
+  2. **联调与评审沟通**（飞书 / 邮件）
+     - 在「核心研发群」确认 MCP 自动配置备份策略与 Release CI 冒烟测试标准。
+  3. **明日计划**
+     - 跟进 GitHub Release 发布与客户端安装回归验证。
+  ```
+
+### 例 2：周五一键汇总周报
+
+- **你对 AI 说**：`汇总我本周的工作产出，按项目分点输出周报，重点突出已交付成果`
+- **AI 自动调用**：`generate_report_context(report_type="weekly", style="detailed")`
+- **输出示例**：自动聚合本周 5 天的 Git 提交、AI 编程会话结论、飞书跨团队沟通要点与各项目专注时长分布，直接生成可直接发送的周报草稿。
+
+### 例 3：精准回溯沟通与改 Bug 细节
+
+- **你对 AI 说**：`我前天在飞书和谁讨论过 uvicorn noconsole 报错？当时在 Codex/AGY 里是怎么修复的？`
+- **AI 自动调用**：`get_im_and_mail_records(query="uvicorn")` + `get_ai_sessions(query="isatty")` + `search_activities(query="ensure_stdio_streams")`
+- **输出示例**：精确还原当时飞书群聊确认的根因（PyInstaller `console=False` 下 `sys.stdout` 为 `None` 导致 `isatty()` 崩溃），以及对应 AI 会话中的修复方案与提交记录。
+
+### 例 4：隐私控制与按时段清理
+
+- 处理敏感账号或临时会议时，右键系统托盘选择 **「隐私模式（暂停 30 分钟）」**，托盘图标即时切换为暂停态，所有采集器立即挂起并在 30 分钟后自动恢复。
+- 在 Web 控制台 `http://127.0.0.1:18765/` 中可随时勾选/关闭任意采集开关，或按精确时间段一键清除特定表中的历史记录。
 
 ---
 
@@ -68,10 +141,17 @@ python -m venv .venv
 
 WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activities`、`get_timeline`、`get_ai_sessions`、`get_im_and_mail_records`、`get_collector_status` 共 7 个工具，以及 `daily_report`、`weekly_report` 2 个提示词模板。
 
-### 1. Streamable HTTP（推荐，托盘或控制台运行中即可连接）
+### 1. 一键自动配置（推荐）
 
-适用于 Antigravity (agy) / Codex / DSH / Claude Desktop 等支持 HTTP MCP 的客户端：
+运行以下命令自动检测并配置本机已安装的 Antigravity (`agy`)、Codex (`codex`)、Claude Desktop (`claude-desktop`)、Claude Code (`claude-code`)、Cursor (`cursor`)，修改前会自动备份原文件为 `.bak`：
 
+```powershell
+WorkTrace.exe --setup-mcp --client all --transport http
+```
+
+### 2. 手动配置：Streamable HTTP（推荐，运行 `WorkTrace.exe` 即自动开启）
+
+JSON 类客户端（Antigravity / Claude Desktop / Claude Code / Cursor）：
 ```json
 {
   "mcpServers": {
@@ -83,16 +163,20 @@ WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activi
 }
 ```
 
-### 2. stdio 模式（按需拉起独立进程）
+Codex（`~/.codex/config.toml`）：
+```toml
+[mcp_servers.worktrace]
+url = "http://127.0.0.1:18765/mcp"
+```
 
-- **Release 便携版（免 Python）**：直接指向解压目录下的 `WorkTrace-mcp.exe`：
+### 3. 手动配置：stdio 模式（单文件 `WorkTrace.exe --mcp-stdio`）
 
 ```json
 {
   "mcpServers": {
     "worktrace": {
-      "command": "D:\\Tools\\WorkTrace\\WorkTrace-mcp.exe",
-      "args": [],
+      "command": "C:\\Users\\<YourName>\\AppData\\Local\\Programs\\WorkTrace\\WorkTrace.exe",
+      "args": ["--mcp-stdio"],
       "env": {
         "WORKTRACE_DATA_DIR": "C:\\Users\\<YourName>\\AppData\\Local\\WorkTrace"
       }
@@ -101,33 +185,13 @@ WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activi
 }
 ```
 
-- **源码版**：通过 `.venv` 中的 Python 启动：
+### 4. 联合接入飞书官方 MCP（可选）
+
+可将 WorkTrace 与飞书官方 `@larksuiteoapi/lark-mcp` 同时接入同一 AI 客户端：由 WorkTrace 负责个人本地工作记忆检索，由 `lark-mcp` 负责实时查询飞书云文档、多维表格与日程。
 
 ```json
 {
   "mcpServers": {
-    "worktrace": {
-      "command": "C:\\path\\to\\worktrace\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "worktrace.mcp_server"],
-      "env": {
-        "WORKTRACE_DATA_DIR": "C:\\Users\\<YourName>\\AppData\\Local\\WorkTrace"
-      }
-    }
-  }
-}
-```
-
-### 3. 联合飞书官方 MCP（`@larksuiteoapi/lark-mcp`）
-
-可在同一客户端中联合配置飞书官方 MCP，实现「本地工作轨迹 + 飞书实时云文档/消息/日历」协同：
-
-```json
-{
-  "mcpServers": {
-    "worktrace": {
-      "type": "http",
-      "url": "http://127.0.0.1:18765/mcp"
-    },
     "lark-mcp": {
       "command": "npx",
       "args": [
@@ -146,43 +210,14 @@ WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activi
 
 ---
 
-## 架构概览
-
-```text
-worktrace/
-├── main.py              # CLI 入口（--tray / --headless / --mcp-stdio）
-├── mcp_entry.py         # WorkTrace-mcp.exe 独立 stdio 入口
-├── tray.py              # Windows 系统托盘与首启引导
-├── config.py            # Pydantic 配置管理（config.json 热更新）
-├── privacy.py           # 密码框/敏感窗口过滤与正则脱敏
-├── collectors/          # 窗口 / UIA / 内存OCR / 键盘 / 剪贴板 / 飞书 / 邮件 / Git / AI会话
-├── storage/             # SQLite + FTS5 全文检索
-├── services/            # 聚合汇总、每日 Markdown 记忆、可选 LLM 工作卡片
-├── web/                 # FastAPI 后端 + 中文静态控制台 + /mcp 挂载
-└── mcp_server.py        # 双传输 MCP 服务（7 Tools + 2 Prompts）
-```
-
-## 自行打包 Windows `.exe`
-
-在 PowerShell 中执行：
+## 自行打包 Windows 可执行文件
 
 ```powershell
 .\build_exe.ps1
 ```
 
-脚本会自动检查并在 `.venv` 中安装 `pyinstaller`，使用 `worktrace.spec` 打包共享运行时的双可执行文件，并生成便携压缩包与校验文件：
+打包产物位于 `dist\WorkTrace\`（仅含单个 `WorkTrace.exe` 主程序）以及 `dist\WorkTrace-v<Version>-windows-x64.zip`、`dist\SHA256SUMS.txt`。
 
-- `dist\WorkTrace\WorkTrace.exe`（GUI 托盘主程序）
-- `dist\WorkTrace\WorkTrace-mcp.exe`（stdio MCP 入口）
-- `dist\WorkTrace-v<version>-windows-x64.zip`
-- `dist\SHA256SUMS.txt`
+## License
 
-## 运行测试
-
-```powershell
-.venv\Scripts\pytest.exe -v
-```
-
-## 开源协议
-
-本项目基于 [MIT License](LICENSE) 开源。
+[MIT](LICENSE)

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for WorkTrace (dual-exe shared-runtime bundle)."""
+"""PyInstaller spec for WorkTrace (single-exe shared-runtime bundle)."""
 
 from PyInstaller.utils.hooks import collect_data_files
 
@@ -34,7 +34,7 @@ hidden_imports = [
     "comtypes",
 ]
 
-a_gui = Analysis(
+a = Analysis(
     ["worktrace/main.py"],
     pathex=["."],
     binaries=[],
@@ -47,25 +47,11 @@ a_gui = Analysis(
     noarchive=False,
 )
 
-a_mcp = Analysis(
-    ["worktrace/mcp_entry.py"],
-    pathex=["."],
-    binaries=[],
-    datas=[],
-    hiddenimports=hidden_imports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-)
+pyz = PYZ(a.pure)
 
-pyz_gui = PYZ(a_gui.pure)
-pyz_mcp = PYZ(a_mcp.pure)
-
-exe_gui = EXE(
-    pyz_gui,
-    a_gui.scripts,
+exe = EXE(
+    pyz,
+    a.scripts,
     [],
     exclude_binaries=True,
     name="WorkTrace",
@@ -82,32 +68,10 @@ exe_gui = EXE(
     icon="assets/worktrace.ico",
 )
 
-exe_mcp = EXE(
-    pyz_mcp,
-    a_mcp.scripts,
-    [],
-    exclude_binaries=True,
-    name="WorkTrace-mcp",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon="assets/worktrace.ico",
-)
-
 coll = COLLECT(
-    exe_gui,
-    a_gui.binaries,
-    a_gui.datas,
-    exe_mcp,
-    a_mcp.binaries,
-    a_mcp.datas,
+    exe,
+    a.binaries,
+    a.datas,
     strip=False,
     upx=True,
     upx_exclude=[],

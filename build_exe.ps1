@@ -1,5 +1,7 @@
 ﻿param(
-    [string]$Version = ""
+    [string]$Version = "",
+    [string]$DistDir = "dist",
+    [string]$WorkDir = "build"
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,7 +15,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($Match) {
         $Version = $Match.Matches[0].Groups[1].Value
     } else {
-        $Version = "0.1.0"
+        $Version = "0.1.2"
     }
 }
 $Version = $Version.TrimStart("v")
@@ -47,20 +49,31 @@ if (-not (Test-Path $IconPath)) {
     }
 }
 
+$ResolvedDistDir = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $ScriptDir $DistDir }
+$ResolvedWorkDir = if ([System.IO.Path]::IsPathRooted($WorkDir)) { $WorkDir } else { Join-Path $ScriptDir $WorkDir }
+
 Write-Host "开始使用 worktrace.spec 打包 WorkTrace v$Version ..."
-& $VenvPython -m PyInstaller --noconfirm --clean (Join-Path $ScriptDir "worktrace.spec")
+& $VenvPython -m PyInstaller --noconfirm --clean --distpath $ResolvedDistDir --workpath $ResolvedWorkDir (Join-Path $ScriptDir "worktrace.spec")
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$DistBundleDir = Join-Path $ScriptDir "dist\WorkTrace"
+$DistBundleDir = Join-Path $ResolvedDistDir "WorkTrace"
+$ExeFiles = Get-ChildItem -Path $DistBundleDir -Filter "*.exe" -File | Select-Object -ExpandProperty Name
+if ($ExeFiles -contains "WorkTrace-mcp.exe") {
+    throw "意外发现 WorkTrace-mcp.exe，单文件打包应仅包含 WorkTrace.exe。"
+}
+if ($ExeFiles -notcontains "WorkTrace.exe" -or $ExeFiles.Count -ne 1) {
+    throw "打包目录 $DistBundleDir 应仅包含 WorkTrace.exe，实际为: $($ExeFiles -join ', ')"
+}
+
 Copy-Item (Join-Path $ScriptDir "README.md") (Join-Path $DistBundleDir "README.md") -Force
 if (Test-Path (Join-Path $ScriptDir "LICENSE")) {
     Copy-Item (Join-Path $ScriptDir "LICENSE") (Join-Path $DistBundleDir "LICENSE") -Force
 }
 
 $ZipName = "WorkTrace-v$Version-windows-x64.zip"
-$ZipPath = Join-Path $ScriptDir "dist\$ZipName"
+$ZipPath = Join-Path $ResolvedDistDir $ZipName
 if (Test-Path $ZipPath) {
     Remove-Item $ZipPath -Force
 }
@@ -70,11 +83,10 @@ Compress-Archive -Path "$DistBundleDir\*" -DestinationPath $ZipPath -Compression
 
 $HashObj = Get-FileHash -Path $ZipPath -Algorithm SHA256
 $ShaLine = "$($HashObj.Hash.ToLowerInvariant())  $ZipName"
-$ShaPath = Join-Path $ScriptDir "dist\SHA256SUMS.txt"
+$ShaPath = Join-Path $ResolvedDistDir "SHA256SUMS.txt"
 Set-Content -Path $ShaPath -Value $ShaLine -Encoding UTF8
 
 Write-Host "打包完成："
-Write-Host "  GUI 主程序: dist\WorkTrace\WorkTrace.exe"
-Write-Host "  MCP stdio:  dist\WorkTrace\WorkTrace-mcp.exe"
-Write-Host "  便携压缩包: dist\$ZipName"
-Write-Host "  SHA256:     $($HashObj.Hash.ToLowerInvariant())"
+Write-Host "  单文件主程序: $DistDir\WorkTrace\WorkTrace.exe"
+Write-Host "  便携压缩包:   $DistDir\$ZipName"
+Write-Host "  SHA256:       $($HashObj.Hash.ToLowerInvariant())"

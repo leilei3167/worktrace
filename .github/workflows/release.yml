@@ -41,24 +41,28 @@ jobs:
             .\build_exe.ps1
           }
 
-      - name: Smoke test WorkTrace-mcp.exe
+      - name: Smoke test WorkTrace.exe --mcp-stdio
         shell: pwsh
         run: |
           $tempDir = Join-Path $env:RUNNER_TEMP "worktrace_smoke"
           New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
           $env:WORKTRACE_DATA_DIR = $tempDir
-          $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
-          $notifReq = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-          $listReq = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-          $output = @($initReq, $notifReq, $listReq) | & .\dist\WorkTrace\WorkTrace-mcp.exe
-          if ($LASTEXITCODE -ne 0) {
-            throw "WorkTrace-mcp.exe exited with code $LASTEXITCODE"
-          }
-          $joined = $output -join "`n"
-          if ($joined -notmatch '"get_work_summary"' -or $joined -notmatch '"generate_report_context"') {
-            throw "Smoke test did not return expected MCP tools: $joined"
-          }
-          Write-Host "WorkTrace-mcp.exe smoke test passed."
+          .venv\Scripts\python.exe -c @"
+          import json, subprocess, sys
+          reqs = "\n".join([
+              json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}),
+              json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}),
+              json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+          ]) + "\n"
+          p = subprocess.run([r".\dist\WorkTrace\WorkTrace.exe", "--mcp-stdio"], input=reqs, text=True, encoding="utf-8", capture_output=True, timeout=30)
+          assert p.returncode == 0, f"exit={p.returncode}, stderr={p.stderr}"
+          expected = {"get_work_summary","generate_report_context","search_activities","get_timeline","get_ai_sessions","get_im_and_mail_records","get_collector_status"}
+          lines = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+          tools = next(m["result"]["tools"] for m in lines if m.get("id") == 2)
+          names = {t["name"] for t in tools}
+          assert expected.issubset(names), f"missing tools: {expected - names}"
+          print("WorkTrace.exe --mcp-stdio smoke test passed (all 7 tools).")
+          "@
 
       - name: Smoke test WorkTrace.exe
         shell: pwsh

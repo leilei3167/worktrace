@@ -553,6 +553,62 @@
     $("#mcp-snippet-pre").textContent = JSON.stringify(obj, null, 2);
   }
 
+  async function runAutoSetupMcp() {
+    const btn = $("#btn-auto-setup-mcp");
+    const box = $("#mcp-auto-setup-result");
+    const transport = state.mcpMode === "stdio" ? "stdio" : "http";
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/mcp/auto-setup", {
+        method: "POST",
+        body: JSON.stringify({ client: "all", transport, dry_run: false }),
+      });
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = "";
+        const title = document.createElement("div");
+        title.className = "sub-title";
+        title.textContent = `自动配置结果（传输模式: ${res.transport || transport}）`;
+        box.appendChild(title);
+
+        const list = document.createElement("ul");
+        list.className = "muted small-text";
+        (res.configured || []).forEach((item) => {
+          const li = document.createElement("li");
+          const bak = item.backup_path ? `，已备份至 ${item.backup_path}` : "";
+          li.textContent = `✅ ${item.client}: ${item.status} (${item.path}${bak})`;
+          list.appendChild(li);
+        });
+        (res.skipped || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `⏭️ ${item.client}: 未检测到本地目录，已跳过 (${item.path})`;
+          list.appendChild(li);
+        });
+        (res.errors || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `❌ ${item.client}: ${item.error} (${item.path})`;
+          list.appendChild(li);
+        });
+        if (!list.children.length) {
+          const li = document.createElement("li");
+          li.textContent = "未检测到可配置的 AI 客户端。";
+          list.appendChild(li);
+        }
+        box.appendChild(list);
+      }
+      const cfgCount = (res.configured || []).length;
+      const errCount = (res.errors || []).length;
+      toast(
+        errCount ? `自动配置完成，${cfgCount} 个成功，${errCount} 个失败` : `已自动配置 ${cfgCount} 个 AI 客户端`,
+        errCount ? "error" : "success"
+      );
+    } catch (err) {
+      toast(`自动配置失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function copyText(text, label) {
     try {
       await navigator.clipboard.writeText(text);
@@ -706,6 +762,7 @@
       })
     );
     $("#mcp-client-select").addEventListener("change", renderMCPSnippet);
+    $("#btn-auto-setup-mcp")?.addEventListener("click", runAutoSetupMcp);
     $("#btn-copy-mcp").addEventListener("click", () =>
       copyText($("#mcp-snippet-pre").textContent, " MCP 配置 JSON")
     );

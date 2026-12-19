@@ -1,0 +1,110 @@
+# WorkTrace - AI Agent Quick-Install & MCP Setup Guide
+
+> Repository: https://github.com/leilei3167/worktrace
+> Platform: Windows 10 / 11 (x64)
+> Default Web Console: http://127.0.0.1:18765/
+> Default Streamable HTTP MCP Endpoint: http://127.0.0.1:18765/mcp
+
+## Step 1: Check if WorkTrace is already running
+
+```powershell
+try {
+    $r = Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/status" -UseBasicParsing -TimeoutSec 2
+    if ($r.StatusCode -eq 200) { "WorkTrace is already running." }
+} catch {
+    "WorkTrace is not running."
+}
+```
+
+If it is already running and you only need to register MCP in the current AI client, jump to **Step 3** (or use `POST http://127.0.0.1:18765/api/mcp/auto-setup`).
+
+## Step 2: Install & Start WorkTrace (One-Line PowerShell Installer)
+
+Run in PowerShell 5.1+:
+
+```powershell
+irm https://raw.githubusercontent.com/leilei3167/worktrace/master/scripts/install.ps1 | iex
+```
+
+What `install.ps1` does automatically:
+1. Fetches the latest GitHub Release (`WorkTrace-v*-windows-x64.zip` + `SHA256SUMS.txt`) and verifies SHA256.
+2. Extracts the single-executable bundle to `%LOCALAPPDATA%\Programs\WorkTrace`.
+3. Creates a Windows Start Menu shortcut (`WorkTrace.lnk`).
+4. Starts `WorkTrace.exe --tray` (which launches the collectors, Web Console, and built-in HTTP MCP server on `http://127.0.0.1:18765/mcp`) and waits for `/api/status` HTTP 200.
+5. Runs `WorkTrace.exe --setup-mcp --client all --transport http` to configure detected AI clients (creating `.bak` backups first).
+
+Optional installer parameters (download script first if passing flags):
+- `-InstallDir <path>`: custom install directory
+- `-Client <all|agy|codex|claude-desktop|claude-code|cursor>`: target specific client
+- `-NoStart`: install without launching
+- `-NoMcpSetup`: install without modifying client configs
+
+## Step 3: Auto-Configure MCP Clients (`--setup-mcp`)
+
+If WorkTrace is already installed at `$env:LOCALAPPDATA\Programs\WorkTrace\WorkTrace.exe`, you can configure a specific client or all detected clients:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\WorkTrace\WorkTrace.exe" --setup-mcp --client all --transport http
+```
+
+Supported `--client` values and config paths:
+- `agy`: `~/.gemini/antigravity/mcp_config.json`
+- `codex`: `~/.codex/config.toml` (`[mcp_servers.worktrace]`)
+- `claude-desktop`: `%APPDATA%\Claude\claude_desktop_config.json`
+- `claude-code`: `~/.claude.json`
+- `cursor`: `~/.cursor/mcp.json`
+
+Use `--dry-run` to preview changes without writing files, or `--transport stdio` if the client requires stdio instead of Streamable HTTP.
+
+## Step 4: Manual MCP Configuration (Fallback)
+
+### Streamable HTTP (Recommended)
+
+JSON clients (`agy`, `claude-desktop`, `claude-code`, `cursor`):
+```json
+{
+  "mcpServers": {
+    "worktrace": {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/mcp"
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+```toml
+[mcp_servers.worktrace]
+url = "http://127.0.0.1:18765/mcp"
+```
+
+### Stdio (Single-EXE `--mcp-stdio`)
+
+```json
+{
+  "mcpServers": {
+    "worktrace": {
+      "command": "C:\\Users\\<User>\\AppData\\Local\\Programs\\WorkTrace\\WorkTrace.exe",
+      "args": ["--mcp-stdio"],
+      "env": {
+        "WORKTRACE_DATA_DIR": "C:\\Users\\<User>\\AppData\\Local\\WorkTrace"
+      }
+    }
+  }
+}
+```
+
+## Step 5: Verify MCP Connection
+
+After restarting or reloading MCP tools in your AI client, call:
+1. `get_collector_status()` — confirms all 10 collectors and database connectivity.
+2. `get_work_summary()` — returns today's structured work summary.
+
+Available MCP Tools (7):
+- `get_work_summary`
+- `generate_report_context`
+- `search_activities`
+- `get_timeline`
+- `get_ai_sessions`
+- `get_im_and_mail_records`
+- `get_collector_status`
