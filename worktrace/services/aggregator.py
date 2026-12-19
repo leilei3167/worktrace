@@ -96,8 +96,8 @@ def _is_valid_hhmm(val: str) -> bool:
     return bool(_HHMM_RE.match((val or "").strip()[:5]))
 
 
-def _card_sort_key(card: dict[str, Any]) -> str:
-    """Return HH:MM sort key for a work card, preferring valid end_time so cross-midnight cards sort accurately."""
+def _resolve_time_point(card: dict[str, Any]) -> str:
+    """Extract clean HH:MM single time point (preferring valid end_time, else start_time, else created_at)."""
     end_t = str(card.get("end_time") or "").strip()
     if _is_valid_hhmm(end_t):
         return end_t[:5]
@@ -109,7 +109,25 @@ def _card_sort_key(card: dict[str, Any]) -> str:
         time_part = created.split("T", 1)[1][:5]
         if _is_valid_hhmm(time_part):
             return time_part
-    return "00:00"
+    return "--:--"
+
+
+def _card_sort_key(card: dict[str, Any]) -> str:
+    """Return HH:MM sort key for a work card, preferring valid end_time so cross-midnight cards sort accurately."""
+    tp = _resolve_time_point(card)
+    return "00:00" if tp == "--:--" else tp
+
+
+def _card_dedup_key(card: dict[str, Any]) -> tuple[Any, ...]:
+    """Build dedup key for work cards; manual cards are NEVER deduplicated away."""
+    if card.get("generated_by") == "manual":
+        return ("manual", int(card.get("id") or 0))
+    return (
+        str(card.get("date") or ""),
+        str(card.get("start_time") or ""),
+        str(card.get("end_time") or ""),
+        str(card.get("title") or ""),
+    )
 
 
 class WorkAggregator:
@@ -227,16 +245,11 @@ class WorkAggregator:
             )[:15]
         ]
 
-        # 2. Work cards (deduplicate by (date, start_time, end_time, title), keeping newest id)
+        # 2. Work cards (manual cards are NEVER deduplicated away)
         raw_cards = self.db.query_work_cards(start_date=start, end_date=end, limit=100)
-        deduped_cards: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        deduped_cards: dict[tuple[Any, ...], dict[str, Any]] = {}
         for c in raw_cards:
-            key = (
-                str(c.get("date") or ""),
-                str(c.get("start_time") or ""),
-                str(c.get("end_time") or ""),
-                str(c.get("title") or ""),
-            )
+            key = _card_dedup_key(c)
             existing = deduped_cards.get(key)
             if existing is None or int(c.get("id") or 0) > int(existing.get("id") or 0):
                 deduped_cards[key] = c
@@ -246,6 +259,8 @@ class WorkAggregator:
                 "date": c.get("date", ""),
                 "start_time": c.get("start_time", ""),
                 "end_time": c.get("end_time", ""),
+                "time_point": _resolve_time_point(c),
+                "is_manual": (c.get("generated_by") == "manual"),
                 "title": c.get("title", ""),
                 "category": c.get("category", ""),
                 "project": c.get("project", ""),
@@ -597,11 +612,12 @@ class WorkAggregator:
         cards = summary.get("work_cards") or []
         if cards:
             for card in cards:
-                time_span = ""
-                if card.get("start_time") or card.get("end_time"):
-                    time_span = f"[{card.get('start_time', '')}~{card.get('end_time', '')}] "
+                tp = card.get("time_point") or _resolve_time_point(card)
+                time_tag = f"[{tp}] " if tp and tp != "--:--" else ""
+                is_manual = bool(card.get("is_manual") or card.get("generated_by") == "manual")
+                manual_tag = "[手动记录] " if is_manual else ""
                 proj_tag = f"（{card['project']}）" if card.get("project") else ""
-                lines.append(f"- {time_span}**{card.get('title', '未命名')}**{proj_tag}：{card.get('summary', '')}")
+                lines.append(f"- {time_tag}{manual_tag}**{card.get('title', '未命名')}**{proj_tag}：{card.get('summary', '')}")
                 for out in (card.get("key_outputs") or [])[:4]:
                     lines.append(f"  - {out}")
         else:
@@ -665,14 +681,9 @@ class WorkAggregator:
         cat_filter = (category or "").strip().lower()
 
         raw_cards = self.db.query_work_cards(start_date=target, end_date=target, limit=200)
-        deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        deduped: dict[tuple[Any, ...], dict[str, Any]] = {}
         for c in raw_cards:
-            key = (
-                str(c.get("date") or ""),
-                str(c.get("start_time") or ""),
-                str(c.get("end_time") or ""),
-                str(c.get("title") or ""),
-            )
+            key = _card_dedup_key(c)
             existing = deduped.get(key)
             if existing is None or int(c.get("id") or 0) > int(existing.get("id") or 0):
                 deduped[key] = c
@@ -688,6 +699,8 @@ class WorkAggregator:
 
             start_t = str(c.get("start_time") or "").strip()
             end_t = str(c.get("end_time") or "").strip()
+            time_point = _resolve_time_point(c)
+            is_manual = (c.get("generated_by") == "manual")
             is_cross_day = bool(start_t and end_t and start_t > end_t)
             if start_t and end_t:
                 time_range = f"{start_t} - {end_t}"
@@ -703,6 +716,8 @@ class WorkAggregator:
                     "date": c.get("date", target),
                     "start_time": start_t,
                     "end_time": end_t,
+                    "time_point": time_point,
+                    "is_manual": is_manual,
                     "time_range": time_range,
                     "is_cross_day": is_cross_day,
                     "title": c.get("title", ""),
@@ -1035,8 +1050,11 @@ class WorkAggregator:
         lines.append("## Work Cards")
         if summary["work_cards"]:
             for card in summary["work_cards"]:
-                span = f"[{card['start_time']} - {card['end_time']}] " if (card["start_time"] or card["end_time"]) else ""
-                lines.append(f"- {span}**{card['title']}** ({card['category'] or 'general'} / {card['project'] or 'n/a'}): {card['summary']}")
+                tp = card.get("time_point") or _resolve_time_point(card)
+                time_tag = f"[{tp}] " if tp and tp != "--:--" else ""
+                is_manual = bool(card.get("is_manual") or card.get("generated_by") == "manual")
+                manual_tag = "[手动记录] " if is_manual else ""
+                lines.append(f"- {time_tag}{manual_tag}**{card['title']}** ({card['category'] or 'general'} / {card['project'] or 'n/a'}): {card['summary']}")
                 for out in card["key_outputs"]:
                     lines.append(f"  - {out}")
         else:

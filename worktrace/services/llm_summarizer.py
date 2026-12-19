@@ -36,7 +36,8 @@ _DEFAULT_REPORT_PROMPT = """你是一个专业的研发与办公工作总结助�
 要求：
 1. 严禁编造数据中不存在的项目、任务或数字。
 2. 包含「核心产出与进展」、「AI 协作与开发记录」、「沟通与会议」、「时间分布概览」等小节（无数据的部分可简略或跳过）。
-3. 语言精炼专业，突出实际产出与关键结论。"""
+3. 语言精炼专业，突出实际产出与关键结论。
+4. 工作卡片中标记 `is_manual: true` / `[手动记录]` 的条目为用户手动补充的关键事项，必须优先保留与体现，并沿用其 `time_point` 时间点。"""
 
 _DEFAULT_ASSIST_PROMPT = f"""你是一个实时工作记录提取助手。请根据最近一段时间内的窗口切换、屏幕文本/OCR、键盘输入、飞书沟通、AI 对话、Git 提交及可选屏幕截图，提取 1~3 张高信噪比的工作事件卡片。
 {_ANTI_HALLUCINATION_RULES}
@@ -531,6 +532,22 @@ class LLMSummarizer:
         if effective_prompt:
             system_prompt = f"{system_prompt}\n\n用户自定义要求：\n{effective_prompt}"
 
+        formatted_cards = [
+            {
+                "time_point": c.get("time_point", "--:--"),
+                "is_manual": bool(c.get("is_manual") or c.get("generated_by") == "manual"),
+                "label": f"[手动记录] {c.get('title', '')}"
+                if (c.get("is_manual") or c.get("generated_by") == "manual")
+                else c.get("title", ""),
+                "title": c.get("title", ""),
+                "category": c.get("category", ""),
+                "project": c.get("project", ""),
+                "summary": c.get("summary", ""),
+                "key_outputs": c.get("key_outputs", []),
+                "generated_by": c.get("generated_by", ""),
+            }
+            for c in (summary["work_cards"][:20])
+        ]
         compact_summary = {
             "report_type": rtype,
             "start_date": start,
@@ -540,7 +557,7 @@ class LLMSummarizer:
             "total_afk_formatted": summary["total_afk_formatted"],
             "top_apps": summary["top_apps"][:10],
             "top_projects": summary["top_projects"][:10],
-            "work_cards": summary["work_cards"][:20],
+            "work_cards": formatted_cards,
             "ai_sessions": summary["ai_sessions"][:15],
             "im_activities": summary["im_activities"],
             "git_commits": summary["git_commits"][:30],

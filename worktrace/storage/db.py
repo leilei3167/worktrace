@@ -478,7 +478,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -487,12 +491,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -558,7 +562,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -567,12 +575,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -644,7 +652,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -653,12 +665,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -872,7 +884,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -881,12 +897,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -969,7 +985,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -978,12 +998,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -1062,7 +1082,11 @@ class WorkTraceDB:
         date: str,
         generated_by_prefix: Optional[str] = None,
     ) -> int:
-        """Delete work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows."""
+        """Delete non-manual work_cards for ``date`` (optionally filtered by generated_by prefix) and their search_index rows.
+
+        Manually logged cards (``generated_by = 'manual'``) are ALWAYS excluded so
+        automated/bulk date replacement can never wipe them.
+        """
         target_date = (date or "").strip()[:10]
         if not target_date:
             return 0
@@ -1071,12 +1095,12 @@ class WorkTraceDB:
             if generated_by_prefix is not None:
                 pat = f"{_escape_like(generated_by_prefix)}%"
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\'",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by LIKE ? ESCAPE '\\' AND generated_by != 'manual'",
                     (target_date, pat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM work_cards WHERE date = ?",
+                    "SELECT id FROM work_cards WHERE date = ? AND generated_by != 'manual'",
                     (target_date,),
                 ).fetchall()
             ids = [int(r["id"]) for r in rows]
@@ -1576,8 +1600,13 @@ class WorkTraceDB:
         start_iso: str,
         end_iso: str,
         tables: Optional[list[str]] = None,
+        include_manual_cards: bool = False,
     ) -> dict[str, int]:
-        """Delete records within [start_iso, end_iso] across selected (or all) tables."""
+        """Delete records within [start_iso, end_iso] across selected (or all) tables.
+
+        Manual work cards (``generated_by = 'manual'``) are preserved unless
+        ``include_manual_cards=True``.
+        """
         target_tables = (
             [t for t in tables if t in _TABLE_META]
             if tables is not None
@@ -1590,9 +1619,14 @@ class WorkTraceDB:
                 ts_col, source_type = _TABLE_META[table]
                 start_val = start_iso[:10] if table == "work_cards" else start_iso
                 end_val = end_iso[:10] if table == "work_cards" else end_iso
+                extra_where = (
+                    " AND generated_by != 'manual'"
+                    if (table == "work_cards" and not include_manual_cards)
+                    else ""
+                )
 
                 rows = conn.execute(
-                    f"SELECT id FROM {table} WHERE {ts_col} >= ? AND {ts_col} <= ?",
+                    f"SELECT id FROM {table} WHERE {ts_col} >= ? AND {ts_col} <= ?{extra_where}",
                     (start_val, end_val),
                 ).fetchall()
                 ids = [int(r["id"]) for r in rows]
@@ -1603,7 +1637,7 @@ class WorkTraceDB:
                         [source_type, *ids],
                     )
                 cur = conn.execute(
-                    f"DELETE FROM {table} WHERE {ts_col} >= ? AND {ts_col} <= ?",
+                    f"DELETE FROM {table} WHERE {ts_col} >= ? AND {ts_col} <= ?{extra_where}",
                     (start_val, end_val),
                 )
                 deleted[table] = int(cur.rowcount)

@@ -141,6 +141,7 @@
               <input type="date" id="wc-date" />
               <input type="text" id="wc-filter-query" class="flex-1" placeholder="按项目、分类或关键词筛选工作卡片..." />
               <button class="btn btn-primary btn-sm" id="btn-wc-generate">✨ 生成/刷新今日工作卡片</button>
+              <button class="btn btn-teal btn-sm" id="btn-wc-add-manual">＋ 手动记录工作</button>
               <button class="btn btn-ghost btn-sm" id="btn-jump-raw-explorer">查看原始记录与检索 →</button>
             </div>
           </div>
@@ -619,6 +620,68 @@
         <button class="btn btn-secondary btn-sm" id="btn-detail-copy">📋 复制正文</button>
         <button class="btn btn-primary btn-sm" id="btn-detail-close">关闭</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Manual Work Card Modal -->
+  <div id="manual-card-modal" class="detail-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="manual-card-modal-title">
+    <div class="detail-modal manual-card-dialog">
+      <form id="manual-card-form" class="manual-card-form">
+        <div class="detail-modal-header">
+          <div class="detail-modal-head-info">
+            <h3 class="detail-modal-title" id="manual-card-modal-title">手动记录工作卡片</h3>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="mc-modal-close-x" aria-label="关闭">✕</button>
+        </div>
+        <div class="detail-modal-body form-stack">
+          <div class="field-grid-2">
+            <label class="field">
+              <span>日期</span>
+              <input type="date" id="mc-date" required />
+            </label>
+            <label class="field">
+              <span>时间点</span>
+              <input type="time" id="mc-time" required />
+            </label>
+          </div>
+          <label class="field">
+            <span>工作标题</span>
+            <input type="text" id="mc-title" required placeholder="例如：评审接口方案 / 排查线上超时问题" />
+          </label>
+          <div class="field-grid-2">
+            <label class="field">
+              <span>所属项目</span>
+              <input type="text" id="mc-project" placeholder="可选，如 WorkTrace" />
+            </label>
+            <label class="field">
+              <span>分类</span>
+              <select id="mc-category">
+                <option value="coding">研发/编码</option>
+                <option value="communication">沟通协作</option>
+                <option value="docs">文档</option>
+                <option value="meeting">会议</option>
+                <option value="ops">运维/发布</option>
+                <option value="other">其他</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>工作内容详情</span>
+            <textarea id="mc-summary" rows="4" placeholder="记录你具体做了什么、结论或进展..."></textarea>
+          </label>
+          <label class="field">
+            <span>关键产出（可选，每行一条）</span>
+            <textarea id="mc-outputs" rows="3" placeholder="可选，每行一条产出要点"></textarea>
+          </label>
+        </div>
+        <div class="detail-modal-footer manual-card-footer">
+          <span class="manual-card-hint">手动添加的卡片不会被 AI 自动覆盖或批量清理，仅支持你手动删除</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-mc-cancel">取消</button>
+            <button type="submit" class="btn btn-teal btn-sm" id="btn-mc-submit">保存工作卡片</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 

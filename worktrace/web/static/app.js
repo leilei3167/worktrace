@@ -460,19 +460,22 @@
         cardsEl.innerHTML = `<div class="empty-state">暂无工作卡片，可点击右上角「生成今日工作卡片」</div>`;
       } else {
         cardsEl.innerHTML = cards
-          .map(
-            (c, idx) => `
-            <div class="timeline-item clickable" data-card-idx="${idx}">
+          .map((c, idx) => {
+            const manual = isManualCard(c);
+            const timeLabel = formatCardTimeLabel(c).text;
+            return `
+            <div class="timeline-item clickable ${manual ? "is-manual" : ""}" data-card-idx="${idx}">
               <div class="timeline-head">
                 <span class="source-pill">${escapeHtml(c.category || "other")}</span>
-                <span>${escapeHtml(c.start_time || "")}${c.end_time ? " - " + escapeHtml(c.end_time) : ""}</span>
+                <span>${escapeHtml(timeLabel)}</span>
+                ${manual ? `<span class="v-manual-pill">✍️ 手动记录</span>` : ""}
                 ${c.project ? `<span>· ${escapeHtml(c.project)}</span>` : ""}
                 <span class="detail-hint">查看详情 →</span>
               </div>
               <div class="timeline-title">${escapeHtml(c.title)}</div>
               <div class="timeline-detail">${escapeHtml(c.summary)}</div>
-            </div>`
-          )
+            </div>`;
+          })
           .join("");
       }
 
@@ -546,24 +549,101 @@
     return [];
   }
 
+  function isManualCard(card) {
+    return Boolean(card?.is_manual || card?.generated_by === "manual");
+  }
+
+  function currentHM() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function extractHM(val) {
+    if (!val) return "";
+    const match = String(val).match(/(\d{2}:\d{2})/);
+    return match ? match[1] : "";
+  }
+
   function formatCardTimeLabel(card) {
-    const startRaw = String(card?.start_time || card?.started_at || "");
-    const endRaw = String(card?.end_time || card?.ended_at || "");
-    const extractHM = (val) => {
-      if (!val) return "";
-      const match = val.match(/(\d{2}:\d{2})/);
-      return match ? match[1] : val.slice(0, 16);
-    };
-    const startHM = extractHM(startRaw);
-    const endHM = extractHM(endRaw);
-    const isCrossDay = Boolean(
-      card?.is_cross_day ||
-        (startRaw && endRaw && /^\d{4}-\d{2}-\d{2}/.test(startRaw) && /^\d{4}-\d{2}-\d{2}/.test(endRaw) && startRaw.slice(0, 10) !== endRaw.slice(0, 10))
-    );
-    let text = startHM || "--:--";
-    if (endHM) text = `${text} ~ ${endHM}`;
-    if (isCrossDay) text = `跨日 ${text}`;
-    return { text, isCrossDay };
+    const timePoint = String(card?.time_point || "").trim();
+    const text =
+      timePoint ||
+      extractHM(card?.end_time || card?.ended_at) ||
+      extractHM(card?.start_time || card?.started_at) ||
+      extractHM(card?.created_at) ||
+      "--:--";
+    return { text, isCrossDay: false };
+  }
+
+  function openManualCardModal() {
+    const modal = $("#manual-card-modal");
+    if (!modal) return;
+    $("#mc-date").value = $("#wc-date")?.value || todayStr();
+    $("#mc-time").value = currentHM();
+    $("#mc-title").value = "";
+    $("#mc-project").value = "";
+    $("#mc-category").value = "coding";
+    $("#mc-summary").value = "";
+    $("#mc-outputs").value = "";
+    modal.classList.remove("hidden");
+    setTimeout(() => $("#mc-title")?.focus(), 40);
+  }
+
+  function closeManualCardModal() {
+    $("#manual-card-modal")?.classList.add("hidden");
+  }
+
+  async function submitManualCard(e) {
+    e.preventDefault();
+    const submitBtn = $("#btn-mc-submit");
+    const date = ($("#mc-date").value || "").trim() || todayStr();
+    const time = ($("#mc-time").value || "").trim() || currentHM();
+    const title = ($("#mc-title").value || "").trim();
+    const project = ($("#mc-project").value || "").trim();
+    const category = ($("#mc-category").value || "other").trim();
+    const summary = ($("#mc-summary").value || "").trim();
+    const keyOutputs = normalizeKeyOutputs($("#mc-outputs").value || "");
+
+    if (!title) {
+      toast("请填写工作标题", "error");
+      $("#mc-title")?.focus();
+      return;
+    }
+
+    const origText = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "保存中...";
+    }
+    try {
+      await api("/api/work-cards", {
+        method: "POST",
+        body: JSON.stringify({
+          date,
+          time,
+          title,
+          project,
+          category,
+          summary,
+          key_outputs: keyOutputs,
+        }),
+      });
+      toast("已添加手动工作卡片", "success");
+      closeManualCardModal();
+      if ($("#wc-date") && $("#wc-date").value !== date) {
+        $("#wc-date").value = date;
+      }
+      await Promise.all([loadWorkCardsTimeline(), loadDashboard()]);
+    } catch (err) {
+      toast(`保存工作卡片失败: ${err.message}`, "error");
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+      }
+    }
   }
 
   function renderWorkCardsTimeline() {
@@ -593,14 +673,17 @@
         ? `<button class="btn btn-primary btn-sm" id="btn-wc-empty-action" data-action="generate">✨ 立即生成今日工作卡片</button>`
         : `<button class="btn btn-primary btn-sm" id="btn-wc-empty-action" data-action="config">前往配置 LLM</button>`;
       const desc = state.llmConfigured
-        ? "当前日期尚未生成 AI 工作卡片，点击下方按钮即可汇总当日活动并生成垂直时间轴。"
-        : "尚未配置大模型（LLM），配置完成后即可自动汇总工作轨迹并生成结构化工作卡片。";
+        ? "当前日期尚未生成 AI 工作卡片，可手动记录一条工作，或点击下方按钮自动汇总当日活动。"
+        : "尚未配置大模型（LLM），你仍可直接手动记录工作到时间轴；配置完成后也可自动汇总生成卡片。";
       container.innerHTML = `
         <div class="v-card-empty">
           <div class="v-card-empty-icon">🕒</div>
           <h3 class="v-card-empty-title">暂无工作卡片</h3>
           <p class="v-card-empty-desc">${desc}</p>
-          ${actionBtn}
+          <div class="btn-row">
+            <button class="btn btn-teal btn-sm" id="btn-wc-empty-manual">＋ 手动记录工作</button>
+            ${actionBtn}
+          </div>
         </div>`;
       return;
     }
@@ -612,6 +695,7 @@
 
     const nodesHtml = filtered
       .map((card, idx) => {
+        const manual = isManualCard(card);
         const timeInfo = formatCardTimeLabel(card);
         const outputs = normalizeKeyOutputs(card.key_outputs);
         const previewOutputs = outputs.slice(0, 3);
@@ -623,10 +707,11 @@
             </div>`
           : "";
         return `
-          <div class="v-timeline-node ${idx === 0 ? "is-latest" : ""}">
+          <div class="v-timeline-node ${idx === 0 ? "is-latest" : ""} ${manual ? "is-manual" : ""}">
             <span class="v-timeline-marker" aria-hidden="true"></span>
             <div class="v-timeline-meta">
-              <span class="v-time-badge ${timeInfo.isCrossDay ? "is-cross-day" : ""}">${escapeHtml(timeInfo.text)}</span>
+              <span class="v-time-badge">${escapeHtml(timeInfo.text)}</span>
+              ${manual ? `<span class="v-manual-pill">✍️ 手动记录</span>` : ""}
               ${card.project ? `<span class="v-project-pill">${escapeHtml(card.project)}</span>` : ""}
               <span class="v-category-pill">${escapeHtml(card.category || "other")}</span>
             </div>
@@ -1573,6 +1658,7 @@
       const date = $("#wc-date").value || todayStr();
       generateCardsForDate(date, $("#btn-wc-generate"));
     });
+    $("#btn-wc-add-manual")?.addEventListener("click", openManualCardModal);
     $("#btn-jump-raw-explorer").addEventListener("click", () => {
       const date = $("#wc-date").value || todayStr();
       $("#tl-date").value = date;
@@ -1583,6 +1669,11 @@
       if (delBtn) {
         e.stopPropagation();
         deleteWorkCard(delBtn.dataset.deleteCardId);
+        return;
+      }
+      const emptyManualBtn = e.target.closest("#btn-wc-empty-manual");
+      if (emptyManualBtn) {
+        openManualCardModal();
         return;
       }
       const emptyBtn = e.target.closest("#btn-wc-empty-action");
@@ -1653,9 +1744,21 @@
     $("#btn-detail-copy").addEventListener("click", () =>
       copyText($("#detail-modal-content").textContent, "正文内容")
     );
+    // Manual Work Card Modal
+    $("#mc-modal-close-x")?.addEventListener("click", closeManualCardModal);
+    $("#btn-mc-cancel")?.addEventListener("click", closeManualCardModal);
+    $("#manual-card-modal")?.addEventListener("click", (e) => {
+      if (e.target === $("#manual-card-modal")) closeManualCardModal();
+    });
+    $("#manual-card-form")?.addEventListener("submit", submitManualCard);
+
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("#detail-modal-overlay").classList.contains("hidden")) {
-        closeDetailModal();
+      if (e.key === "Escape") {
+        if (!$("#manual-card-modal")?.classList.contains("hidden")) {
+          closeManualCardModal();
+        } else if (!$("#detail-modal-overlay").classList.contains("hidden")) {
+          closeDetailModal();
+        }
       }
     });
 

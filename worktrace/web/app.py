@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -77,6 +78,47 @@ def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+
+def _local_now_hhmm() -> str:
+    return datetime.now().astimezone().strftime("%H:%M")
+
+
+_TIME_INPUT_RE = re.compile(r"^(\d{1,2}):(\d{1,2})(?::\d{1,2})?$")
+
+
+def _normalize_time_point(raw_time: Optional[str]) -> str:
+    s = (raw_time or "").strip()
+    if not s:
+        return _local_now_hhmm()
+    m = _TIME_INPUT_RE.match(s)
+    if not m:
+        raise HTTPException(status_code=400, detail="Invalid time format; expected HH:MM")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise HTTPException(status_code=400, detail="Invalid time value; expected 00:00..23:59")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _normalize_date_str(raw_date: Optional[str]) -> str:
+    s = (raw_date or "").strip()[:10]
+    if not s:
+        return _local_today()
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date format; expected YYYY-MM-DD") from exc
+    return s
+
+
+class CreateWorkCardRequest(BaseModel):
+    date: Optional[str] = None
+    time: Optional[str] = None
+    title: str
+    summary: str = ""
+    project: str = ""
+    category: str = "other"
+    key_outputs: list[str] = Field(default_factory=list)
 
 
 class PauseRequest(BaseModel):
@@ -232,7 +274,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.5",
+        version="0.1.6",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -298,6 +340,58 @@ def create_app(
             "llm_configured": manager.llm_summarizer.is_configured(),
             "cards": cards,
         }
+
+    @app.post("/api/work-cards")
+    def create_work_card(req: CreateWorkCardRequest) -> dict[str, Any]:
+        raw_title = (req.title or "").strip()
+        if not raw_title:
+            raise HTTPException(status_code=400, detail="title must not be empty")
+        target_date = _normalize_date_str(req.date)
+        time_pt = _normalize_time_point(req.time)
+        clean_title = privacy.redact(raw_title)
+        clean_summary = privacy.redact((req.summary or "").strip())
+        clean_project = privacy.redact((req.project or "").strip())
+        clean_category = (req.category or "other").strip() or "other"
+        clean_outputs = [
+            privacy.redact(str(x).strip())
+            for x in (req.key_outputs or [])
+            if str(x).strip()
+        ]
+        created_at = datetime.now().astimezone().isoformat()
+        card_id = db.insert_work_card(
+            date=target_date,
+            start_time=time_pt,
+            end_time=time_pt,
+            title=clean_title,
+            category=clean_category,
+            project=clean_project,
+            summary=clean_summary,
+            key_outputs=clean_outputs,
+            source_refs=[],
+            generated_by="manual",
+            created_at=created_at,
+        )
+        manager.aggregator.write_daily_memory(target_date)
+        card = {
+            "id": card_id,
+            "source": "work_card",
+            "date": target_date,
+            "start_time": time_pt,
+            "end_time": time_pt,
+            "time_point": time_pt,
+            "time_range": time_pt,
+            "is_cross_day": False,
+            "is_manual": True,
+            "title": clean_title,
+            "category": clean_category,
+            "project": clean_project,
+            "summary": clean_summary,
+            "key_outputs": clean_outputs,
+            "source_refs": [],
+            "generated_by": "manual",
+            "created_at": created_at,
+        }
+        return {"ok": True, "id": card_id, "card": card}
 
     @app.delete("/api/work-cards/{card_id}")
     def delete_work_card(card_id: int) -> dict[str, Any]:
