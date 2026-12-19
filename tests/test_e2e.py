@@ -406,3 +406,43 @@ def test_frozen_mode_mcp_snippets_and_static_dir(tmp_path: Path, monkeypatch) ->
         assert stdio_cfg["command"] == expected_mcp_exe
         assert stdio_cfg["args"] == []
         assert stdio_cfg["env"]["WORKTRACE_DATA_DIR"] == str(tmp_path)
+
+
+def test_noconsole_none_stdio_does_not_crash_uvicorn_or_tray(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import uvicorn
+
+    from worktrace.main import ensure_stdio_streams
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    ensure_stdio_streams(tmp_path)
+    assert sys.stdout is not None
+    assert sys.stderr is not None
+    assert callable(getattr(sys.stdout, "isatty", None))
+    assert callable(getattr(sys.stderr, "isatty", None))
+    assert sys.stdout.isatty() is False
+    assert sys.stderr.isatty() is False
+
+    tray_app = WorkTraceTrayApp(data_dir=tmp_path)
+    try:
+        uv_config = uvicorn.Config(
+            tray_app.app,
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            log_config=None,
+            access_log=False,
+        )
+        uv_config.configure_logging()
+        assert (tmp_path / "logs" / "worktrace.log").exists()
+    finally:
+        tray_app.app.state.db.close()
+        for stream in {sys.stdout, sys.stderr}:
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass

@@ -60,6 +60,46 @@ jobs:
           }
           Write-Host "WorkTrace-mcp.exe smoke test passed."
 
+      - name: Smoke test WorkTrace.exe
+        shell: pwsh
+        run: |
+          $tempDir = Join-Path $env:RUNNER_TEMP "worktrace_exe_smoke"
+          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+          $env:WORKTRACE_NO_BROWSER = "1"
+          $proc = Start-Process -FilePath ".\dist\WorkTrace\WorkTrace.exe" -ArgumentList @("--tray", "--port", "18999", "--data-dir", $tempDir) -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(15)
+            $statusResp = $null
+            while ((Get-Date) -lt $deadline) {
+              if ($proc.HasExited) {
+                throw "WorkTrace.exe exited prematurely with code $($proc.ExitCode)"
+              }
+              try {
+                $statusResp = Invoke-WebRequest -Uri "http://127.0.0.1:18999/api/status" -UseBasicParsing -TimeoutSec 2
+                if ($statusResp.StatusCode -eq 200) {
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            if ($null -eq $statusResp -or $statusResp.StatusCode -ne 200) {
+              throw "WorkTrace.exe /api/status did not return HTTP 200 within 15s"
+            }
+            if ($statusResp.Content -notmatch '"collectors"') {
+              throw "WorkTrace.exe /api/status missing collectors field: $($statusResp.Content)"
+            }
+            $rootResp = Invoke-WebRequest -Uri "http://127.0.0.1:18999/" -UseBasicParsing -TimeoutSec 5
+            if ($rootResp.StatusCode -ne 200) {
+              throw "WorkTrace.exe / returned HTTP $($rootResp.StatusCode)"
+            }
+            Write-Host "WorkTrace.exe live smoke test passed."
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

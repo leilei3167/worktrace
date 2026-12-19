@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from worktrace.collectors.win32_utils import (
     set_auto_start_enabled,
 )
 from worktrace.config import CONFIG_FILENAME, save_config
+from worktrace.main import ensure_stdio_streams
 from worktrace.web.app import create_app
 
 logger = logging.getLogger("worktrace.tray")
@@ -87,6 +89,7 @@ class WorkTraceTrayApp:
     ) -> None:
         self.app = create_app(data_dir=data_dir, start_collectors=True)
         self.data_dir: Path = self.app.state.data_dir
+        ensure_stdio_streams(self.data_dir)
         self._is_first_run = not (self.data_dir / CONFIG_FILENAME).exists()
         self.manager = self.app.state.manager
         cfg = self.app.state.config
@@ -108,11 +111,14 @@ class WorkTraceTrayApp:
         return f"http://{browser_host}:{self.port}/"
 
     def _start_server(self) -> None:
+        ensure_stdio_streams(self.app.state.data_dir)
         uv_config = uvicorn.Config(
             self.app,
             host=self.host,
             port=self.port,
             log_level="warning",
+            log_config=None,
+            access_log=False,
         )
         server = uvicorn.Server(uv_config)
         server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
@@ -263,7 +269,12 @@ class WorkTraceTrayApp:
                 save_config(self.manager.config, self.data_dir)
             except Exception as exc:
                 logger.warning("Failed to persist initial config.json: %s", exc)
-        if self.open_browser_on_start or self._is_first_run:
+        no_browser = os.environ.get("WORKTRACE_NO_BROWSER", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if not no_browser and (self.open_browser_on_start or self._is_first_run):
             webbrowser.open(self.console_url)
 
         icon = pystray.Icon(

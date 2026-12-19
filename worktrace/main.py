@@ -3,13 +3,77 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
+import sys
 import threading
 import time
 import webbrowser
-from typing import Sequence
+from pathlib import Path
+from typing import Any, Sequence
 
 import uvicorn
+
+from worktrace.config import get_data_dir
+
+
+def _has_isatty(stream: object) -> bool:
+    return stream is not None and callable(getattr(stream, "isatty", None))
+
+
+def _is_tty(stream: object) -> bool:
+    if not _has_isatty(stream):
+        return False
+    try:
+        return bool(stream.isatty())  # type: ignore[union-attr]
+    except Exception:
+        return False
+
+
+def ensure_stdio_streams(data_dir: str | Path | None = None) -> None:
+    """Ensure sys.stdout/sys.stderr are valid writable streams in noconsole mode.
+
+    PyInstaller ``console=False`` and ``pythonw.exe`` set ``sys.stdout`` and
+    ``sys.stderr`` to ``None``, which crashes Uvicorn's default logging
+    formatter (``sys.stdout.isatty()``). Redirect missing streams to
+    ``<data_dir>/logs/worktrace.log`` (falling back to ``os.devnull``) and
+    configure safe stdlib logging when no TTY is attached.
+    """
+    resolved_dir = get_data_dir(data_dir)
+    logs_dir = resolved_dir / "logs"
+    log_path = logs_dir / "worktrace.log"
+
+    needs_stdout = not _has_isatty(sys.stdout)
+    needs_stderr = not _has_isatty(sys.stderr)
+    stream = None
+
+    if needs_stdout or needs_stderr:
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            stream = open(log_path, "a", encoding="utf-8", buffering=1)
+        except Exception:
+            stream = open(os.devnull, "a", encoding="utf-8", buffering=1)
+
+        if needs_stdout:
+            sys.stdout = stream
+        if needs_stderr:
+            sys.stderr = stream
+
+    if not (_is_tty(sys.stdout) and _is_tty(sys.stderr)):
+        root_logger = logging.getLogger()
+        if not root_logger.handlers:
+            try:
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                handler: logging.Handler = logging.FileHandler(
+                    log_path, encoding="utf-8"
+                )
+            except Exception:
+                handler = logging.NullHandler()
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                handlers=[handler],
+            )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -80,6 +144,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         mcp_stdio_main()
         return
 
+    ensure_stdio_streams(args.data_dir)
+
     if args.headless:
         from worktrace.web.app import create_app
 
@@ -90,7 +156,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.open_browser:
             browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
             _open_browser_delayed(f"http://{browser_host}:{port}/")
-        uvicorn.run(app, host=host, port=port, log_level="info")
+        uvicorn_kwargs: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "log_level": "info",
+        }
+        if not (_is_tty(sys.stdout) and _is_tty(sys.stderr)):
+            uvicorn_kwargs["log_config"] = None
+        uvicorn.run(app, **uvicorn_kwargs)
         return
 
     # Default to --tray when neither --headless nor --mcp-stdio is specified.
