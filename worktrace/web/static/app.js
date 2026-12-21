@@ -1610,20 +1610,29 @@
         return;
       }
       list.innerHTML = rows
-        .map(
-          (r) => `
+        .map((r) => {
+          const dir = String(r.direction || "").toLowerCase();
+          let dirBadge = "";
+          if (dir === "sent" || dir === "mixed") {
+            dirBadge = `<span class="badge-im-participated">💬 已参与</span>`;
+          } else if (dir === "viewed") {
+            dirBadge = `<span class="badge-im-viewed">👀 仅浏览</span>`;
+          } else if (r.direction) {
+            dirBadge = `<span>· ${escapeHtml(r.direction)}</span>`;
+          }
+          return `
           <div class="card">
             <div class="card-body">
               <div class="timeline-head">
                 <span class="source-pill">${escapeHtml(r.platform)} / ${escapeHtml(r.category)}</span>
                 <strong>${escapeHtml(r.peer_or_channel || "未知对象")}</strong>
-                ${r.direction ? `<span>· ${escapeHtml(r.direction)}</span>` : ""}
+                ${dirBadge}
                 <span>· ${escapeHtml((r.timestamp || "").slice(0, 19).replace("T", " "))}</span>
               </div>
               <div class="timeline-detail">${escapeHtml(r.summary_text || r.summary || r.content || "")}</div>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
     } catch (err) {
       toast(`加载飞书/邮件记录失败: ${err.message}`, "error");
@@ -1900,6 +1909,9 @@
     $("#cfg-ai-dsh").checked = Boolean(c.ai_agents.dsh);
     $("#cfg-ai-codex").checked = Boolean(c.ai_agents.codex);
     $("#cfg-ai-claude").checked = Boolean(c.ai_agents.claude);
+    if ($("#cfg-ai-pi")) {
+      $("#cfg-ai-pi").checked = c.ai_agents.pi !== false;
+    }
 
     $("#cfg-win-poll").value = c.window.poll_interval_sec;
     $("#cfg-win-afk").value = c.window.afk_threshold_sec;
@@ -1957,6 +1969,18 @@
     if ($("#cfg-llm-min-interval")) {
       $("#cfg-llm-min-interval").value = Math.max(10, Number(llm.min_trigger_interval_min ?? 10));
     }
+    if ($("#cfg-llm-im-policy")) {
+      $("#cfg-llm-im-policy").value = llm.im_card_policy || "participated_only";
+    }
+    const profile = cfg.user_profile || {};
+    if ($("#cfg-user-display-name")) {
+      $("#cfg-user-display-name").value = profile.display_name || "";
+    }
+    if ($("#cfg-user-aliases")) {
+      $("#cfg-user-aliases").value = Array.isArray(profile.aliases)
+        ? profile.aliases.filter(Boolean).join(", ")
+        : "";
+    }
     $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
 
     const upd = cfg.update || {};
@@ -1994,6 +2018,9 @@
     c.ai_agents.dsh = $("#cfg-ai-dsh").checked;
     c.ai_agents.codex = $("#cfg-ai-codex").checked;
     c.ai_agents.claude = $("#cfg-ai-claude").checked;
+    if ($("#cfg-ai-pi")) {
+      c.ai_agents.pi = $("#cfg-ai-pi").checked;
+    }
     c.ai_agents.custom_paths = linesToArr($("#cfg-ai-custom-paths").value);
 
     c.window.poll_interval_sec = Number($("#cfg-win-poll").value || 2);
@@ -2051,6 +2078,19 @@
     }
     if ($("#cfg-llm-min-interval")) {
       cfg.llm.min_trigger_interval_min = Math.max(10, Math.min(240, Number($("#cfg-llm-min-interval").value || 10)));
+    }
+    if ($("#cfg-llm-im-policy")) {
+      cfg.llm.im_card_policy = $("#cfg-llm-im-policy").value || "participated_only";
+    }
+    cfg.user_profile = cfg.user_profile || {};
+    if ($("#cfg-user-display-name")) {
+      cfg.user_profile.display_name = $("#cfg-user-display-name").value.trim();
+    }
+    if ($("#cfg-user-aliases")) {
+      cfg.user_profile.aliases = $("#cfg-user-aliases")
+        .value.split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
     }
     cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
 

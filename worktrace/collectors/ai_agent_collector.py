@@ -24,7 +24,16 @@ _LOGGER = logging.getLogger("worktrace.collectors.ai_agents")
 
 MAX_TURN_TEXT_CHARS = 4000
 MAX_TITLE_CHARS = 80
-_SKIP_BLOCK_TYPES = {"tool_use", "tool_result", "thinking", "reasoning", "image", "file"}
+_SKIP_BLOCK_TYPES = {
+    "tool_use",
+    "tool_result",
+    "toolcall",
+    "toolresult",
+    "thinking",
+    "reasoning",
+    "image",
+    "file",
+}
 
 
 @dataclass
@@ -733,6 +742,169 @@ class ClaudeCodeParser(BaseAgentParser):
         ]
 
 
+class PiAgentParser(BaseAgentParser):
+    """Parser for Pi Coding Agent (`~/.pi/agent/sessions/*/*.jsonl`) v3 session logs."""
+
+    tool = "pi"
+
+    _SKILL_BLOCK_RE = re.compile(
+        r'<skill\s+name="([^"]+)"[^>]*>.*?</skill>',
+        re.DOTALL | re.IGNORECASE,
+    )
+
+    @classmethod
+    def _clean_pi_user_text(cls, text: str) -> str:
+        """Strip `<skill ...>...</skill>` XML wrapper blocks while preserving user text."""
+        if not text:
+            return ""
+        skill_names: list[str] = []
+
+        def _repl(match: re.Match[str]) -> str:
+            name = (match.group(1) or "").strip()
+            if name:
+                skill_names.append(name)
+            return ""
+
+        cleaned = cls._SKILL_BLOCK_RE.sub(_repl, text)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        if cleaned:
+            return cleaned
+        if skill_names:
+            return " ".join(f"[skill:{n}]" for n in skill_names)
+        return ""
+
+    def __init__(self, root_dir: Optional[Path] = None) -> None:
+        if root_dir is not None:
+            self._root_dir = Path(root_dir)
+        else:
+            env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+            if env_dir:
+                self._root_dir = Path(env_dir).expanduser() / "sessions"
+            else:
+                self._root_dir = Path.home() / ".pi" / "agent" / "sessions"
+
+    def discover_files(self) -> list[Path]:
+        if not self._root_dir.is_dir():
+            return []
+        return sorted(p for p in self._root_dir.glob("*/*.jsonl") if p.is_file())
+
+    def parse_file(self, path: Path) -> list[ParsedSession]:
+        if not path.is_file():
+            return []
+        mtime = path.stat().st_mtime
+        external_id = path.stem
+        workspace_path = ""
+        started_at = ""
+        default_model = ""
+        timestamps: list[str] = []
+
+        turns: list[ParsedTurn] = []
+        current_prompt: Optional[str] = None
+        current_ts: str = ""
+        last_reply: str = ""
+        last_model: str = ""
+
+        def _flush_turn() -> None:
+            nonlocal current_prompt, current_ts, last_reply, last_model
+            if current_prompt is not None:
+                turns.append(
+                    ParsedTurn(
+                        turn_index=len(turns),
+                        timestamp=current_ts,
+                        user_prompt=current_prompt,
+                        assistant_reply=last_reply,
+                        model=last_model,
+                    )
+                )
+            current_prompt = None
+            current_ts = ""
+            last_reply = ""
+            last_model = ""
+
+        for obj in _iter_jsonl_lines(path):
+            ev_type = str(obj.get("type") or "")
+            if ev_type == "session":
+                sid = obj.get("id")
+                if isinstance(sid, str) and sid.strip():
+                    external_id = sid.strip()
+                cwd = obj.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    workspace_path = cwd.strip()
+                if obj.get("timestamp") is not None:
+                    started_at = _to_local_iso(obj.get("timestamp"), fallback_mtime=mtime)
+                    timestamps.append(started_at)
+                continue
+
+            if ev_type == "model_change":
+                mid = obj.get("modelId")
+                if isinstance(mid, str) and mid.strip():
+                    default_model = mid.strip()
+                continue
+
+            if ev_type != "message":
+                continue
+
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "")
+            if role in ("system", "toolResult"):
+                continue
+
+            if role == "user":
+                raw_text = _extract_text(msg.get("content"))
+                prompt_text = self._clean_pi_user_text(raw_text)
+                if not prompt_text:
+                    continue
+                _flush_turn()
+                ts = _to_local_iso(
+                    msg.get("timestamp") or obj.get("timestamp"),
+                    fallback_mtime=mtime,
+                )
+                timestamps.append(ts)
+                current_prompt = prompt_text
+                current_ts = ts
+            elif role == "assistant":
+                if current_prompt is None:
+                    continue
+                reply_text = _extract_text(msg.get("content"))
+                if reply_text:
+                    last_reply = reply_text
+                    model_val = msg.get("model")
+                    last_model = (
+                        model_val.strip()
+                        if isinstance(model_val, str) and model_val.strip()
+                        else default_model
+                    )
+                    ts = _to_local_iso(
+                        msg.get("timestamp") or obj.get("timestamp"),
+                        fallback_mtime=mtime,
+                    )
+                    timestamps.append(ts)
+
+        _flush_turn()
+        if not turns:
+            return []
+
+        if not started_at:
+            started_at = timestamps[0] if timestamps else _to_local_iso(None, fallback_mtime=mtime)
+        updated_at = timestamps[-1] if timestamps else started_at
+
+        return [
+            ParsedSession(
+                tool=self.tool,
+                external_id=external_id,
+                title=_trim_title(turns[0].user_prompt),
+                workspace_path=workspace_path,
+                started_at=started_at,
+                updated_at=updated_at,
+                source_file=str(path),
+                file_mtime=mtime,
+                turns=turns,
+            )
+        ]
+
+
 class CustomJSONLParser(BaseAgentParser):
     """Parser for user-configured custom JSONL/Zstd AI conversation paths."""
 
@@ -893,6 +1065,8 @@ class AIAgentCollector(BaseCollector):
             parsers.append(CodexParser())
         if cfg.claude:
             parsers.append(ClaudeCodeParser())
+        if cfg.pi:
+            parsers.append(PiAgentParser())
         if cfg.custom_paths:
             parsers.append(CustomJSONLParser(cfg.custom_paths))
         return parsers

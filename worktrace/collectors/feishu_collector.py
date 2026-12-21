@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from worktrace.collectors.base import BaseCollector
+from worktrace.collectors.input_collector import sanitize_input_text
 from worktrace.collectors.win32_utils import is_uia_noise_text
 from worktrace.config import AppConfig, FeishuOpenAPIConfig, ImapConfig
 from worktrace.privacy import PrivacyGuard
@@ -85,6 +86,8 @@ _GROUP_KEYWORDS = (
 _GROUP_WORD_RE = re.compile(r"\b(?:group|channel|team\s+chat)\b", re.IGNORECASE)
 
 _GENERIC_FEISHU_PEERS: frozenset[str] = frozenset({"feishu", "飞书", "lark", ""})
+_READONLY_FEISHU_TITLE_MARKERS = ("的会话记录", "合并转发", "图片和视频")
+_READONLY_FEISHU_EXACT_TITLES = {"图片", "视频", "口×", "口x", "×"}
 _FEISHU_UI_NOISE_WORDS: frozenset[str] = frozenset(
     {
         "搜索",
@@ -538,6 +541,13 @@ class FeishuLocalCollector(BaseCollector):
             if inferred_peer:
                 peer = inferred_peer
 
+        is_readonly_viewer = any(
+            m in (peer or "") or m in (sess.window_title or "")
+            for m in _READONLY_FEISHU_TITLE_MARKERS
+        ) or (peer or "").strip() in _READONLY_FEISHU_EXACT_TITLES
+        if is_readonly_viewer:
+            input_texts = []
+
         parts: list[str] = []
         if inferred_peer:
             parts.append(f"[Chat] {inferred_peer}")
@@ -565,14 +575,17 @@ class FeishuLocalCollector(BaseCollector):
         if is_generic_peer and not has_meaningful_body:
             return None
 
-        has_input = bool(input_texts)
-        has_view = bool(clean_snippets or clean_ocr_lines)
-        if has_input and has_view:
-            direction = "mixed"
-        elif has_input:
-            direction = "sent"
-        else:
+        if is_readonly_viewer:
             direction = "viewed"
+        else:
+            has_input = bool(input_texts)
+            has_view = bool(clean_snippets or clean_ocr_lines)
+            if has_input and has_view:
+                direction = "mixed"
+            elif has_input:
+                direction = "sent"
+            else:
+                direction = "viewed"
 
         redacted_peer = self._privacy.redact(peer)
         redacted_summary = self._privacy.redact(raw_summary)
@@ -607,9 +620,9 @@ class FeishuLocalCollector(BaseCollector):
         for row in rows:
             proc = (row.get("process_name") or "").strip().lower()
             if proc in FEISHU_PROCESS_NAMES:
-                content = (row.get("text_content") or "").strip()
-                if content:
-                    texts.append(content[:300])
+                cleaned = sanitize_input_text(row.get("text_content") or "")
+                if len(cleaned) >= 2:
+                    texts.append(cleaned[:300])
         return texts
 
     def _correlate_ocr_records(self, start_iso: str, end_iso: str) -> list[str]:

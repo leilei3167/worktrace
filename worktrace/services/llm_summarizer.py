@@ -19,6 +19,9 @@ _ANTI_HALLUCINATION_RULES = """严格质量与反幻觉规则：
 - 仅总结用户真人实际参与操作并有明确主题/产出的工作活动；
 - 严禁将累计停留不足 1 分钟且无实际编辑/输入/提交佐证的短暂误切窗口（如误点 VS Code、资源管理器、截图工具）单独生成工作卡片；
 - 严禁生成没有具体沟通对象/议题/结论的空壳沟通卡片（如仅笼统写“在飞书/微信查看回复消息”必须直接忽略不生成！）；
+- 严禁将仅浏览他人群聊、查看合并转发聊天记录（未本人发言/回复）生成工作卡片；
+- `screen_context_others` 为屏幕中同事之间的讨论上下文，绝不可将他人发言误写成「用户本人提出/反馈/决定」，仅 `my_messages` 代表用户本人的发言；
+- 严禁将纯浏览行业新闻/资讯文章且无实际产出、停留较短（< 5 分钟）的随手阅读单独生成工作卡片；
 - 每张卡片必须准确填写基于原始事件时间的 start_time 和 end_time（HH:MM 格式）。"""
 
 _DEFAULT_SYSTEM_PROMPT = f"""你是一个工作活动整理助手。请根据提供的本地工作记录，归纳出 2~6 张高信噪比的工作事件卡片（Work Cards）。
@@ -76,6 +79,33 @@ _NOISE_CARD_PROCESSES: frozenset[str] = frozenset(
     }
 )
 _GENERIC_IM_PEERS: frozenset[str] = frozenset({"", "feishu", "飞书", "lark", "wechat", "微信"})
+_IM_PROCESSES: frozenset[str] = frozenset(
+    {"feishu.exe", "lark.exe", "dingtalk.exe", "wxwork.exe", "weixin.exe", "wechat.exe"}
+)
+_BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "arc.exe", "ego.exe"}
+)
+_DEV_WORK_BROWSER_KEYWORDS: tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "github.com",
+    "gitlab",
+    "docs",
+    "文档",
+    "api",
+    "pr",
+    "issue",
+    "review",
+    "dashboard",
+    "jira",
+    "confluence",
+    "feishu",
+    "lark",
+    "worktrace",
+    "figma",
+    "notion",
+    "linear",
+)
 _HOLLOW_COMM_RE = re.compile(r"(?:查看|回复|浏览|刷|收发).{0,6}(?:消息|聊天|通知|飞书|微信)")
 _HHMM_EXTRACT_RE = re.compile(r"T(\d{2}:\d{2})")
 
@@ -268,7 +298,138 @@ def _has_corroborating_evidence(proc: str, project: str, evidence_tokens: set[st
     return False
 
 
-def _filter_im_grouped(im_grouped: dict[str, Any]) -> dict[str, Any]:
+def _get_user_identity_tokens(cfg: AppConfig) -> list[str]:
+    profile = getattr(cfg, "user_profile", None)
+    if profile is None:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in [profile.display_name, *(profile.aliases or [])]:
+        tok = (raw or "").strip()
+        if tok and tok.lower() not in seen:
+            seen.add(tok.lower())
+            tokens.append(tok)
+    return tokens
+
+
+def _is_im_participated(im: dict[str, Any]) -> bool:
+    direction = str(im.get("direction") or "").strip().lower()
+    category = str(im.get("category") or "").strip().lower()
+    return direction in ("sent", "mixed") or category in ("doc", "meeting")
+
+
+def _is_im_mentioned(text: str, identity_tokens: list[str]) -> bool:
+    if not text or not identity_tokens:
+        return False
+    low = text.lower()
+    for tok in identity_tokens:
+        if f"@{tok.lower()}" in low:
+            return True
+    return False
+
+
+def _split_im_typed_and_screen(summary_text: str) -> tuple[str, str]:
+    typed_parts: list[str] = []
+    screen_parts: list[str] = []
+    for raw_line in (summary_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[Typed]"):
+            typed_parts.append(line[len("[Typed]") :].strip())
+        elif line.startswith("[Screen]"):
+            screen_parts.append(line[len("[Screen]") :].strip())
+        else:
+            screen_parts.append(line)
+    return " ; ".join(p for p in typed_parts if p), " ; ".join(p for p in screen_parts if p)
+
+
+def _has_nearby_input(
+    ts_iso: str,
+    proc: str,
+    input_buffers: list[dict[str, Any]],
+    window_sec: float = 90.0,
+) -> bool:
+    dt_target = _parse_iso_for_cmp(ts_iso)
+    if dt_target is None:
+        return False
+    proc_low = (proc or "").strip().lower()
+    for b in input_buffers:
+        b_proc = str(b.get("process_name") or b.get("process") or "").strip().lower()
+        if proc_low and b_proc and b_proc != proc_low:
+            continue
+        b_text = str(b.get("text_content") or b.get("text") or "").strip()
+        if len(b_text) < 2:
+            continue
+        b_ts = str(b.get("started_at") or b.get("ended_at") or b.get("timestamp") or "")
+        dt_b = _parse_iso_for_cmp(b_ts)
+        if dt_b is None:
+            continue
+        if abs((dt_target - dt_b).total_seconds()) <= window_sec:
+            return True
+    return False
+
+
+def _is_casual_short_browser(ev: dict[str, Any], evidence_tokens: set[str]) -> bool:
+    proc = str(
+        ev.get("process_name")
+        or ((ev.get("meta") or {}).get("process_name"))
+        or ""
+    ).strip().lower()
+    if proc not in _BROWSER_PROCESSES:
+        return False
+    duration = float(ev.get("duration_sec") or 0.0)
+    if duration >= 300.0:
+        return False
+    project = str(ev.get("project_hint") or ev.get("project") or "")
+    if _has_corroborating_evidence(proc, project, evidence_tokens):
+        return False
+    title = str(ev.get("window_title") or ev.get("title") or "").lower()
+    url = str(ev.get("url") or ((ev.get("meta") or {}).get("url")) or "").lower()
+    hay = f"{title} {url}"
+    if any(kw in hay for kw in _DEV_WORK_BROWSER_KEYWORDS):
+        return False
+    return True
+
+
+def _format_im_item_for_llm(im: dict[str, Any], participation: str) -> dict[str, Any]:
+    summary_text = str(im.get("summary_text") or "")
+    my_messages, screen_context_others = _split_im_typed_and_screen(summary_text)
+    return {
+        "platform": im.get("platform", ""),
+        "category": im.get("category", ""),
+        "peer": im.get("peer_or_channel", ""),
+        "participation": participation,
+        "my_messages": my_messages[:300],
+        "screen_context_others": screen_context_others[:300],
+        "summary": summary_text[:300],
+    }
+
+
+def _classify_im_participation(
+    im: dict[str, Any],
+    policy: str,
+    identity_tokens: list[str],
+) -> str | None:
+    if _is_im_participated(im):
+        return "participated"
+    norm_policy = (policy or "participated_only").strip().lower()
+    if norm_policy == "include_mentioned":
+        combined = f"{im.get('peer_or_channel') or ''}\n{im.get('summary_text') or ''}"
+        if _is_im_mentioned(combined, identity_tokens):
+            return "mentioned_only"
+        return None
+    if norm_policy == "all":
+        return "viewed_only"
+    return None
+
+
+def _filter_im_grouped(
+    im_grouped: dict[str, Any],
+    policy: str = "participated_only",
+    identity_tokens: list[str] | None = None,
+) -> dict[str, Any]:
+    id_tokens = identity_tokens or []
     by_plat = im_grouped.get("by_platform") or {}
     filtered_plat: dict[str, Any] = {}
     total = 0
@@ -276,14 +437,17 @@ def _filter_im_grouped(im_grouped: dict[str, Any]) -> dict[str, Any]:
         new_cats: dict[str, Any] = {}
         plat_total = 0
         for cat, cdata in (pdata.get("by_category") or {}).items():
-            items = [
-                it
-                for it in (cdata.get("items") or [])
-                if not _is_hollow_im_item(
+            items: list[dict[str, Any]] = []
+            for it in (cdata.get("items") or []):
+                if _is_hollow_im_item(
                     str(it.get("peer_or_channel") or ""),
                     str(it.get("summary_text") or ""),
-                )
-            ]
+                ):
+                    continue
+                participation = _classify_im_participation(it, policy, id_tokens)
+                if participation is None:
+                    continue
+                items.append(_format_im_item_for_llm(it, participation))
             if items:
                 new_cats[cat] = {"count": len(items), "items": items}
                 plat_total += len(items)
@@ -572,6 +736,10 @@ class LLMSummarizer:
             )
 
         _, base_url, api_key, model, custom_prompt = self._get_llm_settings()
+        with self._lock:
+            im_policy = (self._config.llm.im_card_policy or "participated_only").strip().lower()
+            identity_tokens = _get_user_identity_tokens(self._config)
+            user_profile = self._config.user_profile
 
         summary = self._aggregator.get_work_summary(
             target_date, target_date, include_raw_details=True
@@ -605,13 +773,14 @@ class LLMSummarizer:
             for item in timeline[:60]
             if str((item.get("meta") or {}).get("process_name") or "").strip().lower()
             not in _NOISE_CARD_PROCESSES
+            and not _is_casual_short_browser(item, evidence_tokens)
         ]
 
         timestamps = [str(it.get("timestamp") or "") for it in timeline if it.get("timestamp")]
         timestamps.extend(str(g.get("timestamp") or "") for g in (summary.get("git_commits") or []))
         earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
 
-        compact_context = {
+        compact_context: dict[str, Any] = {
             "date": target_date,
             "total_active": summary["total_active_formatted"],
             "top_apps": filtered_apps[:8],
@@ -619,9 +788,18 @@ class LLMSummarizer:
             "git_commits": summary["git_commits"][:20],
             "top_modified_files": summary["top_modified_files"][:12],
             "ai_sessions": summary["ai_sessions"][:10],
-            "im_activities": _filter_im_grouped(summary["im_activities"]),
+            "im_activities": _filter_im_grouped(
+                summary["im_activities"],
+                policy=im_policy,
+                identity_tokens=identity_tokens,
+            ),
             "timeline": filtered_timeline[:60],
         }
+        if user_profile.display_name or user_profile.aliases:
+            compact_context["current_user"] = {
+                "display_name": user_profile.display_name,
+                "aliases": list(user_profile.aliases),
+            }
 
         system_prompt = _DEFAULT_SYSTEM_PROMPT
         if custom_prompt:
@@ -1024,6 +1202,9 @@ class LLMSummarizer:
         with self._lock:
             default_win = int(self._config.llm.extraction_interval_min or 15)
             use_multimodal_cfg = bool(self._config.llm.use_multimodal)
+            im_policy = (self._config.llm.im_card_policy or "participated_only").strip().lower()
+            identity_tokens = _get_user_identity_tokens(self._config)
+            user_profile = self._config.user_profile
 
         existing_cards = self._db.query_work_cards(
             start_date=target_date, end_date=target_date, limit=200
@@ -1122,19 +1303,37 @@ class LLMSummarizer:
                     evidence_tokens,
                 )
             )
+            and not _is_casual_short_browser(ev, evidence_tokens)
         ]
-        filtered_im = [
-            im
-            for im in im_activities
-            if not _is_hollow_im_item(
-                str(im.get("peer_or_channel") or ""),
-                str(im.get("summary_text") or ""),
+        filtered_ocr = [
+            r
+            for r in ocr_records
+            if not (
+                im_policy == "participated_only"
+                and str(r.get("process_name") or "").strip().lower() in _IM_PROCESSES
+                and not _has_nearby_input(
+                    str(r.get("captured_at") or ""),
+                    str(r.get("process_name") or ""),
+                    input_buffers,
+                    window_sec=90.0,
+                )
             )
         ]
+        filtered_im: list[dict[str, Any]] = []
+        for im in im_activities:
+            if _is_hollow_im_item(
+                str(im.get("peer_or_channel") or ""),
+                str(im.get("summary_text") or ""),
+            ):
+                continue
+            participation = _classify_im_participation(im, im_policy, identity_tokens)
+            if participation is None:
+                continue
+            filtered_im.append(_format_im_item_for_llm(im, participation))
 
         if (
             not filtered_windows
-            and not ocr_records
+            and not filtered_ocr
             and not input_buffers
             and not filtered_im
             and not ai_sessions
@@ -1155,15 +1354,15 @@ class LLMSummarizer:
 
         timestamps: list[str] = []
         timestamps.extend(str(ev.get("started_at") or "") for ev in filtered_windows)
-        timestamps.extend(str(r.get("captured_at") or "") for r in ocr_records)
+        timestamps.extend(str(r.get("captured_at") or "") for r in filtered_ocr)
         timestamps.extend(str(b.get("started_at") or "") for b in input_buffers)
-        timestamps.extend(str(im.get("timestamp") or "") for im in filtered_im)
+        timestamps.extend(str(im.get("timestamp") or "") for im in im_activities if not _is_hollow_im_item(str(im.get("peer_or_channel") or ""), str(im.get("summary_text") or "")) and _classify_im_participation(im, im_policy, identity_tokens) is not None)
         timestamps.extend(str(s.get("updated_at") or s.get("started_at") or "") for s in ai_sessions)
         timestamps.extend(str(t.get("timestamp") or "") for t in ai_turns)
         timestamps.extend(str(g.get("timestamp") or "") for g in git_files)
         earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
 
-        recent_context = {
+        recent_context: dict[str, Any] = {
             "date": target_date,
             "window_minutes": win_min,
             "window_events": [
@@ -1181,7 +1380,7 @@ class LLMSummarizer:
                     "title": r.get("window_title", ""),
                     "text": str(r.get("ocr_text") or "")[:400],
                 }
-                for r in ocr_records[:15]
+                for r in filtered_ocr[:15]
             ],
             "input_buffers": [
                 {
@@ -1190,15 +1389,7 @@ class LLMSummarizer:
                 }
                 for b in input_buffers[:15]
             ],
-            "im_activities": [
-                {
-                    "platform": im.get("platform", ""),
-                    "category": im.get("category", ""),
-                    "peer": im.get("peer_or_channel", ""),
-                    "summary": str(im.get("summary_text") or "")[:300],
-                }
-                for im in filtered_im[:15]
-            ],
+            "im_activities": filtered_im[:15],
             "ai_sessions": [
                 {
                     "tool": s.get("tool", ""),
@@ -1232,6 +1423,11 @@ class LLMSummarizer:
         existing_card_structs = [_format_existing_card_struct(c) for c in existing_cards]
         if existing_card_structs:
             recent_context["existing_cards"] = existing_card_structs
+        if user_profile.display_name or user_profile.aliases:
+            recent_context["current_user"] = {
+                "display_name": user_profile.display_name,
+                "aliases": list(user_profile.aliases),
+            }
 
         system_prompt = _DEFAULT_ASSIST_PROMPT
         if custom_prompt:

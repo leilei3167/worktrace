@@ -162,11 +162,11 @@ def _seed_v019_data(db: WorkTraceDB, today: date_cls) -> dict[str, int]:
 
 
 def test_version_is_019(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.2.0"
+    assert worktrace.__version__ == "0.2.1"
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    assert 'version = "0.2.0"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "0.2.1"' in pyproject.read_text(encoding="utf-8")
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.2.0"
+    assert app.version == "0.2.1"
 
 
 def test_llm_summarizer_3tier_report_prompt_priority(tmp_path: Path) -> None:

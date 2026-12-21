@@ -62,9 +62,9 @@ def _today() -> str:
 
 
 def test_version_bumped_to_015(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.2.0"
+    assert worktrace.__version__ == "0.2.1"
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.2.0"
+    assert app.version == "0.2.1"
 
 
 def test_ocr_visual_priority_excludes_personal_wechat_and_crops_feishu() -> None:

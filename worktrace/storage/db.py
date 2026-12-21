@@ -1973,7 +1973,9 @@ class WorkTraceDB:
             (
                 conn.execute(
                     "SELECT COUNT(*) FROM im_activities "
-                    "WHERE timestamp > ? AND length(trim(summary_text)) >= 6",
+                    "WHERE timestamp > ? "
+                    "  AND length(trim(summary_text)) >= 6 "
+                    "  AND (direction IN ('sent', 'mixed') OR (category IN ('doc', 'meeting') AND duration_sec >= 60))",
                     (bound,),
                 ).fetchone()
                 or (0,)

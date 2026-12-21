@@ -14,11 +14,85 @@ from worktrace.config import AppConfig
 _ZERO_WIDTH_CHARS = ("\u200b", "\ufeff")
 _IM_PLACEHOLDER_PATTERNS = (
     "按住 右 alt 说话",
+    "按住右 alt 说话",
     "发送给 ",
     "按 enter 发送",
     "输入消息",
     "type a message",
+    "message input",
 )
+_STANDALONE_PLACEHOLDER_LINES = frozenset(
+    {
+        "按住",
+        "右 alt",
+        "说话",
+        "message input",
+        "按住 右 alt 说话",
+        "按住右 alt 说话",
+        "输入消息",
+        "type a message",
+        "按 enter 发送",
+    }
+)
+_NON_TYPING_SPECIAL_KEYS = frozenset(
+    {
+        "alt",
+        "alt_l",
+        "alt_r",
+        "alt_gr",
+        "ctrl",
+        "ctrl_l",
+        "ctrl_r",
+        "shift",
+        "shift_l",
+        "shift_r",
+        "cmd",
+        "cmd_l",
+        "cmd_r",
+        "esc",
+        "escape",
+        "up",
+        "down",
+        "left",
+        "right",
+        "page_up",
+        "page_down",
+        "home",
+        "end",
+        "caps_lock",
+        "num_lock",
+        "scroll_lock",
+        "print_screen",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+    }
+)
+
+
+def _is_internal_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or "\n" in s or "\r" in s:
+        return False
+    low = s.lower()
+    if low.startswith(("file:///", "chrome://", "edge://", "devtools://", "about:")):
+        return True
+    if (
+        "app/webcontent/" in low
+        or "\\app\\webcontent\\" in low
+        or "merge-message-viewer" in low
+    ):
+        return True
+    return False
 
 
 def sanitize_input_text(text: str) -> str:
@@ -29,11 +103,22 @@ def sanitize_input_text(text: str) -> str:
     cleaned = cleaned.strip()
     if not cleaned:
         return ""
+    if _is_internal_url(cleaned):
+        return ""
+    collapsed = " ".join(cleaned.split()).lower()
+    if collapsed in _STANDALONE_PLACEHOLDER_LINES or (
+        collapsed.startswith("发送给 ") and len(collapsed) < 40
+    ):
+        return ""
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     kept: list[str] = []
     for ln in lines:
         low = ln.lower()
+        if low in _STANDALONE_PLACEHOLDER_LINES:
+            continue
         if any(pat in low for pat in _IM_PLACEHOLDER_PATTERNS):
+            continue
+        if _is_internal_url(ln):
             continue
         kept.append(ln)
     return "\n".join(kept).strip()
@@ -62,6 +147,8 @@ class KeyboardBufferCollector(BaseCollector):
         self._last_focused_text: str = ""
         self._last_focused_changed_at: Optional[float] = None
         self._last_focused_started_at: Optional[str] = None
+        self._last_typing_mono: Optional[float] = None
+        self._typing_gate_sec: float = 15.0
 
     def is_enabled(self, config: AppConfig) -> bool:
         return bool(config.collectors.keyboard_buffer.enabled)
@@ -198,6 +285,9 @@ class KeyboardBufferCollector(BaseCollector):
             self.handle_special_key("enter")
             return
 
+        with self._buf_lock:
+            self._last_typing_mono = time.monotonic()
+
         if not self._config.collectors.keyboard_buffer.capture_raw_keys:
             return
 
@@ -238,6 +328,9 @@ class KeyboardBufferCollector(BaseCollector):
     def handle_special_key(self, key_name: str) -> None:
         """Process a special key by name (enter, backspace, space, tab)."""
         norm = (key_name or "").strip().lower()
+        if norm and norm not in _NON_TYPING_SPECIAL_KEYS:
+            with self._buf_lock:
+                self._last_typing_mono = time.monotonic()
         blocked, _ = self._check_privacy_and_context()
         if blocked:
             with self._buf_lock:
@@ -380,7 +473,13 @@ class KeyboardBufferCollector(BaseCollector):
                     )
                     self._last_focused_changed_at = None
 
-        if prev_to_flush is not None:
+        with self._buf_lock:
+            recently_typed = (
+                self._last_typing_mono is not None
+                and (time.monotonic() - self._last_typing_mono) <= self._typing_gate_sec
+            )
+
+        if recently_typed and prev_to_flush is not None:
             p_hwnd, p_proc, p_title, p_text, p_started = prev_to_flush
             ime_row_id = self._persist_committed_text(
                 hwnd=p_hwnd,
@@ -391,7 +490,7 @@ class KeyboardBufferCollector(BaseCollector):
                 started_at=p_started,
             ) or ime_row_id
 
-        if curr_to_flush is not None:
+        if recently_typed and curr_to_flush is not None:
             c_hwnd, c_proc, c_title, c_text, c_started = curr_to_flush
             ime_row_id = self._persist_committed_text(
                 hwnd=c_hwnd,

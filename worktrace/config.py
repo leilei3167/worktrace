@@ -102,6 +102,7 @@ class AIAgentsCollectorConfig(BaseModel):
     dsh: bool = True
     codex: bool = True
     claude: bool = True
+    pi: bool = True
     custom_paths: list[str] = Field(default_factory=list)
 
 
@@ -235,6 +236,12 @@ class LLMConfig(BaseModel):
     min_trigger_interval_min: int = 10
     max_stale_interval_min: int = 45
     report_prompt: str = ""
+    im_card_policy: str = "participated_only"
+
+
+class UserProfileConfig(BaseModel):
+    display_name: str = ""
+    aliases: list[str] = Field(default_factory=list)
 
 
 class ServerConfig(BaseModel):
@@ -257,6 +264,7 @@ class AppConfig(BaseModel):
     feishu_openapi: FeishuOpenAPIConfig = Field(default_factory=FeishuOpenAPIConfig)
     imap: ImapConfig = Field(default_factory=ImapConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    user_profile: UserProfileConfig = Field(default_factory=UserProfileConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
 

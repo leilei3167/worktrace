@@ -373,10 +373,54 @@ def _get_uia() -> Optional[Any]:
         return None
 
 
+_NON_EDITABLE_CONTROL_TYPES = frozenset(
+    {
+        "ButtonControl",
+        "ListControl",
+        "ListItemControl",
+        "TreeControl",
+        "TreeItemControl",
+        "MenuItemControl",
+        "MenuBarControl",
+        "TabControl",
+        "TabItemControl",
+        "HyperlinkControl",
+        "ImageControl",
+        "WindowControl",
+        "TitleBarControl",
+        "ScrollBarControl",
+        "HeaderControl",
+        "HeaderItemControl",
+        "ToolBarControl",
+        "StatusBarControl",
+        "ThumbControl",
+        "SeparatorControl",
+    }
+)
+
+
+def _is_internal_non_input_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or "\n" in s or "\r" in s:
+        return False
+    low = s.lower()
+    if low.startswith(("file:///", "chrome://", "edge://", "devtools://", "about:")):
+        return True
+    if (
+        "/app/webcontent/" in low
+        or "\\app\\webcontent\\" in low
+        or "merge-message-viewer" in low
+    ):
+        return True
+    return False
+
+
 def _get_control_value(ctrl: Any, auto: Any) -> str:
     try:
         pattern = ctrl.GetPattern(auto.PatternId.ValuePattern)
         if pattern is not None:
+            if bool(getattr(pattern, "IsReadOnly", False)):
+                return ""
             val = getattr(pattern, "Value", None)
             if isinstance(val, str):
                 return val.strip()
@@ -476,11 +520,18 @@ def get_focused_control_text(timeout_sec: float = 0.12) -> tuple[str, bool]:
             return ("", False)
         if bool(getattr(ctrl, "IsPassword", False)):
             return ("", True)
+        ctrl_type = getattr(ctrl, "ControlTypeName", "") or ""
+        if ctrl_type in _NON_EDITABLE_CONTROL_TYPES:
+            return ("", False)
         val = _get_control_value(ctrl, auto)
         if val:
+            if _is_internal_non_input_url(val):
+                return ("", False)
             return (val, False)
         doc_txt = _get_control_text_pattern(ctrl, auto, max_chars=1000)
         if doc_txt:
+            if _is_internal_non_input_url(doc_txt):
+                return ("", False)
             return (doc_txt, False)
         return ("", False)
     except Exception:

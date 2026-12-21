@@ -225,6 +225,7 @@
                 <option value="dsh">DSH (dsh)</option>
                 <option value="codex">Codex</option>
                 <option value="claude">Claude Code</option>
+                <option value="pi">Pi Agent (pi)</option>
               </select>
               <input type="date" id="ai-start-date" title="开始日期" />
               <input type="date" id="ai-end-date" title="结束日期" />
@@ -400,6 +401,7 @@
                   <label class="chip-check"><input type="checkbox" id="cfg-ai-dsh" /> DSH</label>
                   <label class="chip-check"><input type="checkbox" id="cfg-ai-codex" /> Codex</label>
                   <label class="chip-check"><input type="checkbox" id="cfg-ai-claude" /> Claude Code</label>
+                  <label class="chip-check"><input type="checkbox" id="cfg-ai-pi" /> Pi Agent (pi)</label>
                 </div>
               </div>
 
@@ -557,6 +559,27 @@
                   <span>定期归纳间隔（分钟）</span>
                   <input type="number" min="1" id="cfg-llm-extract-interval" placeholder="15" />
                 </label>
+              </div>
+              <div class="sub-box">
+                <div class="sub-title">飞书 / IM 参与度过滤与本人身份</div>
+                <label class="field">
+                  <span>飞书 / IM 生成工作卡片策略</span>
+                  <select id="cfg-llm-im-policy">
+                    <option value="participated_only">仅本人主动发言/回复（推荐，不把纯看群聊算工作）</option>
+                    <option value="include_mentioned">主动参与 + 群内 @我的消息</option>
+                    <option value="all">全部（含仅浏览的聊天记录）</option>
+                  </select>
+                </label>
+                <div class="field-grid-2">
+                  <label class="field">
+                    <span>我的姓名（用于识别本人身份与 @提及）</span>
+                    <input type="text" id="cfg-user-display-name" placeholder="如：张三" />
+                  </label>
+                  <label class="field">
+                    <span>别名 / 英文名（逗号分隔，可选）</span>
+                    <input type="text" id="cfg-user-aliases" placeholder="如：zhangsan, san" />
+                  </label>
+                </div>
               </div>
               <label class="field">
                 <span>自定义 Prompt 补充要求（可选）</span>

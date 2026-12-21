@@ -366,7 +366,7 @@ def create_mcp_server(
         query: str = "",
         limit: int = 20,
     ) -> str:
-        """查询本地 AI 编程/对话工具会话记录（Antigravity/Codex/Claude Code 等）。提供 `query` 时优先返回匹配的对话轮次（附 workspace_path 与 source_file）。支持相对日期。
+        """查询本地 AI 编程/对话工具会话记录（Antigravity/Codex/Claude Code/Pi Agent 等）。提供 `query` 时优先返回匹配的对话轮次（附 workspace_path 与 source_file）。支持相对日期。
         Query captured AI agent sessions and turns. When query is given, matching turns are prioritized first.
         """
         s, e = _resolve_date_range(start_date, end_date, default_to_today=False)
