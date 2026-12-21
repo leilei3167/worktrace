@@ -243,6 +243,13 @@ class ServerConfig(BaseModel):
     auto_start: bool = False
 
 
+class UpdateConfig(BaseModel):
+    enabled: bool = True
+    repo: str = "leilei3167/worktrace"
+    check_interval_hours: int = 6
+    download_proxy_prefix: str = ""
+
+
 class AppConfig(BaseModel):
     collectors: CollectorsConfig = Field(default_factory=CollectorsConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
@@ -251,6 +258,7 @@ class AppConfig(BaseModel):
     imap: ImapConfig = Field(default_factory=ImapConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+    update: UpdateConfig = Field(default_factory=UpdateConfig)
 
 
 def load_config(data_dir: Optional[str | Path] = None) -> AppConfig:

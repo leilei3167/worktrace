@@ -16,12 +16,14 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import worktrace
 from worktrace.collectors import win32_utils
 from worktrace.collectors.manager import CollectorManager
 from worktrace.collectors.ocr_collector import capture_redacted_screenshot_jpeg_b64
 from worktrace.config import AppConfig, get_data_dir, load_config
 from worktrace.mcp_server import create_mcp_server
 from worktrace.privacy import PrivacyGuard
+from worktrace.services.updater import ActiveWorkTracker, UpdateService
 from worktrace.storage.db import WorkTraceDB
 
 logger = logging.getLogger("worktrace.web")
@@ -250,12 +252,23 @@ def create_app(
     config = load_config(resolved_dir)
     db = WorkTraceDB(resolved_dir / "worktrace.db")
     privacy = PrivacyGuard(config)
+    work_tracker = ActiveWorkTracker()
     manager = CollectorManager(
         config=config,
         db=db,
         privacy=privacy,
         data_dir=resolved_dir,
+        work_tracker=work_tracker,
     )
+    updater = UpdateService(
+        config=config,
+        current_version=worktrace.__version__,
+        data_dir=resolved_dir,
+        work_tracker=work_tracker,
+        manager=manager,
+        db=db,
+    )
+    manager.attach_updater(updater)
     mcp_srv = create_mcp_server(
         db=db,
         config=config,
@@ -280,7 +293,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.1.9",
+        version="0.2.0",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -293,6 +306,9 @@ def create_app(
     app.state.aggregator = manager.aggregator
     app.state.llm_summarizer = manager.llm_summarizer
     app.state.mcp_server = mcp_srv
+    app.state.work_tracker = work_tracker
+    app.state.updater = updater
+    app.state.request_shutdown = None
 
     app.mount("/mcp", mcp_app)
     if STATIC_DIR.exists():
@@ -305,6 +321,8 @@ def create_app(
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
         payload = manager.status()
+        payload["version"] = worktrace.__version__
+        payload["update"] = updater.brief_status()
         payload["data_dir"] = str(resolved_dir)
         payload["server"] = {
             "host": manager.config.server.host,
@@ -563,14 +581,15 @@ def create_app(
             updated_cfg.llm.report_prompt = req.custom_prompt
             manager.update_config(updated_cfg)
             app.state.config = updated_cfg
-        return manager.llm_summarizer.generate_report(
-            report_type=req.report_type,
-            date=req.date,
-            start_date=req.start_date,
-            end_date=req.end_date,
-            style=req.style,
-            custom_prompt=req.custom_prompt,
-        )
+        with work_tracker.track("generate_report"):
+            return manager.llm_summarizer.generate_report(
+                report_type=req.report_type,
+                date=req.date,
+                start_date=req.start_date,
+                end_date=req.end_date,
+                style=req.style,
+                custom_prompt=req.custom_prompt,
+            )
 
     @app.post("/api/report/generate-llm-stream")
     def generate_llm_report_stream(
@@ -583,15 +602,16 @@ def create_app(
             app.state.config = updated_cfg
 
         def _event_gen():
-            for ev in manager.llm_summarizer.stream_report(
-                report_type=req.report_type,
-                date=req.date,
-                start_date=req.start_date,
-                end_date=req.end_date,
-                style=req.style,
-                custom_prompt=req.custom_prompt,
-            ):
-                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            with work_tracker.track("generate_report_stream"):
+                for ev in manager.llm_summarizer.stream_report(
+                    report_type=req.report_type,
+                    date=req.date,
+                    start_date=req.start_date,
+                    end_date=req.end_date,
+                    style=req.style,
+                    custom_prompt=req.custom_prompt,
+                ):
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
             _event_gen(),
@@ -645,17 +665,18 @@ def create_app(
     def generate_llm_cards(
         req: Optional[GenerateCardsRequest] = Body(default=None),
     ) -> dict[str, Any]:
-        if req is None:
-            res = manager.llm_summarizer.generate_work_cards(
-                date=None, force_regenerate=False
-            )
-        else:
-            force = bool(req.force_regenerate) or (
-                (req.mode or "").strip().lower() == "regenerate"
-            )
-            res = manager.llm_summarizer.generate_work_cards(
-                date=req.date, force_regenerate=force
-            )
+        with work_tracker.track("generate_cards"):
+            if req is None:
+                res = manager.llm_summarizer.generate_work_cards(
+                    date=None, force_regenerate=False
+                )
+            else:
+                force = bool(req.force_regenerate) or (
+                    (req.mode or "").strip().lower() == "regenerate"
+                )
+                res = manager.llm_summarizer.generate_work_cards(
+                    date=req.date, force_regenerate=force
+                )
         if isinstance(res, dict) and res.get("ok"):
             manager.mark_auto_card_synced(reason="manual_generate", reset_streak=True)
         return res
@@ -686,13 +707,14 @@ def create_app(
             if (req is None or req.use_multimodal is None)
             else bool(req.use_multimodal)
         )
-        screenshot_b64 = (
-            capture_redacted_screenshot_jpeg_b64() if want_mm else None
-        )
-        res = manager.llm_summarizer.extract_activity_summary(
-            window_minutes=req.window_minutes if req is not None else None,
-            screenshot_b64=screenshot_b64,
-        )
+        with work_tracker.track("extract_now"):
+            screenshot_b64 = (
+                capture_redacted_screenshot_jpeg_b64() if want_mm else None
+            )
+            res = manager.llm_summarizer.extract_activity_summary(
+                window_minutes=req.window_minutes if req is not None else None,
+                screenshot_b64=screenshot_b64,
+            )
         if isinstance(res, dict) and res.get("ok"):
             manager.mark_auto_card_synced(reason="manual_extract", reset_streak=True)
         return res
@@ -739,5 +761,21 @@ def create_app(
             data_dir=resolved_dir,
             dry_run=req.dry_run,
         )
+
+    @app.get("/api/update/status")
+    def get_update_status() -> dict[str, Any]:
+        return updater.status()
+
+    @app.post("/api/update/check")
+    def check_update() -> dict[str, Any]:
+        return updater.check_for_updates(force=True)
+
+    @app.post("/api/update/download")
+    def download_update() -> dict[str, Any]:
+        return updater.start_download()
+
+    @app.post("/api/update/apply")
+    def apply_update() -> dict[str, Any]:
+        return updater.apply_update()
 
     return app

@@ -48,6 +48,10 @@
           <span id="privacy-label">采集中</span>
         </div>
         <div class="db-mini" id="sidebar-db-mini">数据库: --</div>
+        <div class="sidebar-version-row">
+          <span class="sidebar-version" id="sidebar-version">v0.2.0</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-check-update-mini">检查更新</button>
+        </div>
       </div>
     </aside>
 
@@ -66,6 +70,15 @@
           <button class="btn btn-primary btn-sm" id="btn-gen-cards">🔄 重生成今日卡片</button>
         </div>
       </header>
+
+      <!-- Update Available Banner -->
+      <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+        <span id="update-banner-text" class="update-banner-text">🎉 发现新版本</span>
+        <div class="update-banner-actions">
+          <button type="button" class="btn btn-primary btn-xs" id="btn-update-banner-open">查看并更新</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-update-banner-dismiss">稍后</button>
+        </div>
+      </div>
 
       <!-- Toast Container -->
       <div id="toast-container" class="toast-container"></div>
@@ -561,6 +574,32 @@
             </div>
           </div>
 
+          <!-- Software Version & Auto Update -->
+          <div class="card" id="cfg-update-card">
+            <div class="card-header"><h2>软件版本与自动更新</h2></div>
+            <div class="card-body form-stack">
+              <div class="update-status-text" id="cfg-update-status">当前版本: v0.2.0</div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cfg-check-update">🔍 立即检查更新</button>
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-cfg-apply-update">⬇️ 查看并更新</button>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-update-enabled" />
+                <span>自动检查 GitHub Release 新版本</span>
+              </label>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>检查间隔（小时）</span>
+                  <input type="number" min="1" max="168" id="cfg-update-interval" placeholder="6" />
+                </label>
+                <label class="field">
+                  <span>可选 GitHub 下载加速前缀（留空直连）</span>
+                  <input type="text" id="cfg-update-proxy" placeholder="例如 https://mirror.example.com/" />
+                </label>
+              </div>
+            </div>
+          </div>
+
           <!-- MCP One-Click Copy Panel -->
           <div class="card">
             <div class="card-header"><h2>MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude / Cursor）</h2></div>
@@ -683,6 +722,52 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Software Update Modal -->
+  <div id="update-modal" class="detail-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+    <div class="detail-modal update-modal-dialog">
+      <div class="detail-modal-header">
+        <div class="detail-modal-head-info">
+          <div class="update-modal-title-row">
+            <h3 class="detail-modal-title" id="update-modal-title">软件更新</h3>
+            <span class="update-modal-badge" id="upd-version-jump">v0.2.0 → v0.2.0</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="upd-modal-close-x" aria-label="关闭">✕</button>
+      </div>
+      <div class="detail-modal-body form-stack">
+        <div id="upd-busy-warning" class="update-warning-box hidden">
+          <div class="update-box-title">⚠️ 检测到当前有进行中的后台任务</div>
+          <div class="update-box-desc" id="upd-busy-warning-text">
+            点击确认更新后，系统会等待当前活动任务平稳完成并保存 SQLite 数据库，再自动重启切换至新版本。
+          </div>
+        </div>
+        <div id="upd-source-hint" class="update-info-box hidden">
+          <div class="update-box-title">ℹ️ 当前为源码运行模式</div>
+          <div class="update-box-desc">
+            仅打包后的单文件 <code>WorkTrace.exe</code> 支持一键自动替换更新。你可以点击下方链接前往 GitHub 手动下载或通过 Git 更新代码。
+          </div>
+        </div>
+        <div class="update-modal-section">
+          <div class="sub-title">更新说明</div>
+          <div id="upd-release-notes" class="md-preview update-modal-notes"></div>
+        </div>
+        <div id="upd-progress-wrap" class="update-progress-wrap hidden">
+          <div class="update-progress-track">
+            <div id="upd-progress-bar" class="update-progress-bar" style="width: 0%"></div>
+          </div>
+          <div id="upd-progress-stage" class="update-progress-stage">准备中...</div>
+        </div>
+      </div>
+      <div class="detail-modal-footer update-modal-footer">
+        <a id="upd-github-link" class="update-github-link" href="https://github.com/leilei3167/worktrace/releases" target="_blank" rel="noopener">前往 GitHub 手动下载</a>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-cancel">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-upd-start">确认并安全更新</button>
+        </div>
+      </div>
     </div>
   </div>
 

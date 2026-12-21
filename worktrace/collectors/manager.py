@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -77,12 +78,17 @@ class CollectorManager:
         data_dir: str | Path | None = None,
         aggregator: WorkAggregator | None = None,
         llm_summarizer: LLMSummarizer | None = None,
+        work_tracker: Any = None,
+        updater: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self.config = config
         self.db = db
         self.privacy = privacy
         self.data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+        self.work_tracker = work_tracker
+        self.updater = updater
+        self._draining: bool = False
         self.aggregator = (
             aggregator
             if aggregator is not None
@@ -119,7 +125,22 @@ class CollectorManager:
         self._last_auto_llm_reason: Optional[str] = None
         self._auto_card_empty_streak: int = 0
         self._last_maintenance_error: Optional[str] = None
+        self._started_monotonic: float = time.monotonic()
+        self._last_update_check_ts: float = 0.0
+        self._update_check_thread: Optional[threading.Thread] = None
         self._init_auto_card_state()
+
+    def attach_updater(self, updater: Any) -> None:
+        with self._lock:
+            self.updater = updater
+
+    def begin_draining(self) -> None:
+        with self._lock:
+            self._draining = True
+
+    def is_draining(self) -> bool:
+        with self._lock:
+            return self._draining
 
     def _init_auto_card_state(self) -> None:
         """Recover persisted watermark, elapsed time, and backoff state across restarts."""
@@ -275,6 +296,8 @@ class CollectorManager:
             self.config = new_cfg
             self.privacy.update_config(new_cfg)
             self.llm_summarizer.update_config(new_cfg)
+            if self.updater is not None and hasattr(self.updater, "update_config"):
+                self.updater.update_config(new_cfg)
             for collector in self.collectors.values():
                 try:
                     if self._started:
@@ -320,12 +343,18 @@ class CollectorManager:
             else:
                 chosen = [name for name in targets if name in self.collectors]
 
+        ctx = (
+            self.work_tracker.track("sync_now")
+            if self.work_tracker is not None
+            else nullcontext()
+        )
         results: dict[str, Any] = {}
-        for name in chosen:
-            results[name] = self.collectors[name].sync_now()
+        with ctx:
+            for name in chosen:
+                results[name] = self.collectors[name].sync_now()
 
-        memory_path = self.aggregator.write_daily_memory()
-        self._last_memory_write_ts = time.monotonic()
+            memory_path = self.aggregator.write_daily_memory()
+            self._last_memory_write_ts = time.monotonic()
 
         return {
             "ok": True,
@@ -445,7 +474,12 @@ class CollectorManager:
             self._last_cleanup_ts = now
 
         # 3. Adaptive Boundary-Aware Auto-Trigger for AI Work Cards
-        if llm_enabled and assist_extraction and not self.privacy.is_paused():
+        if (
+            llm_enabled
+            and assist_extraction
+            and not self.privacy.is_paused()
+            and not self.is_draining()
+        ):
             elapsed_sec = max(0.0, now - last_auto_ts)
             snapshot = self.db.get_activity_signal_snapshot(last_auto_iso)
             idle_sec = _get_idle_seconds_safe()
@@ -475,11 +509,17 @@ class CollectorManager:
                     else None
                 )
                 window_min = max(min_interval_min, int(round(elapsed_sec / 60.0)))
-                res = self.llm_summarizer.extract_activity_summary(
-                    window_minutes=window_min,
-                    screenshot_b64=screenshot_b64,
-                    since_iso=last_auto_iso,
+                extract_ctx = (
+                    self.work_tracker.track("auto_extract")
+                    if self.work_tracker is not None
+                    else nullcontext()
                 )
+                with extract_ctx:
+                    res = self.llm_summarizer.extract_activity_summary(
+                        window_minutes=window_min,
+                        screenshot_b64=screenshot_b64,
+                        since_iso=last_auto_iso,
+                    )
                 if isinstance(res, dict) and res.get("ok") is False:
                     # Failed LLM call: do NOT advance watermark, only bump retry timer.
                     with self._lock:
@@ -501,7 +541,42 @@ class CollectorManager:
                     self.db.set_state(_STATE_KEY_LAST_REASON, decision["reason"])
                     self.db.set_state(_STATE_KEY_EMPTY_STREAK, str(new_streak))
 
+        # 4. Periodic background update check (first after 45s, then every N hours)
+        self._maybe_schedule_update_check(now)
+
         self._last_maintenance_error = None
+
+    def _maybe_schedule_update_check(self, now: float) -> None:
+        if self.is_draining():
+            return
+        with self._lock:
+            updater = self.updater
+            update_cfg = self.config.update
+            if updater is None or not bool(update_cfg.enabled):
+                return
+            interval_sec = max(1, int(update_cfg.check_interval_hours or 6)) * 3600.0
+            if self._update_check_thread is not None and self._update_check_thread.is_alive():
+                return
+            if self._last_update_check_ts == 0.0:
+                if now - self._started_monotonic < 45.0:
+                    return
+            elif now - self._last_update_check_ts < interval_sec:
+                return
+            self._last_update_check_ts = now
+
+            def _worker() -> None:
+                try:
+                    updater.check_for_updates(force=False)
+                except Exception as exc:
+                    logger.debug("Periodic update check failed: %s", exc)
+
+            t = threading.Thread(
+                target=_worker,
+                name="WorkTraceUpdateCheck",
+                daemon=True,
+            )
+            self._update_check_thread = t
+            t.start()
 
     def _maintenance_loop(self) -> None:
         while not self._maint_stop.is_set():

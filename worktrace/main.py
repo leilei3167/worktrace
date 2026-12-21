@@ -255,8 +255,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         cfg = app.state.config
         host = args.host or cfg.server.host or "127.0.0.1"
         port = int(args.port or cfg.server.port or 18765)
+        browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
         if args.open_browser:
-            browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
             _open_browser_delayed(f"http://{browser_host}:{port}/")
         uvicorn_kwargs: dict[str, Any] = {
             "host": host,
@@ -265,17 +265,42 @@ def main(argv: Sequence[str] | None = None) -> None:
         }
         if not (_is_tty(sys.stdout) and _is_tty(sys.stderr)):
             uvicorn_kwargs["log_config"] = None
-        uvicorn.run(app, **uvicorn_kwargs)
+        uv_config = uvicorn.Config(app, **uvicorn_kwargs)
+        server = uvicorn.Server(uv_config)
+        restart_args = ["--headless"]
+        if args.host:
+            restart_args.extend(["--host", str(args.host)])
+        if args.port is not None:
+            restart_args.extend(["--port", str(args.port)])
+        if args.data_dir:
+            restart_args.extend(["--data-dir", str(args.data_dir)])
+        updater = getattr(app.state, "updater", None)
+        if updater is not None:
+            updater.set_shutdown_callback(lambda: setattr(server, "should_exit", True))
+            updater.set_runtime_context(
+                restart_args=restart_args,
+                health_url=f"http://{browser_host}:{port}/api/status",
+            )
+        app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+        server.run()
         return
 
     # Default to --tray when neither --headless nor --mcp-stdio is specified.
     from worktrace.tray import WorkTraceTrayApp
 
+    tray_restart_args = ["--tray"]
+    if args.host:
+        tray_restart_args.extend(["--host", str(args.host)])
+    if args.port is not None:
+        tray_restart_args.extend(["--port", str(args.port)])
+    if args.data_dir:
+        tray_restart_args.extend(["--data-dir", str(args.data_dir)])
     tray_app = WorkTraceTrayApp(
         data_dir=args.data_dir,
         host=args.host,
         port=args.port,
         open_browser_on_start=args.open_browser,
+        restart_args=tray_restart_args,
     )
     tray_app.run()
 

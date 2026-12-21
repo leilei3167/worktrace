@@ -37,6 +37,12 @@
     lastAutoTriggeredAt: null,
     lastWorkCardCount: null,
     autoRefreshTimer: null,
+    updateInfo: null,
+    updateBannerDismissed: false,
+    updateBusy: false,
+    updatePollTimer: null,
+    updateReconnecting: false,
+    updateChecking: false,
   };
 
   function todayStr() {
@@ -311,7 +317,8 @@
   function isAnyModalOpen() {
     const detailOpen = Boolean($("#detail-modal-overlay") && !$("#detail-modal-overlay").classList.contains("hidden"));
     const manualOpen = Boolean($("#manual-card-modal") && !$("#manual-card-modal").classList.contains("hidden"));
-    return detailOpen || manualOpen;
+    const updateOpen = Boolean($("#update-modal") && !$("#update-modal").classList.contains("hidden"));
+    return detailOpen || manualOpen || updateOpen;
   }
 
   async function pollStatusOnce() {
@@ -383,6 +390,414 @@
       state.lastAutoTriggeredAt = status.llm_auto_trigger.last_triggered_at;
     }
     updateLlmTriggerUI(status);
+    updateVersionUI(status);
+  }
+
+  // Software Update UX
+  function formatVersion(ver) {
+    const s = String(ver || "").trim();
+    if (!s) return "";
+    return s.startsWith("v") ? s : `v${s}`;
+  }
+
+  function clearUpdatePollTimer() {
+    if (state.updatePollTimer) {
+      clearTimeout(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  function updateVersionUI(status) {
+    const upd = status?.update && typeof status.update === "object" ? status.update : null;
+    if (upd) {
+      state.updateInfo = { ...(state.updateInfo || {}), ...upd };
+    }
+    const info = state.updateInfo || {};
+    const curVer = status?.version || info.current_version || "0.2.0";
+    const latestVer = info.latest_version || "";
+    const hasUpdate = Boolean(info.has_update);
+
+    const verEl = $("#sidebar-version");
+    if (verEl) {
+      verEl.textContent = formatVersion(curVer);
+    }
+
+    const cfgStatusEl = $("#cfg-update-status");
+    if (cfgStatusEl) {
+      if (hasUpdate && latestVer) {
+        cfgStatusEl.textContent = `当前版本 ${formatVersion(curVer)} · 发现新版本 ${formatVersion(latestVer)}`;
+        cfgStatusEl.classList.add("has-update");
+      } else if (info.state === "checking") {
+        cfgStatusEl.textContent = `当前版本 ${formatVersion(curVer)} · 正在检查更新...`;
+        cfgStatusEl.classList.remove("has-update");
+      } else if (info.state === "error" && info.last_error) {
+        cfgStatusEl.textContent = `当前版本 ${formatVersion(curVer)} · 检查失败: ${info.last_error}`;
+        cfgStatusEl.classList.remove("has-update");
+      } else {
+        const checkedHint = info.last_checked_at
+          ? `（上次检查: ${String(info.last_checked_at).replace("T", " ").slice(0, 19)}）`
+          : "";
+        cfgStatusEl.textContent = `当前已是最新版本 ${formatVersion(curVer)}${checkedHint}`;
+        cfgStatusEl.classList.remove("has-update");
+      }
+    }
+
+    const applyBtn = $("#btn-cfg-apply-update");
+    if (applyBtn) {
+      applyBtn.classList.toggle("hidden", !hasUpdate);
+    }
+
+    const banner = $("#update-banner");
+    const bannerText = $("#update-banner-text");
+    if (banner) {
+      const showBanner = Boolean(hasUpdate && !state.updateBannerDismissed);
+      banner.classList.toggle("hidden", !showBanner);
+      if (bannerText && latestVer) {
+        bannerText.textContent = `🎉 发现新版本 ${formatVersion(latestVer)}（当前 ${formatVersion(curVer)}）`;
+      }
+    }
+  }
+
+  function setUpdateProgressUI(visible, pct, stageText, opts = {}) {
+    const wrap = $("#upd-progress-wrap");
+    const bar = $("#upd-progress-bar");
+    const stage = $("#upd-progress-stage");
+    if (!wrap || !bar || !stage) return;
+
+    wrap.classList.toggle("hidden", !visible);
+    if (!visible) return;
+
+    const indeterminate = Boolean(opts.indeterminate);
+    const isError = Boolean(opts.isError);
+    bar.classList.toggle("is-indeterminate", indeterminate);
+    bar.classList.toggle("is-error", isError);
+    if (indeterminate) {
+      bar.style.width = "100%";
+    } else {
+      const clamped = Math.max(0, Math.min(100, Number(pct ?? 0)));
+      bar.style.width = `${clamped}%`;
+    }
+    if (stageText !== undefined) {
+      stage.textContent = String(stageText);
+    }
+  }
+
+  function applyUpdateModalButtons() {
+    const closeX = $("#upd-modal-close-x");
+    const cancelBtn = $("#btn-upd-cancel");
+    const startBtn = $("#btn-upd-start");
+    const info = state.updateInfo || {};
+    const canSelfUpdate = info.can_self_update !== false;
+
+    const locked = Boolean(state.updateReconnecting);
+    if (closeX) closeX.disabled = locked;
+    if (cancelBtn) cancelBtn.disabled = locked;
+
+    if (startBtn) {
+      if (state.updateReconnecting) {
+        startBtn.disabled = true;
+        startBtn.textContent = "正在重启更新...";
+      } else if (state.updateBusy) {
+        startBtn.disabled = true;
+        startBtn.textContent = "更新处理中...";
+      } else if (!canSelfUpdate) {
+        startBtn.disabled = true;
+        startBtn.textContent = "源码模式不支持一键更新";
+      } else if (info.state === "ready_to_install") {
+        startBtn.disabled = false;
+        startBtn.textContent = "立即重启并完成更新";
+      } else if (info.state === "error") {
+        startBtn.disabled = false;
+        startBtn.textContent = "重试安全更新";
+      } else {
+        startBtn.disabled = false;
+        startBtn.textContent = "确认并安全更新";
+      }
+    }
+  }
+
+  function renderUpdateModalFromInfo(info) {
+    if (!info || typeof info !== "object") return;
+    state.updateInfo = { ...(state.updateInfo || {}), ...info };
+    const curVer = formatVersion(info.current_version || "0.2.0");
+    const latestVer = formatVersion(info.latest_version || info.current_version || "0.2.0");
+
+    const jumpEl = $("#upd-version-jump");
+    if (jumpEl) {
+      jumpEl.textContent = `${curVer} → ${latestVer}`;
+    }
+
+    const busyTasks = Array.isArray(info.busy_tasks) ? info.busy_tasks : [];
+    const busyBox = $("#upd-busy-warning");
+    const busyText = $("#upd-busy-warning-text");
+    if (busyBox) {
+      busyBox.classList.toggle("hidden", busyTasks.length === 0);
+      if (busyText && busyTasks.length > 0) {
+        const names = busyTasks
+          .map((t) => (typeof t === "string" ? t : t?.name || t?.label || "后台任务"))
+          .join("、");
+        busyText.textContent = `当前正在执行：${names}。点击确认更新后，系统会等待任务平稳完成并保存 SQLite 数据库，再自动重启切换至 ${latestVer}。`;
+      }
+    }
+
+    const canSelfUpdate = Boolean(info.can_self_update);
+    const sourceHint = $("#upd-source-hint");
+    if (sourceHint) {
+      sourceHint.classList.toggle("hidden", canSelfUpdate);
+    }
+
+    const notesEl = $("#upd-release-notes");
+    if (notesEl) {
+      const notes = String(info.release_notes || "").trim();
+      notesEl.innerHTML = notes
+        ? renderMarkdown(notes)
+        : '<div class="empty-state">暂无发布说明</div>';
+    }
+
+    const ghLink = $("#upd-github-link");
+    if (ghLink) {
+      const url = String(info.release_url || "").trim();
+      if (url && /^https?:\/\//i.test(url)) {
+        ghLink.href = url;
+      } else {
+        ghLink.href = "https://github.com/leilei3167/worktrace/releases";
+      }
+    }
+
+    const st = String(info.state || "idle");
+    const pct = Number(info.progress_pct ?? 0);
+    if (st === "downloading") {
+      setUpdateProgressUI(true, pct, `正在下载更新包... ${Math.round(pct)}%`);
+    } else if (st === "verifying") {
+      setUpdateProgressUI(true, 100, "正在校验 SHA256 并解压更新包...", { indeterminate: true });
+    } else if (st === "ready_to_install") {
+      setUpdateProgressUI(true, 100, "更新包已就绪，正在准备安全替换...");
+    } else if (st === "quiescing" || st === "applying") {
+      setUpdateProgressUI(
+        true,
+        100,
+        `正在等待后台任务完成、保存数据库并重启至 ${latestVer}...`,
+        { indeterminate: true }
+      );
+    } else if (st === "error") {
+      setUpdateProgressUI(
+        true,
+        pct,
+        `更新失败：${info.last_error || "未知错误"}`,
+        { isError: true }
+      );
+    } else {
+      setUpdateProgressUI(false, 0, "");
+    }
+
+    applyUpdateModalButtons();
+  }
+
+  async function checkForUpdates(manual = true) {
+    if (state.updateChecking) return;
+    state.updateChecking = true;
+    const miniBtn = $("#btn-check-update-mini");
+    const cfgBtn = $("#btn-cfg-check-update");
+    const miniOrig = miniBtn ? miniBtn.textContent : "";
+    const cfgOrig = cfgBtn ? cfgBtn.textContent : "";
+    if (miniBtn) {
+      miniBtn.disabled = true;
+      miniBtn.textContent = "检查中...";
+    }
+    if (cfgBtn) {
+      cfgBtn.disabled = true;
+      cfgBtn.textContent = "⏳ 检查中...";
+    }
+    try {
+      const info = await api("/api/update/check", { method: "POST", body: "{}" });
+      state.updateInfo = info;
+      if (info?.has_update) {
+        state.updateBannerDismissed = false;
+      }
+      updateVersionUI({ version: info?.current_version, update: info });
+      if (manual) {
+        if (info?.state === "error" && info?.last_error) {
+          toast(`检查更新失败: ${info.last_error}`, "error");
+        } else if (info?.has_update) {
+          toast(`发现新版本 ${formatVersion(info.latest_version)}`, "info");
+        } else {
+          toast(`当前已是最新版本 ${formatVersion(info?.current_version || "0.2.0")}`, "success");
+        }
+      }
+    } catch (err) {
+      if (manual) {
+        toast(`检查更新失败: ${err.message}`, "error");
+      }
+    } finally {
+      state.updateChecking = false;
+      if (miniBtn) {
+        miniBtn.disabled = false;
+        miniBtn.textContent = miniOrig;
+      }
+      if (cfgBtn) {
+        cfgBtn.disabled = false;
+        cfgBtn.textContent = cfgOrig;
+      }
+    }
+  }
+
+  async function openUpdateModal() {
+    const modal = $("#update-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    try {
+      const info = await api("/api/update/status");
+      renderUpdateModalFromInfo(info);
+      updateVersionUI({ version: info?.current_version, update: info });
+    } catch (err) {
+      toast(`获取更新信息失败: ${err.message}`, "error");
+      renderUpdateModalFromInfo(state.updateInfo || {});
+    }
+  }
+
+  function closeUpdateModal() {
+    if (state.updateReconnecting) return;
+    clearUpdatePollTimer();
+    $("#update-modal")?.classList.add("hidden");
+  }
+
+  async function waitForServerRestart(targetVersion) {
+    state.updateReconnecting = true;
+    state.updateBusy = true;
+    const labelVer = formatVersion(targetVersion || state.updateInfo?.latest_version || "");
+    setUpdateProgressUI(
+      true,
+      100,
+      `正在等待后台任务完成、保存数据库并重启至 ${labelVer}...`,
+      { indeterminate: true }
+    );
+    applyUpdateModalButtons();
+
+    const targetNorm = String(targetVersion || "").replace(/^v/i, "");
+    const startedAt = Date.now();
+    const maxWaitMs = 60000;
+    let sawDisconnect = false;
+
+    while (Date.now() - startedAt < maxWaitMs) {
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          const curNorm = String(data?.version || "").replace(/^v/i, "");
+          if (sawDisconnect || (targetNorm && curNorm === targetNorm)) {
+            state.updateReconnecting = false;
+            state.updateBusy = false;
+            toast(`✅ 已成功更新至 ${formatVersion(targetVersion || data?.version)}`, "success");
+            setTimeout(() => window.location.reload(), 600);
+            return;
+          }
+        } else {
+          sawDisconnect = true;
+        }
+      } catch {
+        sawDisconnect = true;
+      }
+    }
+
+    state.updateReconnecting = false;
+    state.updateBusy = false;
+    setUpdateProgressUI(
+      true,
+      100,
+      "等待重启超时，请稍后手动刷新页面确认版本状态。",
+      { isError: true }
+    );
+    applyUpdateModalButtons();
+    toast("等待服务重启超时，请稍后手动刷新页面", "error");
+  }
+
+  async function startSafeUpdate() {
+    if (state.updateBusy || state.updateReconnecting) return;
+    let info = state.updateInfo || {};
+    if (info.can_self_update === false) return;
+
+    clearUpdatePollTimer();
+    state.updateBusy = true;
+    applyUpdateModalButtons();
+
+    try {
+      // Refresh latest state once before acting
+      try {
+        info = await api("/api/update/status");
+        renderUpdateModalFromInfo(info);
+      } catch {
+        // continue with cached info
+      }
+
+      if (info.can_self_update === false) {
+        state.updateBusy = false;
+        applyUpdateModalButtons();
+        return;
+      }
+
+      // Step 1: Download + verify + extract if not yet ready_to_install
+      if (info.state !== "ready_to_install" && info.state !== "quiescing" && info.state !== "applying") {
+        setUpdateProgressUI(true, 0, "正在启动下载任务...");
+        const dlRes = await api("/api/update/download", { method: "POST", body: "{}" });
+        if (dlRes && dlRes.ok === false) {
+          throw new Error(dlRes.error || dlRes.last_error || "启动下载失败");
+        }
+
+        // Poll download progress every 500ms
+        while (true) {
+          await new Promise((r) => {
+            state.updatePollTimer = setTimeout(r, 500);
+          });
+          state.updatePollTimer = null;
+
+          const stInfo = await api("/api/update/status");
+          renderUpdateModalFromInfo(stInfo);
+          info = stInfo;
+
+          if (stInfo.state === "ready_to_install") {
+            break;
+          }
+          if (stInfo.state === "quiescing" || stInfo.state === "applying") {
+            break;
+          }
+          if (stInfo.state === "error") {
+            throw new Error(stInfo.last_error || "下载或校验更新包失败");
+          }
+          if (stInfo.state === "idle" || stInfo.state === "up_to_date") {
+            throw new Error("更新状态异常重置，请重试");
+          }
+        }
+      }
+
+      // Step 2: Apply update (graceful shutdown + atomic swap)
+      let targetVersion = info.latest_version || state.updateInfo?.latest_version || "";
+      if (info.state === "ready_to_install") {
+        setUpdateProgressUI(
+          true,
+          100,
+          `正在等待后台任务完成、保存数据库并重启至 ${formatVersion(targetVersion)}...`,
+          { indeterminate: true }
+        );
+        const applyRes = await api("/api/update/apply", { method: "POST", body: "{}" });
+        if (applyRes && applyRes.ok === false) {
+          throw new Error(applyRes.error || "应用更新失败");
+        }
+        targetVersion = applyRes?.target_version || targetVersion;
+      }
+
+      // Step 3: Poll /api/status waiting for graceful restart
+      await waitForServerRestart(targetVersion);
+    } catch (err) {
+      clearUpdatePollTimer();
+      state.updateBusy = false;
+      state.updateReconnecting = false;
+      const msg = err?.message || "更新失败";
+      state.updateInfo = { ...(state.updateInfo || {}), state: "error", last_error: msg };
+      setUpdateProgressUI(true, Number(state.updateInfo?.progress_pct ?? 0), `更新失败：${msg}`, { isError: true });
+      applyUpdateModalButtons();
+      toast(`更新失败: ${msg}`, "error");
+    }
   }
 
   // Detail Modal
@@ -1543,6 +1958,17 @@
       $("#cfg-llm-min-interval").value = Math.max(10, Number(llm.min_trigger_interval_min ?? 10));
     }
     $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
+
+    const upd = cfg.update || {};
+    if ($("#cfg-update-enabled")) {
+      $("#cfg-update-enabled").checked = upd.enabled !== false;
+    }
+    if ($("#cfg-update-interval")) {
+      $("#cfg-update-interval").value = upd.check_interval_hours ?? 6;
+    }
+    if ($("#cfg-update-proxy")) {
+      $("#cfg-update-proxy").value = upd.download_proxy_prefix || "";
+    }
   }
 
   function collectConfigFromForm() {
@@ -1627,6 +2053,20 @@
       cfg.llm.min_trigger_interval_min = Math.max(10, Math.min(240, Number($("#cfg-llm-min-interval").value || 10)));
     }
     cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
+
+    cfg.update = cfg.update || {};
+    if ($("#cfg-update-enabled")) {
+      cfg.update.enabled = $("#cfg-update-enabled").checked;
+    }
+    if ($("#cfg-update-interval")) {
+      cfg.update.check_interval_hours = Math.max(
+        1,
+        Math.min(168, Number($("#cfg-update-interval").value || 6))
+      );
+    }
+    if ($("#cfg-update-proxy")) {
+      cfg.update.download_proxy_prefix = $("#cfg-update-proxy").value.trim();
+    }
     return cfg;
   }
 
@@ -1980,13 +2420,33 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!$("#manual-card-modal")?.classList.contains("hidden")) {
+        if (!$("#update-modal")?.classList.contains("hidden")) {
+          if (!state.updateReconnecting) closeUpdateModal();
+        } else if (!$("#manual-card-modal")?.classList.contains("hidden")) {
           closeManualCardModal();
         } else if (!$("#detail-modal-overlay").classList.contains("hidden")) {
           closeDetailModal();
         }
       }
     });
+
+    // Software Update UX
+    $("#btn-check-update-mini")?.addEventListener("click", () => checkForUpdates(true));
+    $("#btn-update-banner-open")?.addEventListener("click", openUpdateModal);
+    $("#btn-update-banner-dismiss")?.addEventListener("click", () => {
+      state.updateBannerDismissed = true;
+      $("#update-banner")?.classList.add("hidden");
+    });
+    $("#btn-cfg-check-update")?.addEventListener("click", () => checkForUpdates(true));
+    $("#btn-cfg-apply-update")?.addEventListener("click", openUpdateModal);
+    $("#upd-modal-close-x")?.addEventListener("click", closeUpdateModal);
+    $("#btn-upd-cancel")?.addEventListener("click", closeUpdateModal);
+    $("#update-modal")?.addEventListener("click", (e) => {
+      if (e.target === $("#update-modal") && !state.updateReconnecting) {
+        closeUpdateModal();
+      }
+    });
+    $("#btn-upd-start")?.addEventListener("click", startSafeUpdate);
 
     // AI & IM
     $("#btn-ai-search").addEventListener("click", loadAISessions);

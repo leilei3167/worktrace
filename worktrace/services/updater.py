@@ -1,0 +1,1018 @@
+"""Production-grade GitHub Releases auto-updater with graceful shutdown and rollback."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import zipfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+
+import httpx
+
+from worktrace.config import AppConfig
+
+logger = logging.getLogger("worktrace.services.updater")
+
+_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_TAG_LOCATION_RE = re.compile(r"/releases/tag/([^/?#]+)")
+_SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[*]?(.+?)\s*$")
+_SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _ps_quote(value: str) -> str:
+    """Escape a string as a PowerShell single-quoted literal."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+class ActiveWorkTracker:
+    """Thread-safe tracker for in-flight long-running tasks (LLM, sync, extraction)."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._counts: dict[str, int] = {}
+        self._total: int = 0
+
+    @contextmanager
+    def track(self, label: str) -> Iterator[None]:
+        key = str(label or "task")
+        with self._cond:
+            self._counts[key] = self._counts.get(key, 0) + 1
+            self._total += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                cur = self._counts.get(key, 0) - 1
+                if cur <= 0:
+                    self._counts.pop(key, None)
+                else:
+                    self._counts[key] = cur
+                self._total = max(0, self._total - 1)
+                if self._total == 0:
+                    self._cond.notify_all()
+
+    def busy_tasks(self) -> list[str]:
+        with self._cond:
+            return sorted(label for label, count in self._counts.items() if count > 0)
+
+    def is_busy(self) -> bool:
+        with self._cond:
+            return self._total > 0
+
+    def wait_idle(self, timeout: float = 20.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while self._total > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+
+def parse_semver(version_str: str) -> tuple[int, int, int] | None:
+    """Parse ``vX.Y.Z`` / ``X.Y.Z`` (ignoring pre-release/build suffix) into a 3-tuple."""
+    raw = (version_str or "").strip()
+    if not raw:
+        return None
+    m = _SEMVER_RE.match(raw)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    """Return True if ``candidate`` has a strictly higher base SemVer than ``current``."""
+    cand_tuple = parse_semver(candidate)
+    curr_tuple = parse_semver(current)
+    if cand_tuple is None or curr_tuple is None:
+        return False
+    return cand_tuple > curr_tuple
+
+
+def parse_sha256sums(text: str, filename: str) -> Optional[str]:
+    """Extract the expected lowercase SHA-256 hex digest for ``filename`` from SHA256SUMS.txt."""
+    target_name = (filename or "").strip()
+    if not text or not target_name:
+        return None
+    target_lower = target_name.lower()
+    target_base = Path(target_name).name.lower()
+
+    for line in text.splitlines():
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        entry = m.group(2).strip().replace("\\", "/")
+        entry_lower = entry.lower()
+        entry_base = Path(entry).name.lower()
+        if entry_lower == target_lower or entry_base == target_base:
+            return digest
+    return None
+
+
+def safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
+    """Safely extract ``zip_path`` into ``dest_dir`` with strict Zip-Slip protection.
+
+    Returns the directory containing ``WorkTrace.exe`` (supports flat archive or a
+    single top-level folder such as ``WorkTrace/``).
+    """
+    src = Path(zip_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Zip file not found: {src}")
+
+    dest_root = Path(dest_dir).resolve()
+    if dest_root.exists():
+        shutil.rmtree(dest_root, ignore_errors=True)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(src, "r") as zf:
+        for info in zf.infolist():
+            member_name = info.filename.replace("\\", "/")
+            if not member_name or member_name.startswith("/"):
+                raise ValueError(f"Unsafe zip member path (absolute): {info.filename!r}")
+            # Reject Windows drive letters like C:...
+            if len(member_name) >= 2 and member_name[1] == ":":
+                raise ValueError(f"Unsafe zip member path (drive): {info.filename!r}")
+
+            resolved = (dest_root / member_name).resolve()
+            if not resolved.is_relative_to(dest_root):
+                raise ValueError(f"Zip-Slip path traversal detected: {info.filename!r}")
+
+            if info.is_dir():
+                resolved.mkdir(parents=True, exist_ok=True)
+            else:
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_fh, open(resolved, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+
+    direct_exe = dest_root / "WorkTrace.exe"
+    if direct_exe.is_file():
+        return dest_root
+
+    # Single top-level folder (e.g. WorkTrace/WorkTrace.exe)
+    top_entries = [p for p in dest_root.iterdir()]
+    if len(top_entries) == 1 and top_entries[0].is_dir():
+        nested_exe = top_entries[0] / "WorkTrace.exe"
+        if nested_exe.is_file():
+            return top_entries[0]
+
+    # Fallback: reject if exe not found at root or single top-level directory
+    raise ValueError("Extracted archive does not contain WorkTrace.exe")
+
+
+def build_updater_script(
+    old_pid: int,
+    install_dir: str | Path,
+    staging_dir: str | Path,
+    staging_root: str | Path,
+    exe_name: str,
+    restart_args: list[str] | None,
+    health_url: str,
+    log_path: str | Path,
+) -> str:
+    """Generate a self-contained PowerShell 5.1 atomic swap + rollback script."""
+    install_dir_str = str(install_dir)
+    staging_dir_str = str(staging_dir)
+    staging_root_str = str(staging_root)
+    log_path_str = str(log_path)
+    args_items = ", ".join(_ps_quote(a) for a in (restart_args or []))
+    restart_args_literal = f"@({args_items})"
+
+    return f"""$ErrorActionPreference = 'Stop'
+
+$OldPid = {int(old_pid)}
+$InstallDir = {_ps_quote(install_dir_str)}
+$StagingDir = {_ps_quote(staging_dir_str)}
+$StagingRoot = {_ps_quote(staging_root_str)}
+$ExeName = {_ps_quote(exe_name)}
+$RestartArgs = {restart_args_literal}
+$HealthUrl = {_ps_quote(health_url)}
+$LogPath = {_ps_quote(log_path_str)}
+
+$BackupDir = "$InstallDir.bak"
+$FailedDir = "$InstallDir.failed"
+$TargetExe = Join-Path $InstallDir $ExeName
+$ProcessBaseName = [System.IO.Path]::GetFileNameWithoutExtension($ExeName)
+
+function Write-Log {{
+    param([string]$Message)
+    $ts = [DateTime]::UtcNow.ToString('o')
+    $line = "[$ts] $Message"
+    try {{
+        $logParent = Split-Path -Parent $LogPath
+        if ($logParent -and -not (Test-Path -LiteralPath $logParent)) {{
+            New-Item -ItemType Directory -Path $logParent -Force | Out-Null
+        }}
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    }} catch {{
+    }}
+}}
+
+function Get-InstallProcesses {{
+    $normInstall = $InstallDir.TrimEnd('\\').ToLowerInvariant()
+    $matches = @()
+    try {{
+        $procs = Get-Process -Name $ProcessBaseName -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {{
+            if ($p.Id -eq $PID) {{ continue }}
+            try {{
+                $pPath = $p.Path
+                if ($pPath -and $pPath.ToLowerInvariant().StartsWith($normInstall)) {{
+                    $matches += $p
+                }}
+            }} catch {{
+            }}
+        }}
+    }} catch {{
+    }}
+    return $matches
+}}
+
+function Stop-InstallProcesses {{
+    $procs = Get-InstallProcesses
+    foreach ($p in $procs) {{
+        try {{
+            Write-Log "Force stopping lingering process PID=$($p.Id)"
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }} catch {{
+        }}
+    }}
+}}
+
+function Start-AppExe {{
+    if (-not (Test-Path -LiteralPath $TargetExe)) {{
+        Write-Log "ERROR: Target executable missing at $TargetExe"
+        return $null
+    }}
+    if ($RestartArgs.Count -gt 0) {{
+        return Start-Process -FilePath $TargetExe -ArgumentList $RestartArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
+    }} else {{
+        return Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
+    }}
+}}
+
+Write-Log "UPDATE_START old_pid=$OldPid install_dir=$InstallDir staging_dir=$StagingDir"
+
+# 1. Wait up to 30s for old PID and lingering processes from InstallDir to exit.
+$waitDeadline = (Get-Date).AddSeconds(30)
+$forceDeadline = (Get-Date).AddSeconds(25)
+while ((Get-Date) -lt $waitDeadline) {{
+    $oldAlive = $false
+    try {{
+        $oldProc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+        if ($oldProc) {{ $oldAlive = $true }}
+    }} catch {{
+    }}
+    $lingering = Get-InstallProcesses
+    if (-not $oldAlive -and $lingering.Count -eq 0) {{
+        break
+    }}
+    if ((Get-Date) -ge $forceDeadline) {{
+        if ($oldAlive) {{
+            try {{
+                Write-Log "Force stopping old PID=$OldPid"
+                Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue
+            }} catch {{
+            }}
+        }}
+        Stop-InstallProcesses
+    }}
+    Start-Sleep -Milliseconds 300
+}}
+Start-Sleep -Milliseconds 800
+
+# 2. Atomic swap with retry loop for transient AV / Explorer locks.
+$swapped = $false
+try {{
+    if (Test-Path -LiteralPath $BackupDir) {{
+        Write-Log "Removing stale backup dir $BackupDir"
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force
+    }}
+
+    $renameOk = $false
+    for ($attempt = 1; $attempt -le 10; $attempt++) {{
+        try {{
+            Rename-Item -LiteralPath $InstallDir -NewName (Split-Path -Leaf $BackupDir) -ErrorAction Stop
+            $renameOk = $true
+            break
+        }} catch {{
+            Write-Log "Rename attempt $attempt failed: $($_.Exception.Message)"
+            Start-Sleep -Milliseconds 500
+        }}
+    }}
+    if (-not $renameOk) {{
+        throw "Failed to rename InstallDir to BackupDir after 10 attempts."
+    }}
+    $swapped = $true
+
+    try {{
+        Move-Item -LiteralPath $StagingDir -Destination $InstallDir -ErrorAction Stop
+    }} catch {{
+        Write-Log "Move-Item failed ($($_.Exception.Message)); falling back to Copy-Item"
+        Copy-Item -LiteralPath $StagingDir -Destination $InstallDir -Recurse -Force -ErrorAction Stop
+    }}
+}} catch {{
+    Write-Log "UPDATE_SWAP_FAILED: $($_.Exception.Message)"
+    if ($swapped) {{
+        try {{
+            if (Test-Path -LiteralPath $InstallDir) {{
+                Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+            }}
+            if (Test-Path -LiteralPath $BackupDir) {{
+                Rename-Item -LiteralPath $BackupDir -NewName (Split-Path -Leaf $InstallDir) -ErrorAction Stop
+            }}
+        }} catch {{
+            Write-Log "ERROR restoring backup after swap failure: $($_.Exception.Message)"
+        }}
+    }}
+    Start-AppExe | Out-Null
+    Write-Log "UPDATE_ROLLED_BACK"
+    exit 1
+}}
+
+# 3. Launch new executable with preserved restart arguments.
+Write-Log "Launching updated executable $TargetExe"
+try {{
+    Start-AppExe | Out-Null
+}} catch {{
+    Write-Log "Failed to launch updated exe: $($_.Exception.Message)"
+}}
+
+# 4. Health check loop (up to 20s).
+$healthy = $false
+if ($HealthUrl) {{
+    $healthDeadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $healthDeadline) {{
+        try {{
+            $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
+            if ($resp.StatusCode -eq 200) {{
+                $healthy = $true
+                break
+            }}
+        }} catch {{
+        }}
+        Start-Sleep -Milliseconds 500
+    }}
+}} else {{
+    Start-Sleep -Seconds 2
+    $healthy = $true
+}}
+
+if ($healthy) {{
+    Write-Log "Health check passed."
+    try {{
+        if (Test-Path -LiteralPath $BackupDir) {{
+            Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }} catch {{
+    }}
+    try {{
+        if (Test-Path -LiteralPath $StagingRoot) {{
+            Remove-Item -LiteralPath $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }} catch {{
+    }}
+    Write-Log "UPDATE_SUCCESS"
+    exit 0
+}} else {{
+    Write-Log "Health check FAILED after 20s; initiating rollback."
+    Stop-InstallProcesses
+    Start-Sleep -Milliseconds 500
+    try {{
+        if (Test-Path -LiteralPath $FailedDir) {{
+            Remove-Item -LiteralPath $FailedDir -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+        if (Test-Path -LiteralPath $InstallDir) {{
+            Rename-Item -LiteralPath $InstallDir -NewName (Split-Path -Leaf $FailedDir) -ErrorAction Stop
+        }}
+        if (Test-Path -LiteralPath $BackupDir) {{
+            Rename-Item -LiteralPath $BackupDir -NewName (Split-Path -Leaf $InstallDir) -ErrorAction Stop
+        }}
+    }} catch {{
+        Write-Log "ERROR during rollback: $($_.Exception.Message)"
+    }}
+    Start-AppExe | Out-Null
+    Write-Log "UPDATE_ROLLED_BACK"
+    exit 2
+}}
+"""
+
+
+class UpdateService:
+    """Manages checking, downloading, verifying, staging, and applying GitHub Releases updates."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        current_version: str,
+        data_dir: Path | str,
+        work_tracker: ActiveWorkTracker,
+        manager: Any = None,
+        db: Any = None,
+        shutdown_callback: Optional[Callable[[], None]] = None,
+        restart_args: Optional[list[str]] = None,
+        health_url: str = "",
+        on_update_found: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._apply_lock = threading.Lock()
+        self.config = config
+        self.current_version = current_version
+        self.data_dir = Path(data_dir)
+        self.work_tracker = work_tracker
+        self.manager = manager
+        self.db = db
+        self._shutdown_callback = shutdown_callback
+        self._restart_args: list[str] = list(restart_args) if restart_args else []
+        self._health_url: str = health_url
+        self._on_update_found = on_update_found
+
+        self._state: str = "idle"
+        self._latest_version: str = ""
+        self._target_version: str = ""
+        self._release_url: str = ""
+        self._release_notes: str = ""
+        self._published_at: str = ""
+        self._asset_name: str = ""
+        self._asset_url: str = ""
+        self._checksum_url: str = ""
+        self._downloaded_bytes: int = 0
+        self._total_bytes: int = 0
+        self._progress_pct: float = 0.0
+        self._staged_app_dir: str = ""
+        self._staging_root: str = ""
+        self._last_checked_at: str = ""
+        self._last_error: str = ""
+        self._download_thread: Optional[threading.Thread] = None
+        self._notified_tags: set[str] = set()
+        self._apply_started: bool = False
+
+    @property
+    def can_self_update(self) -> bool:
+        return bool(getattr(sys, "frozen", False) and sys.platform == "win32")
+
+    @property
+    def install_dir(self) -> Optional[Path]:
+        if not getattr(sys, "frozen", False):
+            return None
+        return Path(sys.executable).resolve().parent
+
+    def update_config(self, cfg: AppConfig) -> None:
+        with self._lock:
+            self.config = cfg
+
+    def set_shutdown_callback(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            self._shutdown_callback = cb
+
+    def set_runtime_context(
+        self,
+        *,
+        restart_args: Optional[list[str]] = None,
+        health_url: Optional[str] = None,
+        on_update_found: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> None:
+        with self._lock:
+            if restart_args is not None:
+                self._restart_args = list(restart_args)
+            if health_url is not None:
+                self._health_url = health_url
+            if on_update_found is not None:
+                self._on_update_found = on_update_found
+
+    def brief_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self._state,
+                "current_version": self.current_version,
+                "latest_version": self._latest_version,
+                "has_update": self._state
+                in ("update_available", "downloading", "verifying", "ready_to_install", "quiescing", "applying"),
+                "can_self_update": self.can_self_update,
+                "progress_pct": round(self._progress_pct, 1),
+            }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self._state,
+                "enabled": bool(self.config.update.enabled),
+                "repo": self.config.update.repo,
+                "current_version": self.current_version,
+                "latest_version": self._latest_version,
+                "target_version": self._target_version,
+                "has_update": self._state
+                in ("update_available", "downloading", "verifying", "ready_to_install", "quiescing", "applying"),
+                "can_self_update": self.can_self_update,
+                "install_dir": str(self.install_dir) if self.install_dir else None,
+                "release_url": self._release_url,
+                "release_notes": self._release_notes,
+                "published_at": self._published_at,
+                "asset_name": self._asset_name,
+                "asset_url": self._asset_url,
+                "checksum_url": self._checksum_url,
+                "downloaded_bytes": self._downloaded_bytes,
+                "total_bytes": self._total_bytes,
+                "progress_pct": round(self._progress_pct, 1),
+                "staged_app_dir": self._staged_app_dir,
+                "last_checked_at": self._last_checked_at,
+                "last_error": self._last_error,
+                "busy_tasks": self.work_tracker.busy_tasks(),
+            }
+
+    def _apply_proxy_prefix(self, url: str) -> str:
+        prefix = (self.config.update.download_proxy_prefix or "").strip()
+        if not prefix or not url:
+            return url
+        normalized_prefix = prefix.rstrip("/")
+        if url.startswith(normalized_prefix + "/") or url == normalized_prefix:
+            return url
+        return f"{normalized_prefix}/{url}"
+
+    def _extract_tag_from_location(self, location: str) -> Optional[str]:
+        if not location:
+            return None
+        m = _TAG_LOCATION_RE.search(location)
+        if not m:
+            return None
+        return urllib.parse.unquote(m.group(1)).strip() or None
+
+    def _deterministic_assets(self, repo: str, tag: str) -> tuple[str, str, str, str]:
+        asset_name = f"WorkTrace-{tag}-windows-x64.zip"
+        asset_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+        checksum_url = f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt"
+        release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+        return asset_name, asset_url, checksum_url, release_url
+
+    def check_for_updates(self, force: bool = False) -> dict[str, Any]:
+        """Check GitHub Releases using a zero-rate-limit 302 redirect probe first."""
+        with self._lock:
+            enabled = bool(self.config.update.enabled)
+            repo = (self.config.update.repo or "leilei3167/worktrace").strip().strip("/")
+            cur_state = self._state
+            if not enabled and not force:
+                return self.status()
+            if cur_state in ("downloading", "verifying", "quiescing", "applying"):
+                return self.status()
+            self._state = "checking"
+            self._last_error = ""
+
+        latest_redirect_url = f"https://github.com/{repo}/releases/latest"
+        headers = {
+            "User-Agent": f"WorkTrace/{self.current_version}",
+            "Accept": "application/vnd.github+json",
+        }
+        redirect_tag: Optional[str] = None
+        notify_payload: Optional[dict[str, Any]] = None
+
+        try:
+            with httpx.Client(
+                timeout=15.0, follow_redirects=False, trust_env=True, headers=headers
+            ) as client:
+                try:
+                    resp = client.head(latest_redirect_url)
+                    if resp.status_code in (403, 405, 501) or (
+                        resp.status_code in (301, 302, 303, 307, 308)
+                        and not resp.headers.get("location")
+                    ):
+                        resp = client.get(latest_redirect_url)
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        redirect_tag = self._extract_tag_from_location(
+                            resp.headers.get("location", "")
+                        )
+                except httpx.HTTPError as exc:
+                    logger.debug("Redirect probe failed: %s", exc)
+
+                checked_at = _now_iso()
+
+                # Zero-rate-limit fast path: up-to-date skips api.github.com completely.
+                if redirect_tag and not is_newer_version(redirect_tag, self.current_version):
+                    with self._lock:
+                        self._state = "up_to_date"
+                        self._latest_version = redirect_tag
+                        self._release_url = f"https://github.com/{repo}/releases/tag/{redirect_tag}"
+                        self._last_checked_at = checked_at
+                        self._last_error = ""
+                    return self.status()
+
+                api_url = (
+                    f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(redirect_tag)}"
+                    if redirect_tag
+                    else f"https://api.github.com/repos/{repo}/releases/latest"
+                )
+
+                tag = redirect_tag or ""
+                body = ""
+                published_at = ""
+                release_url = ""
+                asset_name = ""
+                asset_url = ""
+                checksum_url = ""
+
+                api_ok = False
+                try:
+                    api_resp = client.get(api_url, follow_redirects=True)
+                    if api_resp.status_code == 200:
+                        data = api_resp.json()
+                        tag = str(data.get("tag_name") or tag).strip()
+                        body = str(data.get("body") or "")
+                        published_at = str(data.get("published_at") or "")
+                        release_url = str(data.get("html_url") or "")
+                        assets = data.get("assets") or []
+                        zip_assets: list[dict[str, Any]] = []
+                        for asset in assets:
+                            a_name = str(asset.get("name") or "")
+                            a_url = str(asset.get("browser_download_url") or "")
+                            a_low = a_name.lower()
+                            if a_low == "sha256sums.txt" or a_low.endswith("sha256sums.txt"):
+                                checksum_url = a_url
+                            elif a_low.endswith(".zip"):
+                                zip_assets.append({"name": a_name, "url": a_url})
+                        chosen_zip = next(
+                            (
+                                z
+                                for z in zip_assets
+                                if "windows" in z["name"].lower() or "win" in z["name"].lower()
+                            ),
+                            zip_assets[0] if zip_assets else None,
+                        )
+                        if chosen_zip:
+                            asset_name = chosen_zip["name"]
+                            asset_url = chosen_zip["url"]
+                        api_ok = True
+                    else:
+                        logger.warning(
+                            "GitHub API release query returned %s for %s",
+                            api_resp.status_code,
+                            api_url,
+                        )
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning("GitHub API release query failed: %s", exc)
+
+                if not api_ok:
+                    if redirect_tag:
+                        asset_name, asset_url, checksum_url, release_url = (
+                            self._deterministic_assets(repo, redirect_tag)
+                        )
+                        tag = redirect_tag
+                    else:
+                        with self._lock:
+                            self._state = "error"
+                            self._last_checked_at = checked_at
+                            self._last_error = "无法连接 GitHub Releases 检查更新"
+                        return self.status()
+
+                if not tag or not is_newer_version(tag, self.current_version):
+                    with self._lock:
+                        self._state = "up_to_date"
+                        self._latest_version = tag or self.current_version
+                        self._release_url = release_url or (
+                            f"https://github.com/{repo}/releases/tag/{tag}" if tag else ""
+                        )
+                        self._last_checked_at = checked_at
+                        self._last_error = ""
+                    return self.status()
+
+                if not asset_url:
+                    det_name, det_url, det_sum, det_rel = self._deterministic_assets(repo, tag)
+                    asset_name = det_name
+                    asset_url = det_url
+                    if not checksum_url:
+                        checksum_url = det_sum
+                    if not release_url:
+                        release_url = det_rel
+
+                with self._lock:
+                    keep_ready = (
+                        self._state == "ready_to_install"
+                        and self._target_version == tag
+                        and bool(self._staged_app_dir)
+                        and Path(self._staged_app_dir).exists()
+                    )
+                    self._latest_version = tag
+                    self._target_version = tag
+                    self._release_url = release_url
+                    self._release_notes = body
+                    self._published_at = published_at
+                    self._asset_name = asset_name
+                    self._asset_url = asset_url
+                    self._checksum_url = checksum_url
+                    self._last_checked_at = checked_at
+                    self._last_error = ""
+                    if not keep_ready:
+                        self._state = "update_available"
+
+                    should_notify = (
+                        self._on_update_found is not None and tag not in self._notified_tags
+                    )
+                    if should_notify:
+                        self._notified_tags.add(tag)
+                        notify_payload = self.status()
+                        cb = self._on_update_found
+                    else:
+                        cb = None
+
+            if cb is not None and notify_payload is not None:
+                try:
+                    cb(notify_payload)
+                except Exception as exc:
+                    logger.debug("on_update_found callback failed: %s", exc)
+
+            return self.status()
+        except Exception as exc:
+            logger.warning("Unexpected error in check_for_updates: %s", exc)
+            with self._lock:
+                self._state = "error"
+                self._last_checked_at = _now_iso()
+                self._last_error = str(exc)
+            return self.status()
+
+    def start_download(self) -> dict[str, Any]:
+        """Start background download, SHA-256 verification, and safe extraction."""
+        with self._lock:
+            if self._state in ("downloading", "verifying"):
+                return {"ok": True, "state": self._state, "message": "已在下载中"}
+            if self._state == "ready_to_install":
+                return {"ok": True, "state": self._state, "message": "更新包已就绪"}
+            if self._state not in ("update_available", "error") or not self._asset_url:
+                return {"ok": False, "error": "当前没有可下载的新版本"}
+
+            self._state = "downloading"
+            self._downloaded_bytes = 0
+            self._total_bytes = 0
+            self._progress_pct = 0.0
+            self._last_error = ""
+            self._staged_app_dir = ""
+
+            thread = threading.Thread(
+                target=self._download_and_stage,
+                name="WorkTraceUpdateDownload",
+                daemon=True,
+            )
+            self._download_thread = thread
+            thread.start()
+            return {"ok": True, "state": "downloading", "target_version": self._target_version}
+
+    def _download_and_stage(self) -> None:
+        with self._lock:
+            tag = self._target_version or self._latest_version or "latest"
+            asset_name = self._asset_name or f"WorkTrace-{tag}-windows-x64.zip"
+            asset_url = self._apply_proxy_prefix(self._asset_url)
+            checksum_url = self._apply_proxy_prefix(self._checksum_url) if self._checksum_url else ""
+
+        safe_tag = _SAFE_TAG_RE.sub("_", tag).strip("_") or "latest"
+        staging_root = self.data_dir / "updates" / safe_tag
+        staging_root.mkdir(parents=True, exist_ok=True)
+        zip_path = staging_root / asset_name
+        part_path = staging_root / (asset_name + ".part")
+
+        headers = {"User-Agent": f"WorkTrace/{self.current_version}"}
+        hasher = hashlib.sha256()
+
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
+                follow_redirects=True,
+                trust_env=True,
+                headers=headers,
+            ) as client:
+                with client.stream("GET", asset_url) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"下载失败: HTTP {resp.status_code}")
+                    content_len = resp.headers.get("content-length")
+                    total_bytes = int(content_len) if content_len and content_len.isdigit() else 0
+                    with self._lock:
+                        self._total_bytes = total_bytes
+
+                    downloaded = 0
+                    with open(part_path, "wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                            with self._lock:
+                                self._downloaded_bytes = downloaded
+                                self._progress_pct = min(99.0, pct) if total_bytes > 0 else 0.0
+
+                if part_path.exists():
+                    part_path.replace(zip_path)
+
+                actual_sha256 = hasher.hexdigest().lower()
+
+                with self._lock:
+                    self._state = "verifying"
+                    self._progress_pct = 99.0
+
+                if checksum_url:
+                    cs_resp = client.get(checksum_url)
+                    if cs_resp.status_code != 200:
+                        raise RuntimeError("SHA256 校验失败，已中止更新")
+                    expected = parse_sha256sums(cs_resp.text, asset_name)
+                    if not expected or expected.lower() != actual_sha256:
+                        raise RuntimeError("SHA256 校验失败，已中止更新")
+
+            extracted_app_dir = safe_extract_zip(zip_path, staging_root / "extracted")
+            with self._lock:
+                self._state = "ready_to_install"
+                self._staging_root = str(staging_root)
+                self._staged_app_dir = str(extracted_app_dir)
+                self._progress_pct = 100.0
+                self._last_error = ""
+        except Exception as exc:
+            logger.warning("Update download/stage failed: %s", exc)
+            for p in (part_path, zip_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+            with self._lock:
+                self._state = "error"
+                self._last_error = str(exc)
+
+    def apply_update(self, wait_timeout_sec: float = 20.0) -> dict[str, Any]:
+        """Begin graceful drain, close DB with WAL checkpoint, and spawn the swap helper."""
+        if not self.can_self_update:
+            return {
+                "ok": False,
+                "error": "当前为源码开发模式，仅打包版 WorkTrace.exe 支持一键自动替换；请使用 git pull 更新。",
+            }
+
+        with self._apply_lock:
+            with self._lock:
+                if self._apply_started or self._state in ("quiescing", "applying"):
+                    return {"ok": False, "error": "正在执行更新，请勿重复操作"}
+                staged_dir = Path(self._staged_app_dir) if self._staged_app_dir else None
+                if (
+                    self._state != "ready_to_install"
+                    or staged_dir is None
+                    or not staged_dir.exists()
+                ):
+                    return {"ok": False, "error": "更新包尚未准备就绪，请先下载校验完成"}
+
+                self._apply_started = True
+                self._state = "quiescing"
+                target_version = self._target_version
+                busy_tasks = self.work_tracker.busy_tasks()
+
+        if self.manager is not None and hasattr(self.manager, "begin_draining"):
+            try:
+                self.manager.begin_draining()
+            except Exception as exc:
+                logger.warning("manager.begin_draining() failed: %s", exc)
+
+        worker = threading.Thread(
+            target=self._graceful_apply_worker,
+            args=(float(wait_timeout_sec),),
+            name="WorkTraceGracefulApply",
+            daemon=True,
+        )
+        worker.start()
+
+        return {
+            "ok": True,
+            "state": "quiescing",
+            "target_version": target_version,
+            "busy_tasks": busy_tasks,
+        }
+
+    def _graceful_apply_worker(self, wait_timeout_sec: float) -> None:
+        # 1. Give HTTP 200 response time to flush to the browser.
+        time.sleep(0.4)
+
+        # 2. Wait for in-flight tasks (LLM calls, syncs, etc.).
+        idle = self.work_tracker.wait_idle(timeout=wait_timeout_sec)
+        if not idle:
+            logger.warning(
+                "Proceeding with update after wait_idle timeout; remaining tasks: %s",
+                self.work_tracker.busy_tasks(),
+            )
+
+        # 3. Stop collectors & maintenance loop, write daily memory, close DB (WAL checkpoint).
+        if self.manager is not None:
+            try:
+                self.manager.stop_all()
+            except Exception as exc:
+                logger.warning("manager.stop_all() failed during update: %s", exc)
+            try:
+                if hasattr(self.manager, "aggregator"):
+                    self.manager.aggregator.write_daily_memory()
+            except Exception as exc:
+                logger.warning("write_daily_memory() failed during update: %s", exc)
+
+        if self.db is not None:
+            try:
+                self.db.close()
+            except Exception as exc:
+                logger.warning("db.close() failed during update: %s", exc)
+
+        # 4. Write UTF-8-BOM apply_update.ps1 to staging root.
+        with self._lock:
+            staged_app_dir = Path(self._staged_app_dir)
+            staging_root = (
+                Path(self._staging_root)
+                if self._staging_root
+                else staged_app_dir.parent
+            )
+            restart_args = list(self._restart_args)
+            health_url = self._health_url
+            shutdown_cb = self._shutdown_callback
+
+        install_dir = self.install_dir or Path(sys.executable).resolve().parent
+        exe_name = Path(sys.executable).name or "WorkTrace.exe"
+        log_path = self.data_dir / "logs" / "updater.log"
+        script_path = staging_root / "apply_update.ps1"
+        staging_root.mkdir(parents=True, exist_ok=True)
+
+        script_text = build_updater_script(
+            old_pid=os.getpid(),
+            install_dir=install_dir,
+            staging_dir=staged_app_dir,
+            staging_root=staging_root,
+            exe_name=exe_name,
+            restart_args=restart_args,
+            health_url=health_url,
+            log_path=log_path,
+        )
+        script_path.write_text(script_text, encoding="utf-8-sig")
+
+        # 5. Update state to applying.
+        with self._lock:
+            self._state = "applying"
+
+        # 6. Flush logging & stdio streams.
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+
+        # 7. Spawn detached PowerShell helper.
+        creationflags = (
+            _CREATE_NEW_PROCESS_GROUP | _DETACHED_PROCESS | _CREATE_NO_WINDOW
+            if sys.platform == "win32"
+            else 0
+        )
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+
+        # 8. Failsafe watchdog if graceful shutdown hangs after DB is closed.
+        def _watchdog() -> None:
+            time.sleep(12.0)
+            os._exit(0)
+
+        threading.Thread(
+            target=_watchdog,
+            name="WorkTraceExitWatchdog",
+            daemon=True,
+        ).start()
+
+        # 9. Request graceful process shutdown.
+        if shutdown_cb is not None:
+            try:
+                shutdown_cb()
+            except Exception:
+                os._exit(0)

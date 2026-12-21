@@ -294,9 +294,14 @@ class WorkTraceDB:
             conn.commit()
 
     def close(self) -> None:
-        """Close all open SQLite connections managed by this instance."""
+        """Best-effort WAL checkpoint then close all open SQLite connections."""
         with self._write_lock:
             with self._conn_lock:
+                if self._connections:
+                    try:
+                        self._connections[0].execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    except sqlite3.Error:
+                        pass
                 for conn in self._connections:
                     try:
                         conn.close()

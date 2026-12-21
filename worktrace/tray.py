@@ -86,23 +86,34 @@ class WorkTraceTrayApp:
         host: Optional[str] = None,
         port: Optional[int] = None,
         open_browser_on_start: bool = False,
+        restart_args: Optional[list[str]] = None,
     ) -> None:
         self.app = create_app(data_dir=data_dir, start_collectors=True)
         self.data_dir: Path = self.app.state.data_dir
         ensure_stdio_streams(self.data_dir)
         self._is_first_run = not (self.data_dir / CONFIG_FILENAME).exists()
         self.manager = self.app.state.manager
+        self.updater = getattr(self.app.state, "updater", None)
         cfg = self.app.state.config
 
         self.host = host or cfg.server.host or "127.0.0.1"
         self.port = int(port or cfg.server.port or 18765)
         self.open_browser_on_start = open_browser_on_start
+        self._restart_args = list(restart_args) if restart_args is not None else ["--tray"]
 
         self._server: Optional[uvicorn.Server] = None
         self._server_thread: Optional[threading.Thread] = None
         self._icon: Optional[pystray.Icon] = None
         self._stop_lock = threading.Lock()
         self._stopped = False
+
+        if self.updater is not None:
+            self.updater.set_shutdown_callback(self._on_exit)
+            self.updater.set_runtime_context(
+                restart_args=self._restart_args,
+                health_url=f"{self.console_url}api/status",
+                on_update_found=self._on_update_found,
+            )
 
     @property
     def console_url(self) -> str:
@@ -221,6 +232,46 @@ class WorkTraceTrayApp:
             except Exception:
                 pass
 
+    def _on_update_found(self, info: dict[str, Any]) -> None:
+        self._refresh_icon()
+        ver = str(info.get("latest_version") or info.get("target_version") or "").strip()
+        if self._icon is not None and ver:
+            try:
+                self._icon.notify(
+                    f"发现新版本 {ver}，打开控制台即可一键更新。",
+                    "WorkTrace 更新提醒",
+                )
+            except Exception as exc:
+                logger.debug("Tray update notification failed: %s", exc)
+
+    def _update_menu_label(self, item: Any = None) -> str:
+        if self.updater is not None:
+            st = self.updater.brief_status()
+            if st.get("has_update") and st.get("latest_version"):
+                ver = str(st["latest_version"])
+                if not ver.startswith(("v", "V")):
+                    ver = f"v{ver}"
+                return f"⬆️ 发现新版本 {ver}（点击更新）"
+        return "检查更新"
+
+    def _on_update_menu_click(self, icon: Any = None, item: Any = None) -> None:
+        if self.updater is not None and self.updater.brief_status().get("has_update"):
+            webbrowser.open(self.console_url)
+            return
+
+        def _worker() -> None:
+            if self.updater is None:
+                return
+            try:
+                res = self.updater.check_for_updates(force=True)
+                self._refresh_icon()
+                if res.get("has_update"):
+                    webbrowser.open(self.console_url)
+            except Exception as exc:
+                logger.warning("Tray update check failed: %s", exc)
+
+        threading.Thread(target=_worker, name="TrayCheckUpdate", daemon=True).start()
+
     def build_menu(self) -> pystray.Menu:
         """Build and return the pystray Menu for inspection or tray attachment."""
         return pystray.Menu(
@@ -248,6 +299,10 @@ class WorkTraceTrayApp:
             pystray.MenuItem(
                 "生成今日工作卡片（LLM）",
                 self._on_generate_cards,
+            ),
+            pystray.MenuItem(
+                self._update_menu_label,
+                self._on_update_menu_click,
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
