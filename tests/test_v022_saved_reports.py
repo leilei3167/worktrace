@@ -34,14 +34,14 @@ def _make_llm_cfg(**overrides) -> AppConfig:
 
 
 def test_version_and_config_defaults(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.2.2"
+    assert worktrace.__version__ == "0.2.3"
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.2.2"' in pyproject
+    assert 'version = "0.2.3"' in pyproject
 
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.2.2"
+    assert app.version == "0.2.3"
 
     cfg = AppConfig()
     assert cfg.llm.auto_daily_report_enabled is True

@@ -287,7 +287,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.2.2",
+        version=worktrace.__version__,
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
