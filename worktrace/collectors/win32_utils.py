@@ -359,19 +359,12 @@ def get_clipboard_text() -> Optional[str]:
 
 
 def get_auto_start_enabled(app_name: str = "WorkTrace") -> bool:
-    """Return True if ``app_name`` has a Run entry in HKCU."""
-    if not _IS_WINDOWS:
-        return False
-    try:
-        import winreg
+    """Return True if ``app_name`` has an active Run entry in HKCU."""
+    from worktrace.services.autostart import (
+        get_auto_start_enabled as _get_auto_start_enabled,
+    )
 
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_READ
-        ) as key:
-            value, _ = winreg.QueryValueEx(key, app_name)
-            return bool(str(value).strip())
-    except OSError:
-        return False
+    return _get_auto_start_enabled(app_name=app_name)
 
 
 def set_auto_start_enabled(
@@ -380,25 +373,15 @@ def set_auto_start_enabled(
     app_name: str = "WorkTrace",
 ) -> bool:
     """Enable or disable HKCU Run auto-start entry for ``app_name``."""
-    if not _IS_WINDOWS:
-        return False
-    try:
-        import winreg
+    from worktrace.services.autostart import (
+        set_auto_start_enabled as _set_auto_start_enabled,
+    )
 
-        with winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if enabled:
-                cmd = command.strip() or f'"{sys.executable}" -m worktrace'
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
-            else:
-                try:
-                    winreg.DeleteValue(key, app_name)
-                except FileNotFoundError:
-                    pass
-        return True
-    except OSError:
-        return False
+    return _set_auto_start_enabled(
+        enabled=enabled,
+        command=command,
+        app_name=app_name,
+    )
 
 
 # ----------------------------------------------------------------------

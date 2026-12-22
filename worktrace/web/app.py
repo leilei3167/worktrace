@@ -23,6 +23,11 @@ from worktrace.collectors.ocr_collector import capture_redacted_screenshot_jpeg_
 from worktrace.config import AppConfig, get_data_dir, load_config
 from worktrace.mcp_server import create_mcp_server
 from worktrace.privacy import PrivacyGuard
+from worktrace.services.autostart import (
+    apply_windows_autostart,
+    get_autostart_status,
+    repair_autostart,
+)
 from worktrace.services.updater import ActiveWorkTracker, UpdateService
 from worktrace.storage.db import WorkTraceDB
 
@@ -39,8 +44,6 @@ def _resolve_static_dir() -> Path:
 
 
 STATIC_DIR = _resolve_static_dir()
-_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_RUN_VALUE_NAME = "WorkTrace"
 
 
 def _local_today() -> str:
@@ -49,37 +52,7 @@ def _local_today() -> str:
 
 def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
     """Configure or remove the Windows HKCU Run entry for WorkTrace."""
-    if sys.platform != "win32":
-        return {"supported": False, "enabled": enabled}
-    try:
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if enabled:
-                if getattr(sys, "frozen", False):
-                    cmd = f'"{sys.executable}" --tray'
-                else:
-                    python_exe = Path(sys.executable)
-                    pythonw = python_exe.with_name("pythonw.exe")
-                    exe = str(pythonw if pythonw.exists() else python_exe)
-                    cmd = f'"{exe}" -m worktrace.main --tray'
-                winreg.SetValueEx(key, _RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
-            else:
-                try:
-                    winreg.DeleteValue(key, _RUN_VALUE_NAME)
-                except FileNotFoundError:
-                    pass
-        return {"supported": True, "enabled": enabled, "ok": True}
-    except Exception as exc:
-        logger.warning("Failed to update Windows auto-start: %s", exc)
-        return {
-            "supported": True,
-            "enabled": enabled,
-            "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+    return apply_windows_autostart(enabled)
 
 
 def _local_now_hhmm() -> str:
@@ -377,6 +350,7 @@ def create_app(
             live_context=_build_live_context(is_today=True),
         )
         payload["live_duration"] = today_summary.get("live_duration")
+        payload["auto_start_status"] = get_autostart_status()
         return payload
 
     @app.get("/api/summary")
@@ -396,6 +370,20 @@ def create_app(
             include_raw_details=include_raw_details,
             live_context=_build_live_context(is_today=is_today),
         )
+
+    @app.get("/api/autostart/status")
+    def get_autostart_status_endpoint() -> dict[str, Any]:
+        return get_autostart_status()
+
+    @app.post("/api/autostart/repair")
+    def repair_autostart_endpoint() -> dict[str, Any]:
+        result = repair_autostart()
+        if result.get("ok") and result.get("repaired"):
+            cfg = manager.config.model_copy(deep=True)
+            cfg.server.auto_start = True
+            updated = manager.update_config(cfg)
+            app.state.config = updated
+        return result
 
     @app.get("/api/dashboard")
     def get_dashboard(date: Optional[str] = Query(default=None)) -> dict[str, Any]:

@@ -396,6 +396,75 @@
     }
     updateLlmTriggerUI(status);
     updateVersionUI(status);
+    if (status?.auto_start_status) {
+      updateAutoStartUI(status.auto_start_status);
+    }
+  }
+
+  function updateAutoStartUI(st) {
+    const badge = $("#autostart-status-badge");
+    const repairBtn = $("#btn-autostart-repair");
+    const msgEl = $("#autostart-status-msg");
+    if (!badge || !st || typeof st !== "object") return;
+
+    const status = String(st.status || "disabled");
+    const labelMap = {
+      enabled: { text: "已启用", cls: "badge-on" },
+      path_mismatch: { text: "路径不一致", cls: "badge-warn" },
+      missing_target: { text: "目标不存在", cls: "badge-err" },
+      disabled_by_windows: { text: "被系统启动项禁用", cls: "badge-err" },
+      unsupported: { text: "不支持", cls: "badge-off" },
+      disabled: { text: "未启用", cls: "badge-off" },
+    };
+    const meta = labelMap[status] || labelMap.disabled;
+    badge.className = `badge-tag autostart-badge ${meta.cls}`;
+    badge.textContent = meta.text;
+
+    if (repairBtn) {
+      repairBtn.classList.toggle("hidden", !st.can_auto_repair);
+    }
+    if (msgEl) {
+      const msg = String(st.message || "").trim();
+      const showMsg = Boolean(msg && status !== "enabled" && status !== "disabled");
+      msgEl.textContent = showMsg ? msg : "";
+      msgEl.classList.toggle("hidden", !showMsg);
+    }
+  }
+
+  async function refreshAutoStartStatus(showToast = false) {
+    const btn = $("#btn-autostart-refresh");
+    if (btn && showToast) btn.disabled = true;
+    try {
+      const st = await api("/api/autostart/status");
+      updateAutoStartUI(st);
+      if (showToast) {
+        toast(st.message || "已完成开机自启状态校验", st.status === "enabled" ? "success" : "info");
+      }
+    } catch (err) {
+      if (showToast) toast(`校验开机自启失败: ${err.message}`, "error");
+    } finally {
+      if (btn && showToast) btn.disabled = false;
+    }
+  }
+
+  async function repairAutoStart() {
+    const btn = $("#btn-autostart-repair");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/autostart/repair", { method: "POST" });
+      if (res?.status) updateAutoStartUI(res.status);
+      if (res?.ok && res?.repaired) {
+        if ($("#cfg-auto-start")) $("#cfg-auto-start").checked = true;
+        if (state.config?.server) state.config.server.auto_start = true;
+        toast("已修复 Windows 开机自启路径", "success");
+      } else {
+        toast(`修复未完成: ${res?.status?.message || res?.error || "未知原因"}`, "warning");
+      }
+    } catch (err) {
+      toast(`修复开机自启失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   // Software Update UX
@@ -3114,6 +3183,8 @@
 
     // Config & MCP
     $("#btn-save-config").addEventListener("click", saveConfig);
+    $("#btn-autostart-refresh")?.addEventListener("click", () => refreshAutoStartStatus(true));
+    $("#btn-autostart-repair")?.addEventListener("click", repairAutoStart);
     $("#btn-git-scan-defaults")?.addEventListener("click", () => scanGitDefaults(true));
     $("#cfg-git-author")?.addEventListener("input", () => {
       if (state.gitDefaults) renderGitDefaultsPanel(state.gitDefaults);

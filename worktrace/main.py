@@ -253,6 +253,15 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         app = create_app(data_dir=args.data_dir, start_collectors=True)
         cfg = app.state.config
+        if getattr(sys, "frozen", False):
+            try:
+                from worktrace.services.autostart import reconcile_autostart_on_startup
+
+                reconcile_autostart_on_startup(bool(cfg.server.auto_start))
+            except Exception as exc:
+                logging.getLogger("worktrace.main").warning(
+                    "Auto-start startup reconcile failed: %s", exc
+                )
         host = args.host or cfg.server.host or "127.0.0.1"
         port = int(args.port or cfg.server.port or 18765)
         browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host

@@ -21,6 +21,10 @@ from worktrace.collectors.win32_utils import (
 )
 from worktrace.config import CONFIG_FILENAME, save_config
 from worktrace.main import ensure_stdio_streams
+from worktrace.services.autostart import (
+    build_autostart_command,
+    reconcile_autostart_on_startup,
+)
 from worktrace.web.app import create_app
 
 logger = logging.getLogger("worktrace.tray")
@@ -69,12 +73,7 @@ def create_tray_icon_image(paused: bool = False) -> Image.Image:
 
 def _auto_start_command() -> str:
     """Build the command string registered in HKCU Run for Windows auto-start."""
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" --tray'
-    python_exe = Path(sys.executable)
-    pythonw = python_exe.with_name("pythonw.exe")
-    exe = str(pythonw if pythonw.exists() else python_exe)
-    return f'"{exe}" -m worktrace.main --tray'
+    return build_autostart_command()
 
 
 class WorkTraceTrayApp:
@@ -202,10 +201,7 @@ class WorkTraceTrayApp:
         threading.Thread(target=_worker, name="TrayGenCards", daemon=True).start()
 
     def _is_auto_start_checked(self, item: Any = None) -> bool:
-        return bool(
-            get_auto_start_enabled("WorkTrace")
-            or self.manager.config.server.auto_start
-        )
+        return bool(get_auto_start_enabled("WorkTrace"))
 
     def _on_toggle_auto_start(self, icon: Any = None, item: Any = None) -> None:
         new_state = not self._is_auto_start_checked()
@@ -318,6 +314,11 @@ class WorkTraceTrayApp:
 
     def run(self) -> None:
         """Start the embedded Web/MCP server and block on the system tray icon loop."""
+        if getattr(sys, "frozen", False):
+            try:
+                reconcile_autostart_on_startup(bool(self.manager.config.server.auto_start))
+            except Exception as exc:
+                logger.warning("Auto-start startup reconcile failed: %s", exc)
         self._start_server()
         if self._is_first_run:
             try:
