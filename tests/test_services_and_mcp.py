@@ -19,7 +19,6 @@ from worktrace.storage.db import WorkTraceDB
 
 
 def _seed_sample_data(db: WorkTraceDB, day: str = "2026-12-18") -> None:
-    tz = datetime.now().astimezone().tzinfo
     offset = datetime.now().astimezone().strftime("%z")
     tz_suffix = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "+08:00"
 

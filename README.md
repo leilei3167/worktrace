@@ -139,7 +139,7 @@ flowchart LR
 
 ## MCP 接入配置
 
-WorkTrace 提供 `get_work_summary`、`generate_report_context`、`search_activities`、`get_timeline`、`get_ai_sessions`、`get_im_and_mail_records`、`get_collector_status` 共 7 个工具，以及 `daily_report`、`weekly_report` 2 个提示词模板。
+WorkTrace 提供 `get_work_cards`、`find_related_work`、`get_record_detail`、`get_work_summary`、`generate_report_context`、`get_saved_reports`、`search_activities`、`get_timeline`、`get_ai_sessions`、`get_im_and_mail_records`、`get_collector_status` 共 11 个工具，以及 `daily_report`、`weekly_report` 2 个提示词模板。
 
 ### 1. 一键自动配置（推荐）
 

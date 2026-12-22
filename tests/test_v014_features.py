@@ -15,11 +15,11 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 import worktrace
-from worktrace.collectors import ocr_collector, win32_utils
+from worktrace.collectors import win32_utils
 from worktrace.collectors.feishu_collector import (
     FeishuLocalCollector,
-    _FeishuSession,
     _extract_clean_ocr_lines,
+    _FeishuSession,
     _infer_peer_from_ocr_lines,
 )
 from worktrace.collectors.input_collector import KeyboardBufferCollector

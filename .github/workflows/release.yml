@@ -12,6 +12,9 @@ permissions:
 jobs:
   build-and-release:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,17 +25,29 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Create virtual environment and install dependencies
         run: |
           python -m venv .venv
           .venv\Scripts\python.exe -m pip install --upgrade pip
           .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
 
-      - name: Run pytest
-        run: .venv\Scripts\pytest.exe -v
+      - name: Verify tag matches package version
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            .venv\Scripts\python.exe scripts/bump_version.py --check --tag "${{ github.ref_name }}"
+          } else {
+            .venv\Scripts\python.exe scripts/bump_version.py --check
+          }
+
+      - name: Run full verification suite
+        run: .\scripts\check.ps1
 
       - name: Build Windows portable release
-        shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           if ($tag -match '^v(.+)$') {
@@ -41,68 +56,8 @@ jobs:
             .\build_exe.ps1
           }
 
-      - name: Smoke test WorkTrace.exe --mcp-stdio
-        shell: pwsh
-        run: |
-          $tempDir = Join-Path $env:RUNNER_TEMP "worktrace_smoke"
-          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-          $env:WORKTRACE_DATA_DIR = $tempDir
-          .venv\Scripts\python.exe -c @"
-          import json, subprocess, sys
-          reqs = "\n".join([
-              json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}),
-              json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}),
-              json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-          ]) + "\n"
-          p = subprocess.run([r".\dist\WorkTrace\WorkTrace.exe", "--mcp-stdio"], input=reqs, text=True, encoding="utf-8", capture_output=True, timeout=30)
-          assert p.returncode == 0, f"exit={p.returncode}, stderr={p.stderr}"
-          expected = {"get_work_summary","generate_report_context","search_activities","get_timeline","get_ai_sessions","get_im_and_mail_records","get_collector_status"}
-          lines = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
-          tools = next(m["result"]["tools"] for m in lines if m.get("id") == 2)
-          names = {t["name"] for t in tools}
-          assert expected.issubset(names), f"missing tools: {expected - names}"
-          print("WorkTrace.exe --mcp-stdio smoke test passed (all 7 tools).")
-          "@
-
       - name: Smoke test WorkTrace.exe
-        shell: pwsh
-        run: |
-          $tempDir = Join-Path $env:RUNNER_TEMP "worktrace_exe_smoke"
-          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-          $env:WORKTRACE_NO_BROWSER = "1"
-          $proc = Start-Process -FilePath ".\dist\WorkTrace\WorkTrace.exe" -ArgumentList @("--tray", "--port", "18999", "--data-dir", $tempDir) -PassThru
-          try {
-            $deadline = (Get-Date).AddSeconds(15)
-            $statusResp = $null
-            while ((Get-Date) -lt $deadline) {
-              if ($proc.HasExited) {
-                throw "WorkTrace.exe exited prematurely with code $($proc.ExitCode)"
-              }
-              try {
-                $statusResp = Invoke-WebRequest -Uri "http://127.0.0.1:18999/api/status" -UseBasicParsing -TimeoutSec 2
-                if ($statusResp.StatusCode -eq 200) {
-                  break
-                }
-              } catch {
-                Start-Sleep -Milliseconds 300
-              }
-            }
-            if ($null -eq $statusResp -or $statusResp.StatusCode -ne 200) {
-              throw "WorkTrace.exe /api/status did not return HTTP 200 within 15s"
-            }
-            if ($statusResp.Content -notmatch '"collectors"') {
-              throw "WorkTrace.exe /api/status missing collectors field: $($statusResp.Content)"
-            }
-            $rootResp = Invoke-WebRequest -Uri "http://127.0.0.1:18999/" -UseBasicParsing -TimeoutSec 5
-            if ($rootResp.StatusCode -ne 200) {
-              throw "WorkTrace.exe / returned HTTP $($rootResp.StatusCode)"
-            }
-            Write-Host "WorkTrace.exe live smoke test passed."
-          } finally {
-            if ($proc -and -not $proc.HasExited) {
-              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            }
-          }
+        run: .venv\Scripts\python.exe scripts/smoke_exe.py --exe .\dist\WorkTrace\WorkTrace.exe --port 18999
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
