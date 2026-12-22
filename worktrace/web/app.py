@@ -156,6 +156,12 @@ class UpdateReportRequest(BaseModel):
     source: Optional[str] = None
 
 
+class OnboardingUpdateRequest(BaseModel):
+    completed: Optional[bool] = None
+    skipped: Optional[bool] = None
+    banner_dismissed: Optional[bool] = None
+
+
 def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
     host = cfg.server.host or "127.0.0.1"
     port = int(cfg.server.port or 18765)
@@ -330,6 +336,44 @@ def create_app(
             "has_active_collectors": has_active,
         }
 
+    def _build_onboarding_state() -> dict[str, Any]:
+        completed = db.get_state("onboarding_completed", "0") == "1"
+        skipped = db.get_state("onboarding_skipped", "0") == "1"
+        banner_dismissed = db.get_state("onboarding_dismissed_banner", "0") == "1"
+        llm_configured = bool(manager.llm_summarizer.is_configured())
+        should_show_wizard = not completed and not skipped and not llm_configured
+        show_llm_banner = (
+            (not llm_configured)
+            and (not banner_dismissed)
+            and (completed or skipped)
+        )
+        return {
+            "completed": completed,
+            "skipped": skipped,
+            "banner_dismissed": banner_dismissed,
+            "llm_configured": llm_configured,
+            "should_show_wizard": should_show_wizard,
+            "show_llm_banner": show_llm_banner,
+        }
+
+    @app.get("/api/onboarding")
+    def get_onboarding() -> dict[str, Any]:
+        return _build_onboarding_state()
+
+    @app.post("/api/onboarding")
+    def update_onboarding(
+        req: OnboardingUpdateRequest = Body(default_factory=OnboardingUpdateRequest),
+    ) -> dict[str, Any]:
+        if req.completed is not None:
+            db.set_state("onboarding_completed", "1" if req.completed else "0")
+        if req.skipped is not None:
+            db.set_state("onboarding_skipped", "1" if req.skipped else "0")
+        if req.banner_dismissed is not None:
+            db.set_state(
+                "onboarding_dismissed_banner", "1" if req.banner_dismissed else "0"
+            )
+        return _build_onboarding_state()
+
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
         payload = manager.status()
@@ -351,6 +395,7 @@ def create_app(
         )
         payload["live_duration"] = today_summary.get("live_duration")
         payload["auto_start_status"] = get_autostart_status()
+        payload["onboarding"] = _build_onboarding_state()
         return payload
 
     @app.get("/api/summary")
