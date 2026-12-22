@@ -85,6 +85,17 @@
 
       <!-- TAB 1: Dashboard -->
       <section class="tab-panel active" id="tab-dashboard">
+        <!-- Lightweight LLM Onboarding Banner -->
+        <div id="onboarding-llm-banner" class="onboarding-banner hidden" role="status" aria-live="polite">
+          <div class="onboarding-banner-text">
+            <strong>💡 尚未配置 LLM：</strong>不配置 LLM 生成 AI 工作卡片，日报/周报总结效果会明显下降。
+          </div>
+          <div class="onboarding-banner-actions">
+            <button type="button" class="btn btn-primary btn-xs" id="btn-ob-banner-config">去配置 LLM</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-ob-banner-dismiss">忽略</button>
+          </div>
+        </div>
+
         <div class="toolbar-row">
           <label class="inline-field">
             <span>日期</span>
@@ -409,166 +420,16 @@
           <button class="btn btn-primary" id="btn-save-config">💾 保存配置并热重载</button>
         </div>
 
-        <div class="config-grid">
-          <!-- Collectors -->
-          <div class="card">
-            <div class="card-header"><h2>采集器开关与采样参数</h2></div>
-            <div class="card-body form-stack" id="cfg-collectors-panel">
-              <div class="toggle-grid">
-                <label class="switch-row"><input type="checkbox" id="cfg-col-window" /> <span>窗口切换与 AFK 检测</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-uia" /> <span>UIA 窗口语义树</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-ocr" /> <span>内存截屏 OCR（不落盘）</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-kbd" /> <span>输入框已上屏文本采集（支持中文输入法，密码框自动熔断）</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-clip" /> <span>剪贴板监听</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-local" /> <span>飞书桌面端 UIA</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-api" /> <span>飞书 OpenAPI 同步</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-imap" /> <span>IMAP 邮箱同步</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-git" /> <span>Git 提交记录</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-files" /> <span>工作区文件变更</span></label>
-                <label class="switch-row"><input type="checkbox" id="cfg-col-ai" /> <span>AI Agent 对话采集</span></label>
-              </div>
+        <div class="cfg-subtabs" id="cfg-subtabs" role="tablist" aria-label="配置中心分类">
+          <button type="button" class="cfg-subtab active" data-cfg-tab="ai" role="tab" aria-selected="true">🤖 AI 与日报</button>
+          <button type="button" class="cfg-subtab" data-cfg-tab="mcp" role="tab" aria-selected="false">🔌 MCP 接入</button>
+          <button type="button" class="cfg-subtab" data-cfg-tab="collectors" role="tab" aria-selected="false">📡 采集与工作区</button>
+          <button type="button" class="cfg-subtab" data-cfg-tab="privacy" role="tab" aria-selected="false">🛡️ 隐私与数据</button>
+          <button type="button" class="cfg-subtab" data-cfg-tab="general" role="tab" aria-selected="false">⚙️ 常规与更新</button>
+        </div>
 
-              <div class="sub-box">
-                <div class="sub-title">输入框与按键采集选项</div>
-                <label class="switch-row">
-                  <input type="checkbox" id="cfg-kbd-raw" />
-                  <span>同时记录原始英文物理按键（默认关闭，中文输入法建议保持关闭）</span>
-                </label>
-              </div>
-
-              <div class="sub-box">
-                <div class="sub-title">AI Agent 子项开关</div>
-                <div class="chip-row">
-                  <label class="chip-check"><input type="checkbox" id="cfg-ai-agy" /> Antigravity (agy)</label>
-                  <label class="chip-check"><input type="checkbox" id="cfg-ai-dsh" /> DSH</label>
-                  <label class="chip-check"><input type="checkbox" id="cfg-ai-codex" /> Codex</label>
-                  <label class="chip-check"><input type="checkbox" id="cfg-ai-claude" /> Claude Code</label>
-                  <label class="chip-check"><input type="checkbox" id="cfg-ai-pi" /> Pi Agent (pi)</label>
-                </div>
-              </div>
-
-              <div class="field-grid-3">
-                <label class="field"><span>窗口轮询 (秒)</span><input type="number" step="0.5" min="0.5" id="cfg-win-poll" /></label>
-                <label class="field"><span>AFK 判定 (秒)</span><input type="number" min="10" id="cfg-win-afk" /></label>
-                <label class="field"><span>OCR 轮询 (秒)</span><input type="number" step="1" min="2" id="cfg-ocr-poll" /></label>
-                <label class="field"><span>输入停顿归档 (秒)</span><input type="number" step="0.5" min="1" id="cfg-kbd-idle" /></label>
-                <label class="field"><span>AI 日志轮询 (秒)</span><input type="number" min="5" id="cfg-ai-poll" /></label>
-                <label class="field"><span>Git 轮询 (分钟)</span><input type="number" min="1" id="cfg-git-poll" /></label>
-              </div>
-
-              <div class="autostart-row">
-                <label class="switch-row">
-                  <input type="checkbox" id="cfg-auto-start" />
-                  <span>Windows 开机自动启动 WorkTrace（写入当前用户启动项）</span>
-                </label>
-                <div class="autostart-controls">
-                  <span class="badge-tag badge-off autostart-badge" id="autostart-status-badge">未启用</span>
-                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-autostart-repair">一键修复</button>
-                  <button type="button" class="btn btn-secondary btn-xs" id="btn-autostart-refresh">重新校验</button>
-                </div>
-              </div>
-              <div class="muted small-text hidden" id="autostart-status-msg"></div>
-            </div>
-          </div>
-
-          <!-- Privacy & Data Cleanup -->
-          <div class="card">
-            <div class="card-header"><h2>隐私规则与数据清理</h2></div>
-            <div class="card-body form-stack">
-              <label class="switch-row">
-                <input type="checkbox" id="cfg-priv-pwd-guard" />
-                <span>密码框硬熔断（检测到密码输入框立即跳过键盘与截屏采集）</span>
-              </label>
-              <label class="field">
-                <span>原始数据保留天数（超期自动清理）</span>
-                <input type="number" min="1" max="3650" id="cfg-priv-retention" />
-              </label>
-              <label class="field">
-                <span>进程黑名单（每行一个，如 1password.exe）</span>
-                <textarea id="cfg-priv-procs" rows="3"></textarea>
-              </label>
-              <label class="field">
-                <span>窗口标题关键词黑名单（每行一个）</span>
-                <textarea id="cfg-priv-titles" rows="3"></textarea>
-              </label>
-              <label class="field">
-                <span>域名黑名单（每行一个）</span>
-                <textarea id="cfg-priv-domains" rows="2"></textarea>
-              </label>
-              <label class="field">
-                <span>自定义正则脱敏规则（JSON 数组，含 name/pattern/replacement/enabled）</span>
-                <textarea id="cfg-priv-redaction" rows="3" class="code-font"></textarea>
-              </label>
-
-              <div class="danger-zone">
-                <div class="sub-title">按时间段清除历史数据</div>
-                <div class="field-grid-2">
-                  <label class="field"><span>开始时间</span><input type="datetime-local" id="del-start" /></label>
-                  <label class="field"><span>结束时间</span><input type="datetime-local" id="del-end" /></label>
-                </div>
-                <div class="btn-row">
-                  <button class="btn btn-danger btn-sm" id="btn-delete-range">🗑️ 清除该时间段数据</button>
-                  <button class="btn btn-secondary btn-sm" id="btn-cleanup-old">🧹 立即清理过期原始数据</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Watched Dirs & Custom AI Paths -->
-          <div class="card">
-            <div class="card-header"><h2>工作目录与 AI 日志路径</h2></div>
-            <div class="card-body form-stack">
-              <label class="field">
-                <span>监听工作目录（每行一个本地 Git/代码目录路径）</span>
-                <textarea id="cfg-watched-dirs" rows="4" placeholder="C:\Users\me\projects\my-app"></textarea>
-              </label>
-              <label class="field">
-                <span>Git 提交作者过滤（留空则自动使用本机 git user.name，填 * 不过滤）</span>
-                <input type="text" id="cfg-git-author" placeholder="留空自动检测本机 git user.name，或填 * 不过滤" />
-              </label>
-              <label class="switch-row">
-                <input type="checkbox" id="cfg-git-autodiscover" />
-                <span>未手动配置目录时，自动扫描本机常见开发目录中的 Git 仓库</span>
-              </label>
-              <div class="git-helper-bar">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-git-scan-defaults">🔍 扫描本机 Git 配置与常见工作区</button>
-                <span class="muted small-text">自动检测本机 user.name 与包含 .git 仓库的常见开发目录</span>
-              </div>
-              <div class="sub-box git-defaults-box hidden" id="git-defaults-panel"></div>
-              <label class="field">
-                <span>自定义 AI 对话日志路径（每行一个目录或文件）</span>
-                <textarea id="cfg-ai-custom-paths" rows="3"></textarea>
-              </label>
-            </div>
-          </div>
-
-          <!-- Feishu OpenAPI & IMAP -->
-          <div class="card">
-            <div class="card-header"><h2>飞书 OpenAPI 与 IMAP 邮箱</h2></div>
-            <div class="card-body form-stack">
-              <div class="field-grid-2">
-                <label class="field"><span>Feishu App ID</span><input type="text" id="cfg-fs-appid" /></label>
-                <label class="field"><span>Feishu App Secret</span><input type="password" id="cfg-fs-secret" /></label>
-              </div>
-              <label class="field"><span>User Access Token（可选）</span><input type="password" id="cfg-fs-token" /></label>
-              <div class="chip-row">
-                <label class="chip-check"><input type="checkbox" id="cfg-fs-chats" /> 同步飞书消息</label>
-                <label class="chip-check"><input type="checkbox" id="cfg-fs-mail" /> 同步飞书邮件</label>
-              </div>
-              <hr class="divider" />
-              <div class="field-grid-3">
-                <label class="field"><span>IMAP Host</span><input type="text" id="cfg-imap-host" placeholder="imap.example.com" /></label>
-                <label class="field"><span>Port</span><input type="number" id="cfg-imap-port" /></label>
-                <label class="field"><span>Mailbox</span><input type="text" id="cfg-imap-box" /></label>
-              </div>
-              <div class="field-grid-2">
-                <label class="field"><span>IMAP 用户名</span><input type="text" id="cfg-imap-user" /></label>
-                <label class="field"><span>IMAP 密码 / 授权码</span><input type="password" id="cfg-imap-pass" /></label>
-              </div>
-              <label class="switch-row"><input type="checkbox" id="cfg-imap-ssl" /> <span>启用 SSL/TLS</span></label>
-            </div>
-          </div>
-
+        <!-- Sub-tab 1: AI 与日报 -->
+        <div class="cfg-pane active" id="cfg-pane-ai">
           <!-- LLM Work Cards -->
           <div class="card" id="cfg-llm-card">
             <div class="card-header"><h2>可选 LLM 工作卡片提炼与辅助归纳（OpenAI 兼容）</h2></div>
@@ -659,33 +520,10 @@
               </div>
             </div>
           </div>
+        </div>
 
-          <!-- Software Version & Auto Update -->
-          <div class="card" id="cfg-update-card">
-            <div class="card-header"><h2>软件版本与自动更新</h2></div>
-            <div class="card-body form-stack">
-              <div class="update-status-text" id="cfg-update-status">当前版本: v0.2.0</div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-cfg-check-update">🔍 立即检查更新</button>
-                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-cfg-apply-update">⬇️ 查看并更新</button>
-              </div>
-              <label class="switch-row">
-                <input type="checkbox" id="cfg-update-enabled" />
-                <span>自动检查 GitHub Release 新版本</span>
-              </label>
-              <div class="field-grid-2">
-                <label class="field">
-                  <span>检查间隔（小时）</span>
-                  <input type="number" min="1" max="168" id="cfg-update-interval" placeholder="6" />
-                </label>
-                <label class="field">
-                  <span>可选 GitHub 下载加速前缀（留空直连）</span>
-                  <input type="text" id="cfg-update-proxy" placeholder="例如 https://mirror.example.com/" />
-                </label>
-              </div>
-            </div>
-          </div>
-
+        <!-- Sub-tab 2: MCP 接入 -->
+        <div class="cfg-pane" id="cfg-pane-mcp">
           <!-- MCP One-Click Copy Panel -->
           <div class="card">
             <div class="card-header"><h2>MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude / Cursor）</h2></div>
@@ -719,6 +557,230 @@
                 <p class="muted small-text" id="lark-mcp-desc"></p>
                 <pre class="code-block" id="lark-mcp-pre"></pre>
                 <button class="btn btn-secondary btn-sm" id="btn-copy-lark-mcp">📋 复制飞书 MCP 配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 3: 采集与工作区 -->
+        <div class="cfg-pane" id="cfg-pane-collectors">
+          <div class="cfg-stack">
+            <!-- Collectors -->
+            <div class="card">
+              <div class="card-header"><h2>采集器开关与采样参数</h2></div>
+              <div class="card-body form-stack" id="cfg-collectors-panel">
+                <div class="toggle-grid">
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-window" /> <span>窗口切换与 AFK 检测</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-uia" /> <span>UIA 窗口语义树</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-ocr" /> <span>内存截屏 OCR（不落盘）</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-kbd" /> <span>输入框已上屏文本采集（支持中文输入法，密码框自动熔断）</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-clip" /> <span>剪贴板监听</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-local" /> <span>飞书桌面端 UIA</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-feishu-api" /> <span>飞书 OpenAPI 同步</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-imap" /> <span>IMAP 邮箱同步</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-git" /> <span>Git 提交记录</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-files" /> <span>工作区文件变更</span></label>
+                  <label class="switch-row"><input type="checkbox" id="cfg-col-ai" /> <span>AI Agent 对话采集</span></label>
+                </div>
+
+                <div class="sub-box">
+                  <div class="sub-title">输入框与按键采集选项</div>
+                  <label class="switch-row">
+                    <input type="checkbox" id="cfg-kbd-raw" />
+                    <span>同时记录原始英文物理按键（默认关闭，中文输入法建议保持关闭）</span>
+                  </label>
+                </div>
+
+                <div class="sub-box">
+                  <div class="sub-title">AI Agent 子项开关</div>
+                  <div class="chip-row">
+                    <label class="chip-check"><input type="checkbox" id="cfg-ai-agy" /> Antigravity (agy)</label>
+                    <label class="chip-check"><input type="checkbox" id="cfg-ai-dsh" /> DSH</label>
+                    <label class="chip-check"><input type="checkbox" id="cfg-ai-codex" /> Codex</label>
+                    <label class="chip-check"><input type="checkbox" id="cfg-ai-claude" /> Claude Code</label>
+                    <label class="chip-check"><input type="checkbox" id="cfg-ai-pi" /> Pi Agent (pi)</label>
+                  </div>
+                </div>
+
+                <details class="adv-collapse">
+                  <summary>高级设置：采样与轮询间隔</summary>
+                  <div class="adv-collapse-body">
+                    <div class="field-grid-3">
+                      <label class="field"><span>窗口轮询 (秒)</span><input type="number" step="0.5" min="0.5" id="cfg-win-poll" /></label>
+                      <label class="field"><span>AFK 判定 (秒)</span><input type="number" min="10" id="cfg-win-afk" /></label>
+                      <label class="field"><span>OCR 轮询 (秒)</span><input type="number" step="1" min="2" id="cfg-ocr-poll" /></label>
+                      <label class="field"><span>输入停顿归档 (秒)</span><input type="number" step="0.5" min="1" id="cfg-kbd-idle" /></label>
+                      <label class="field"><span>AI 日志轮询 (秒)</span><input type="number" min="5" id="cfg-ai-poll" /></label>
+                      <label class="field"><span>Git 轮询 (分钟)</span><input type="number" min="1" id="cfg-git-poll" /></label>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <!-- Watched Dirs & Custom AI Paths -->
+            <div class="card">
+              <div class="card-header"><h2>工作目录与 AI 日志路径</h2></div>
+              <div class="card-body form-stack">
+                <label class="field">
+                  <span>监听工作目录（每行一个本地 Git/代码目录路径）</span>
+                  <textarea id="cfg-watched-dirs" rows="4" placeholder="C:\Users\me\projects\my-app"></textarea>
+                </label>
+                <label class="field">
+                  <span>Git 提交作者过滤（留空则自动使用本机 git user.name，填 * 不过滤）</span>
+                  <input type="text" id="cfg-git-author" placeholder="留空自动检测本机 git user.name，或填 * 不过滤" />
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="cfg-git-autodiscover" />
+                  <span>未手动配置目录时，自动扫描本机常见开发目录中的 Git 仓库</span>
+                </label>
+                <div class="git-helper-bar">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-git-scan-defaults">🔍 扫描本机 Git 配置与常见工作区</button>
+                  <span class="muted small-text">自动检测本机 user.name 与包含 .git 仓库的常见开发目录</span>
+                </div>
+                <div class="sub-box git-defaults-box hidden" id="git-defaults-panel"></div>
+                <label class="field">
+                  <span>自定义 AI 对话日志路径（每行一个目录或文件）</span>
+                  <textarea id="cfg-ai-custom-paths" rows="3"></textarea>
+                </label>
+              </div>
+            </div>
+
+            <!-- Feishu OpenAPI & IMAP -->
+            <div class="card">
+              <div class="card-header"><h2>飞书 OpenAPI 与 IMAP 邮箱</h2></div>
+              <div class="card-body">
+                <details class="adv-collapse">
+                  <summary>高级设置：配置飞书 OpenAPI 凭证与 IMAP 邮箱连接</summary>
+                  <div class="adv-collapse-body form-stack">
+                    <div class="field-grid-2">
+                      <label class="field"><span>Feishu App ID</span><input type="text" id="cfg-fs-appid" /></label>
+                      <label class="field"><span>Feishu App Secret</span><input type="password" id="cfg-fs-secret" /></label>
+                    </div>
+                    <label class="field"><span>User Access Token（可选）</span><input type="password" id="cfg-fs-token" /></label>
+                    <div class="chip-row">
+                      <label class="chip-check"><input type="checkbox" id="cfg-fs-chats" /> 同步飞书消息</label>
+                      <label class="chip-check"><input type="checkbox" id="cfg-fs-mail" /> 同步飞书邮件</label>
+                    </div>
+                    <hr class="divider" />
+                    <div class="field-grid-3">
+                      <label class="field"><span>IMAP Host</span><input type="text" id="cfg-imap-host" placeholder="imap.example.com" /></label>
+                      <label class="field"><span>Port</span><input type="number" id="cfg-imap-port" /></label>
+                      <label class="field"><span>Mailbox</span><input type="text" id="cfg-imap-box" /></label>
+                    </div>
+                    <div class="field-grid-2">
+                      <label class="field"><span>IMAP 用户名</span><input type="text" id="cfg-imap-user" /></label>
+                      <label class="field"><span>IMAP 密码 / 授权码</span><input type="password" id="cfg-imap-pass" /></label>
+                    </div>
+                    <label class="switch-row"><input type="checkbox" id="cfg-imap-ssl" /> <span>启用 SSL/TLS</span></label>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 4: 隐私与数据 -->
+        <div class="cfg-pane" id="cfg-pane-privacy">
+          <!-- Privacy & Data Cleanup -->
+          <div class="card">
+            <div class="card-header"><h2>隐私规则与数据清理</h2></div>
+            <div class="card-body form-stack">
+              <label class="switch-row">
+                <input type="checkbox" id="cfg-priv-pwd-guard" />
+                <span>密码框硬熔断（检测到密码输入框立即跳过键盘与截屏采集）</span>
+              </label>
+              <label class="field">
+                <span>原始数据保留天数（超期自动清理）</span>
+                <input type="number" min="1" max="3650" id="cfg-priv-retention" />
+              </label>
+              <label class="field">
+                <span>进程黑名单（每行一个，如 1password.exe）</span>
+                <textarea id="cfg-priv-procs" rows="3"></textarea>
+              </label>
+              <label class="field">
+                <span>窗口标题关键词黑名单（每行一个）</span>
+                <textarea id="cfg-priv-titles" rows="3"></textarea>
+              </label>
+              <label class="field">
+                <span>域名黑名单（每行一个）</span>
+                <textarea id="cfg-priv-domains" rows="2"></textarea>
+              </label>
+              <details class="adv-collapse">
+                <summary>高级设置：自定义正则脱敏规则</summary>
+                <div class="adv-collapse-body">
+                  <label class="field">
+                    <span>自定义正则脱敏规则（JSON 数组，含 name/pattern/replacement/enabled）</span>
+                    <textarea id="cfg-priv-redaction" rows="3" class="code-font"></textarea>
+                  </label>
+                </div>
+              </details>
+
+              <div class="danger-zone">
+                <div class="sub-title">按时间段清除历史数据</div>
+                <div class="field-grid-2">
+                  <label class="field"><span>开始时间</span><input type="datetime-local" id="del-start" /></label>
+                  <label class="field"><span>结束时间</span><input type="datetime-local" id="del-end" /></label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-danger btn-sm" id="btn-delete-range">🗑️ 清除该时间段数据</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-cleanup-old">🧹 立即清理过期原始数据</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 5: 常规与更新 -->
+        <div class="cfg-pane" id="cfg-pane-general">
+          <div class="cfg-stack">
+            <div class="card">
+              <div class="card-header"><h2>启动与引导</h2></div>
+              <div class="card-body form-stack">
+                <div class="autostart-row">
+                  <label class="switch-row">
+                    <input type="checkbox" id="cfg-auto-start" />
+                    <span>Windows 开机自动启动 WorkTrace（写入当前用户启动项）</span>
+                  </label>
+                  <div class="autostart-controls">
+                    <span class="badge-tag badge-off autostart-badge" id="autostart-status-badge">未启用</span>
+                    <button type="button" class="btn btn-primary btn-xs hidden" id="btn-autostart-repair">一键修复</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-autostart-refresh">重新校验</button>
+                  </div>
+                </div>
+                <div class="muted small-text hidden" id="autostart-status-msg"></div>
+
+                <hr class="divider" />
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-reopen-onboarding">🧭 重新打开新手引导</button>
+                  <span class="muted small-text">重新查看 LLM 配置、MCP 一键接入与工作目录/开机自启向导</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Software Version & Auto Update -->
+            <div class="card" id="cfg-update-card">
+              <div class="card-header"><h2>软件版本与自动更新</h2></div>
+              <div class="card-body form-stack">
+                <div class="update-status-text" id="cfg-update-status">当前版本: v0.2.0</div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cfg-check-update">🔍 立即检查更新</button>
+                  <button type="button" class="btn btn-primary btn-sm hidden" id="btn-cfg-apply-update">⬇️ 查看并更新</button>
+                </div>
+                <label class="switch-row">
+                  <input type="checkbox" id="cfg-update-enabled" />
+                  <span>自动检查 GitHub Release 新版本</span>
+                </label>
+                <div class="field-grid-2">
+                  <label class="field">
+                    <span>检查间隔（小时）</span>
+                    <input type="number" min="1" max="168" id="cfg-update-interval" placeholder="6" />
+                  </label>
+                  <label class="field">
+                    <span>可选 GitHub 下载加速前缀（留空直连）</span>
+                    <input type="text" id="cfg-update-proxy" placeholder="例如 https://mirror.example.com/" />
+                  </label>
+                </div>
               </div>
             </div>
           </div>
@@ -852,6 +914,93 @@
         <div class="btn-row">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-cancel">取消</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-upd-start">确认并安全更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3-Step Onboarding Wizard Modal -->
+  <div id="onboarding-modal" class="detail-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="onboarding-modal-title">
+    <div class="detail-modal onboarding-dialog">
+      <div class="detail-modal-header">
+        <div class="detail-modal-head-info">
+          <h3 class="detail-modal-title" id="onboarding-modal-title">欢迎使用 WorkTrace · 快速上手引导</h3>
+          <div class="ob-stepper" id="ob-stepper">
+            <span class="ob-step-pill active" data-ob-indicator="1">1. 配置 LLM</span>
+            <span class="ob-step-pill" data-ob-indicator="2">2. 接入 MCP</span>
+            <span class="ob-step-pill" data-ob-indicator="3">3. 工作区与自启</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="ob-modal-close-x" aria-label="跳过引导">✕</button>
+      </div>
+      <div class="detail-modal-body form-stack">
+        <!-- Step 1: Configure & Test LLM -->
+        <div class="ob-step-pane active" data-ob-step="1">
+          <div class="ob-callout">
+            <div class="ob-callout-title">⚠️ 强烈建议先配置大模型（LLM）</div>
+            <div class="ob-callout-desc">
+              不配置 LLM 生成 AI 工作卡片，日报/周报总结效果会明显下降。支持 OpenAI、DeepSeek、本地 Ollama 等任意 OpenAI 兼容接口。
+            </div>
+          </div>
+          <div class="field-grid-2">
+            <label class="field">
+              <span>Base URL</span>
+              <input type="text" id="ob-llm-url" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="field">
+              <span>Model</span>
+              <input type="text" id="ob-llm-model" placeholder="gpt-4o-mini" />
+            </label>
+          </div>
+          <label class="field">
+            <span>API Key（本地 Ollama 可留空）</span>
+            <input type="password" id="ob-llm-key" placeholder="sk-..." />
+          </label>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ob-llm-test">🔌 保存并测试连通性</button>
+            <span class="muted small-text" id="ob-llm-test-status"></span>
+          </div>
+        </div>
+
+        <!-- Step 2: One-click MCP Client Setup -->
+        <div class="ob-step-pane" data-ob-step="2">
+          <p class="muted small-text">
+            自动检测本机已安装的 Antigravity / Codex / Claude / Cursor 等 AI 客户端并写入 WorkTrace MCP 配置（原配置自动备份为 <code>.bak</code>）。你也可以跳过此步，稍后在「配置中心 → MCP 接入」中手动配置。
+          </p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-ob-mcp-setup">⚡ 一键检测并接入本机 MCP 客户端</button>
+          </div>
+          <div class="sub-box hidden" id="ob-mcp-result"></div>
+        </div>
+
+        <!-- Step 3: Watched Dirs & Auto-start -->
+        <div class="ob-step-pane" data-ob-step="3">
+          <label class="field">
+            <span>监听工作目录（每行一个本地 Git / 代码目录路径）</span>
+            <textarea id="ob-watched-dirs" rows="4" placeholder="留空则在启动时自动扫描本机常见开发目录中的 Git 仓库"></textarea>
+          </label>
+          <div class="sub-box">
+            <div class="autostart-row">
+              <label class="switch-row">
+                <input type="checkbox" id="ob-auto-start" />
+                <span>Windows 开机自动启动 WorkTrace</span>
+              </label>
+              <div class="autostart-controls">
+                <span class="badge-tag badge-off autostart-badge" id="ob-autostart-badge">检测中...</span>
+                <button type="button" class="btn btn-primary btn-xs hidden" id="btn-ob-autostart-repair">一键修复</button>
+              </div>
+            </div>
+            <div class="muted small-text hidden" id="ob-autostart-msg"></div>
+          </div>
+        </div>
+      </div>
+      <div class="detail-modal-footer ob-modal-footer">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-ob-skip">跳过引导</button>
+        <div class="flex-1"></div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ob-prev">上一步</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-ob-next">下一步</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" id="btn-ob-finish">完成引导</button>
         </div>
       </div>
     </div>

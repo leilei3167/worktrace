@@ -228,6 +228,26 @@
     config: "配置中心与 MCP",
   };
 
+  function switchConfigSubTab(subtab) {
+    const target = subtab || "ai";
+    $$("#cfg-subtabs .cfg-subtab").forEach((btn) => {
+      const active = btn.dataset.cfgTab === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $$(".cfg-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.id === `cfg-pane-${target}`);
+    });
+  }
+
+  function jumpToLlmConfig() {
+    switchTab("config");
+    switchConfigSubTab("ai");
+    setTimeout(() => {
+      $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+  }
+
   function switchTab(tab) {
     state.tab = tab;
     $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
@@ -2991,10 +3011,7 @@
       const emptyBtn = e.target.closest("#btn-wc-empty-action");
       if (emptyBtn) {
         if (emptyBtn.dataset.action === "config") {
-          switchTab("config");
-          setTimeout(() => {
-            $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-          }, 60);
+          jumpToLlmConfig();
         } else {
           const date = $("#wc-date").value || todayStr();
           generateCardsForDate(date, emptyBtn, true);
@@ -3099,12 +3116,7 @@
     $("#btn-im-search").addEventListener("click", loadIMRecords);
 
     // Report
-    $("#btn-go-llm-config").addEventListener("click", () => {
-      switchTab("config");
-      setTimeout(() => {
-        $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 60);
-    });
+    $("#btn-go-llm-config").addEventListener("click", jumpToLlmConfig);
     $$("#rep-type .seg-btn").forEach((b) =>
       b.addEventListener("click", () => {
         $$("#rep-type .seg-btn").forEach((x) => x.classList.remove("active"));
@@ -3181,8 +3193,14 @@
       toast(`已写入每日记忆: ${res.memory_path}`, "success");
     });
 
+    // Config sub-tabs
+    $$("#cfg-subtabs .cfg-subtab").forEach((btn) =>
+      btn.addEventListener("click", () => switchConfigSubTab(btn.dataset.cfgTab))
+    );
+
     // Config & MCP
     $("#btn-save-config").addEventListener("click", saveConfig);
+    $("#btn-reopen-onboarding")?.addEventListener("click", () => openOnboardingWizard(1));
     $("#btn-autostart-refresh")?.addEventListener("click", () => refreshAutoStartStatus(true));
     $("#btn-autostart-repair")?.addEventListener("click", repairAutoStart);
     $("#btn-git-scan-defaults")?.addEventListener("click", () => scanGitDefaults(true));
@@ -3240,10 +3258,7 @@
     });
     $("#wc-llm-trigger-pill")?.addEventListener("click", () => {
       if (!state.llmAutoTrigger?.enabled) {
-        switchTab("config");
-        setTimeout(() => {
-          $("#cfg-llm-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-        }, 60);
+        jumpToLlmConfig();
       }
     });
 
@@ -3287,6 +3302,270 @@
     $("#btn-copy-lark-mcp").addEventListener("click", () =>
       copyText($("#lark-mcp-pre").textContent, "飞书 MCP 配置 JSON")
     );
+
+    // Onboarding banner & 3-step wizard
+    $("#btn-ob-banner-config")?.addEventListener("click", () => openOnboardingWizard(1));
+    $("#btn-ob-banner-dismiss")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/onboarding", {
+          method: "POST",
+          body: JSON.stringify({ banner_dismissed: true }),
+        });
+        applyOnboardingBanner(res);
+      } catch (err) {
+        toast(`操作失败: ${err.message}`, "error");
+      }
+    });
+    $("#btn-ob-prev")?.addEventListener("click", () => setOnboardingStep(onboardingStep - 1));
+    $("#btn-ob-next")?.addEventListener("click", () => handleOnboardingNext());
+    $("#btn-ob-skip")?.addEventListener("click", () => skipOnboarding());
+    $("#ob-modal-close-x")?.addEventListener("click", () => skipOnboarding());
+    $("#btn-ob-finish")?.addEventListener("click", () => finishOnboarding());
+    $("#btn-ob-llm-test")?.addEventListener("click", () => testOnboardingLlm());
+    $("#btn-ob-mcp-setup")?.addEventListener("click", () => runOnboardingMcpSetup());
+    $("#btn-ob-autostart-repair")?.addEventListener("click", () => repairOnboardingAutostart());
+  }
+
+  let onboardingStep = 1;
+  let onboardingAutoChecked = false;
+
+  function applyOnboardingBanner(ob) {
+    const banner = $("#onboarding-llm-banner");
+    if (!banner) return;
+    banner.classList.toggle("hidden", !ob?.show_llm_banner);
+  }
+
+  function setOnboardingStep(step) {
+    onboardingStep = Math.max(1, Math.min(3, Number(step) || 1));
+    $$("#onboarding-modal .ob-step-pane").forEach((pane) => {
+      pane.classList.toggle("active", Number(pane.dataset.obStep) === onboardingStep);
+    });
+    $$("#ob-stepper .ob-step-pill").forEach((pill) => {
+      const idx = Number(pill.dataset.obIndicator);
+      pill.classList.toggle("active", idx === onboardingStep);
+      pill.classList.toggle("done", idx < onboardingStep);
+    });
+    $("#btn-ob-prev")?.classList.toggle("hidden", onboardingStep === 1);
+    $("#btn-ob-next")?.classList.toggle("hidden", onboardingStep === 3);
+    $("#btn-ob-finish")?.classList.toggle("hidden", onboardingStep !== 3);
+  }
+
+  function renderOnboardingAutostart(st) {
+    const badge = $("#ob-autostart-badge");
+    const repairBtn = $("#btn-ob-autostart-repair");
+    const msg = $("#ob-autostart-msg");
+    if (!badge) return;
+    const statusKey = st?.status || "disabled";
+    const labels = {
+      enabled: ["已启用", "badge-on"],
+      disabled: ["未启用", "badge-off"],
+      path_mismatch: ["路径不一致", "badge-warn"],
+      missing_target: ["目标不存在", "badge-warn"],
+      disabled_by_windows: ["被系统启动项禁用", "badge-warn"],
+      unsupported: ["不支持", "badge-off"],
+    };
+    const [text, cls] = labels[statusKey] || ["未启用", "badge-off"];
+    badge.textContent = text;
+    badge.className = `badge-tag autostart-badge ${cls}`;
+    if (repairBtn) {
+      repairBtn.classList.toggle("hidden", !st?.can_auto_repair);
+    }
+    if (msg) {
+      const m = st?.message || "";
+      msg.textContent = m;
+      msg.classList.toggle("hidden", !m);
+    }
+  }
+
+  async function openOnboardingWizard(step = 1) {
+    try {
+      const [cfg, autostart] = await Promise.all([
+        api("/api/config"),
+        api("/api/autostart/status").catch(() => null),
+      ]);
+      state.config = cfg;
+      if ($("#ob-llm-url")) $("#ob-llm-url").value = cfg.llm?.base_url || "";
+      if ($("#ob-llm-model")) $("#ob-llm-model").value = cfg.llm?.model || "";
+      if ($("#ob-llm-key")) $("#ob-llm-key").value = cfg.llm?.api_key || "";
+      if ($("#ob-watched-dirs")) $("#ob-watched-dirs").value = (cfg.watched_dirs || []).join("\n");
+      if ($("#ob-auto-start")) $("#ob-auto-start").checked = Boolean(cfg.server?.auto_start);
+      if ($("#ob-llm-test-status")) $("#ob-llm-test-status").textContent = "";
+      if (autostart) renderOnboardingAutostart(autostart);
+    } catch (err) {
+      toast(`加载引导配置失败: ${err.message}`, "error");
+    }
+    setOnboardingStep(step);
+    $("#onboarding-modal")?.classList.remove("hidden");
+  }
+
+  function closeOnboardingWizard() {
+    $("#onboarding-modal")?.classList.add("hidden");
+  }
+
+  async function saveOnboardingLlmIfEntered() {
+    if (!state.config) return;
+    const url = ($("#ob-llm-url")?.value || "").trim();
+    const model = ($("#ob-llm-model")?.value || "").trim();
+    const key = $("#ob-llm-key")?.value || "";
+    if (!url && !model && !key) return;
+    const cfg = JSON.parse(JSON.stringify(state.config));
+    cfg.llm.base_url = url;
+    cfg.llm.model = model;
+    cfg.llm.api_key = key;
+    if (url || key) {
+      cfg.llm.enabled = true;
+      cfg.llm.assist_extraction = true;
+    }
+    const res = await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
+    state.config = res.config;
+    populateConfigForm(res.config);
+  }
+
+  async function testOnboardingLlm() {
+    const statusEl = $("#ob-llm-test-status");
+    const btn = $("#btn-ob-llm-test");
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = "正在保存并测试连通性...";
+    try {
+      await saveOnboardingLlmIfEntered();
+      const res = await api("/api/llm/test", { method: "POST" });
+      if (res.ok) {
+        if (statusEl) statusEl.textContent = `✅ 连接成功 (${res.model || ""})`;
+        toast("LLM 连接测试成功", "success");
+      } else {
+        if (statusEl) statusEl.textContent = `❌ ${res.message || res.error || "连接失败"}`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `❌ ${err.message}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runOnboardingMcpSetup() {
+    const btn = $("#btn-ob-mcp-setup");
+    const box = $("#ob-mcp-result");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/mcp/auto-setup", {
+        method: "POST",
+        body: JSON.stringify({ client: "all", transport: "http", dry_run: false }),
+      });
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = "";
+        const list = document.createElement("ul");
+        list.className = "muted small-text";
+        (res.configured || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `✅ ${item.client}: ${item.status}`;
+          list.appendChild(li);
+        });
+        (res.skipped || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `⏭️ ${item.client}: 未检测到，已跳过`;
+          list.appendChild(li);
+        });
+        (res.errors || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `❌ ${item.client}: ${item.error}`;
+          list.appendChild(li);
+        });
+        if (!list.children.length) {
+          const li = document.createElement("li");
+          li.textContent = "未检测到可自动配置的 AI 客户端。";
+          list.appendChild(li);
+        }
+        box.appendChild(list);
+      }
+      toast("MCP 自动检测完成", "success");
+    } catch (err) {
+      toast(`MCP 自动接入失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function repairOnboardingAutostart() {
+    const btn = $("#btn-ob-autostart-repair");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/autostart/repair", { method: "POST" });
+      if (res.status) renderOnboardingAutostart(res.status);
+      else {
+        const fresh = await api("/api/autostart/status").catch(() => null);
+        if (fresh) renderOnboardingAutostart(fresh);
+      }
+      toast(res.ok ? "开机自启已修复" : (res.message || "修复失败"), res.ok ? "success" : "error");
+    } catch (err) {
+      toast(`修复失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleOnboardingNext() {
+    if (onboardingStep === 1) {
+      try {
+        await saveOnboardingLlmIfEntered();
+      } catch (err) {
+        toast(`保存 LLM 配置失败: ${err.message}`, "error");
+      }
+    }
+    setOnboardingStep(onboardingStep + 1);
+  }
+
+  async function skipOnboarding() {
+    closeOnboardingWizard();
+    try {
+      const res = await api("/api/onboarding", {
+        method: "POST",
+        body: JSON.stringify({ skipped: true }),
+      });
+      applyOnboardingBanner(res);
+    } catch {
+      // ignore transient error when dismissing
+    }
+  }
+
+  async function finishOnboarding() {
+    try {
+      if (state.config) {
+        const cfg = JSON.parse(JSON.stringify(state.config));
+        if ($("#ob-watched-dirs")) {
+          cfg.watched_dirs = linesToArr($("#ob-watched-dirs").value);
+        }
+        if ($("#ob-auto-start")) {
+          cfg.server.auto_start = $("#ob-auto-start").checked;
+        }
+        const saved = await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
+        state.config = saved.config;
+        populateConfigForm(saved.config);
+      }
+      const res = await api("/api/onboarding", {
+        method: "POST",
+        body: JSON.stringify({ completed: true, skipped: false }),
+      });
+      applyOnboardingBanner(res);
+      closeOnboardingWizard();
+      toast("新手引导已完成", "success");
+    } catch (err) {
+      toast(`保存引导设置失败: ${err.message}`, "error");
+    }
+  }
+
+  async function checkOnboardingOnBoot() {
+    if (onboardingAutoChecked) return;
+    onboardingAutoChecked = true;
+    try {
+      const ob = await api("/api/onboarding");
+      applyOnboardingBanner(ob);
+      if (ob?.should_show_wizard) {
+        openOnboardingWizard(1);
+      }
+    } catch {
+      // ignore if offline during startup
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -3297,6 +3576,7 @@
     $("#rep-date").value = today;
     bindEvents();
     loadDashboard();
+    checkOnboardingOnBoot();
     startAutoRefreshLoop();
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && ($("#dash-date")?.value || todayStr()) === todayStr()) {
