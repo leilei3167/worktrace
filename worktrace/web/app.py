@@ -333,6 +333,30 @@ def create_app(
     def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    def _build_live_context(is_today: bool) -> dict[str, Any]:
+        idle_fn = getattr(win32_utils, "get_idle_seconds", None)
+        locked_fn = getattr(win32_utils, "is_workstation_locked", None)
+        try:
+            idle_sec = float(idle_fn() or 0.0) if callable(idle_fn) else 0.0
+        except Exception:
+            idle_sec = 0.0
+        try:
+            is_locked = bool(locked_fn()) if callable(locked_fn) else False
+        except Exception:
+            is_locked = False
+        win_collector = manager.collectors.get("window")
+        has_active = bool(
+            win_collector is not None and win_collector.is_enabled(manager.config)
+        )
+        return {
+            "current_idle_sec": idle_sec,
+            "is_paused": manager.privacy.is_paused(),
+            "is_locked": is_locked,
+            "afk_threshold_sec": float(manager.config.collectors.window.afk_threshold_sec),
+            "is_today": is_today,
+            "has_active_collectors": has_active,
+        }
+
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
         payload = manager.status()
@@ -345,13 +369,43 @@ def create_app(
         }
         payload["llm_configured"] = manager.llm_summarizer.is_configured()
         payload["report_prompt"] = manager.config.llm.report_prompt
+        today = _local_today()
+        today_summary = manager.aggregator.get_work_summary(
+            today,
+            today,
+            include_raw_details=False,
+            live_context=_build_live_context(is_today=True),
+        )
+        payload["live_duration"] = today_summary.get("live_duration")
         return payload
+
+    @app.get("/api/summary")
+    def get_summary(
+        date: Optional[str] = Query(default=None),
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        include_raw_details: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        today = _local_today()
+        start = (start_date or date or "").strip()[:10] or today
+        end = (end_date or start).strip()[:10] or start
+        is_today = start == today and end == today
+        return manager.aggregator.get_work_summary(
+            start,
+            end,
+            include_raw_details=include_raw_details,
+            live_context=_build_live_context(is_today=is_today),
+        )
 
     @app.get("/api/dashboard")
     def get_dashboard(date: Optional[str] = Query(default=None)) -> dict[str, Any]:
-        target = (date or "").strip()[:10] or _local_today()
+        today = _local_today()
+        target = (date or "").strip()[:10] or today
         summary = manager.aggregator.get_work_summary(
-            target, target, include_raw_details=False
+            target,
+            target,
+            include_raw_details=False,
+            live_context=_build_live_context(is_today=(target == today)),
         )
         cards = db.query_work_cards(start_date=target, end_date=target, limit=50)
         return {
