@@ -108,9 +108,13 @@ After restarting or reloading MCP tools in your AI client, call:
 1. `get_collector_status()` — confirms all 10 collectors and database connectivity.
 2. `get_work_summary()` — returns today's structured work summary.
 
-Available MCP Tools (7):
+Available MCP Tools (11):
+- `get_work_cards`
+- `find_related_work`
+- `get_record_detail`
 - `get_work_summary`
 - `generate_report_context`
+- `get_saved_reports`
 - `search_activities`
 - `get_timeline`
 - `get_ai_sessions`

@@ -18,7 +18,6 @@ from worktrace.collectors.feishu_collector import (
     FeishuLocalCollector,
     _FeishuSession,
 )
-from worktrace.collectors.manager import CollectorManager
 from worktrace.collectors.ocr_collector import (
     ScreenContentCollector,
     capture_redacted_screenshot_jpeg_b64,
@@ -81,7 +80,7 @@ def test_db_window_search_delete_cards_and_item_detail(tmp_path: Path) -> None:
     assert hits[0]["source_id"] == win_id
 
     # 2. delete_work_cards_for_date
-    c1 = db.insert_work_card(
+    db.insert_work_card(
         date=day,
         start_time="09:00",
         end_time="10:00",
@@ -322,7 +321,7 @@ def test_aggregator_card_dedup_and_llm_report_and_multimodal_extract(
     db = WorkTraceDB(tmp_path / "worktrace.db")
     day = "2026-12-19"
     # Insert duplicate work cards with same (date, start_time, end_time, title)
-    c_old = db.insert_work_card(
+    db.insert_work_card(
         date=day, start_time="09:00", end_time="10:00", title="同一任务", summary="old", generated_by="rule"
     )
     c_new = db.insert_work_card(
@@ -471,11 +470,11 @@ def test_web_api_v013_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
     with TestClient(app) as client:
         db: WorkTraceDB = app.state.db
-        today = db.query_work_cards(limit=1)  # empty
+        db.query_work_cards(limit=1)  # empty
         from datetime import datetime
 
         day = datetime.now().astimezone().date().isoformat()
-        win_id = db.upsert_window_heartbeat(
+        db.upsert_window_heartbeat(
             timestamp=f"{day}T09:00:00+08:00",
             process_name="chrome.exe",
             app_name="Chrome",

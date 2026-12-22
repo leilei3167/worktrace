@@ -19,12 +19,12 @@ from worktrace.collectors.ocr_collector import (
     compute_dhash,
     hamming_distance,
 )
+from worktrace.collectors.win32_utils import WindowInfo
 from worktrace.collectors.window_collector import (
     WindowCollector,
     classify_window,
     extract_project_hint,
 )
-from worktrace.collectors.win32_utils import WindowInfo
 from worktrace.config import AppConfig
 from worktrace.privacy import PrivacyGuard
 from worktrace.storage.db import WorkTraceDB

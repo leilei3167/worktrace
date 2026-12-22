@@ -27,6 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.8.0",
 ]
 
 [project.scripts]
@@ -40,3 +42,18 @@ include = ["worktrace*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "unit: fast pure-logic tests without OS/network/subprocess side effects",
+    "integration: tests exercising storage, FastAPI, or MCP seams together",
+    "contract: cross-artifact consistency and anti-drift checks",
+    "e2e: end-to-end workflows and executable smoke paths",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [".venv", "build", "build_*", "dist", "dist_*", ".scratch"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "B008"]

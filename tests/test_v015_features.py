@@ -14,10 +14,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import worktrace
+from worktrace.collectors import win32_utils
 from worktrace.collectors.feishu_collector import FeishuLocalCollector, _FeishuSession
 from worktrace.collectors.git_file_collector import (
     GitCommitsCollector,
-    detect_local_git_identity,
     discover_common_workspace_dirs,
     discover_git_repos,
 )
@@ -30,7 +30,6 @@ from worktrace.collectors.ocr_collector import (
     _is_visual_priority_process,
 )
 from worktrace.collectors.window_collector import WindowCollector
-from worktrace.collectors import win32_utils
 from worktrace.config import AppConfig
 from worktrace.privacy import PrivacyGuard
 from worktrace.services.aggregator import WorkAggregator

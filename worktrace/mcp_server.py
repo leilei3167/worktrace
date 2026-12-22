@@ -16,7 +16,13 @@ except ImportError:  # pragma: no cover - fallback for mcp 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
 
 from worktrace.config import AppConfig, get_data_dir, load_config
-from worktrace.services.aggregator import WorkAggregator, _card_dedup_key, _card_sort_key, _resolve_time_point, _safe_json_list
+from worktrace.services.aggregator import (
+    WorkAggregator,
+    _card_dedup_key,
+    _card_sort_key,
+    _resolve_time_point,
+    _safe_json_list,
+)
 from worktrace.storage.db import WorkTraceDB
 
 _REL_DAYS_RE = re.compile(r"^-?(\d+)d$", re.IGNORECASE)
