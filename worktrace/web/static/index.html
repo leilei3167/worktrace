@@ -456,10 +456,18 @@
                 <label class="field"><span>Git 轮询 (分钟)</span><input type="number" min="1" id="cfg-git-poll" /></label>
               </div>
 
-              <label class="switch-row">
-                <input type="checkbox" id="cfg-auto-start" />
-                <span>Windows 开机自动启动 WorkTrace（写入当前用户启动项）</span>
-              </label>
+              <div class="autostart-row">
+                <label class="switch-row">
+                  <input type="checkbox" id="cfg-auto-start" />
+                  <span>Windows 开机自动启动 WorkTrace（写入当前用户启动项）</span>
+                </label>
+                <div class="autostart-controls">
+                  <span class="badge-tag badge-off autostart-badge" id="autostart-status-badge">未启用</span>
+                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-autostart-repair">一键修复</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-autostart-refresh">重新校验</button>
+                </div>
+              </div>
+              <div class="muted small-text hidden" id="autostart-status-msg"></div>
             </div>
           </div>
 

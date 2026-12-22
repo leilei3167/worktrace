@@ -458,7 +458,23 @@ textarea { resize: vertical; }
 }
 .badge-on { background: var(--success-bg); color: var(--success-text); }
 .badge-off { background: #f1f5f9; color: var(--text-muted); }
+.badge-warn { background: var(--warning-bg); color: var(--warning-text); }
 .badge-err { background: var(--danger-bg); color: var(--danger-text); }
+.autostart-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.autostart-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.autostart-badge {
+  white-space: nowrap;
+}
 
 /* Lists & Timeline */
 .stack-list { display: flex; flex-direction: column; gap: 14px; }
