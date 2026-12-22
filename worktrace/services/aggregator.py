@@ -12,6 +12,13 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from worktrace.config import get_data_dir
+from worktrace.services.duration import (
+    build_live_duration_snapshot,
+    compute_event_clipped_duration,
+    format_duration_compact,
+    format_duration_hms,
+    resolve_day_bounds,
+)
 from worktrace.storage.db import WorkTraceDB
 
 
@@ -140,20 +147,46 @@ class WorkAggregator:
     # ------------------------------------------------------------------
     # Core aggregation
     # ------------------------------------------------------------------
+    def build_summary(
+        self,
+        start_date: str,
+        end_date: str,
+        include_raw_details: bool = False,
+        live_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Alias for ``get_work_summary`` exposing clipped totals and ``live_duration``."""
+        return self.get_work_summary(
+            start_date=start_date,
+            end_date=end_date,
+            include_raw_details=include_raw_details,
+            live_context=live_context,
+        )
+
     def get_work_summary(
         self,
         start_date: str,
         end_date: str,
         include_raw_details: bool = False,
+        live_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Aggregate all activity tables across ``[start_date, end_date]``."""
         start = (start_date or "").strip() or _local_today()
         end = (end_date or "").strip() or start
+        local_tz = _local_now().tzinfo
+        range_start, range_end = resolve_day_bounds(start, end, tz=local_tz)
+        today_str = _local_today()
+        is_today = start == today_str and end == today_str
 
-        # 1. Window events (active vs AFK, top apps, top domains/URLs, top projects)
-        window_events = self.db.query_window_events(
-            start_date=start, end_date=end, include_afk=True, limit=5000
-        )
+        # 1. Window events (cross-midnight clipped, active vs AFK, top apps, top domains/URLs, top projects)
+        query_overlapping = getattr(self.db, "query_window_events_overlapping", None)
+        if callable(query_overlapping):
+            window_events = query_overlapping(
+                start_date=start, end_date=end, include_afk=True, limit=5000
+            )
+        else:
+            window_events = self.db.query_window_events(
+                start_date=start, end_date=end, include_afk=True, limit=5000
+            )
         active_sec = 0.0
         afk_sec = 0.0
         app_durations: dict[tuple[str, str], float] = defaultdict(float)
@@ -162,7 +195,11 @@ class WorkAggregator:
         project_durations: dict[str, float] = defaultdict(float)
 
         for ev in window_events:
-            dur = _event_duration_sec(ev)
+            dur = compute_event_clipped_duration(
+                ev, range_start, range_end, fallback_tz=local_tz
+            )
+            if dur <= 0.0:
+                continue
             is_afk = bool(ev.get("is_afk"))
             if is_afk:
                 afk_sec += dur
@@ -371,13 +408,29 @@ class WorkAggregator:
             file_counts.values(), key=lambda x: x["event_count"], reverse=True
         )[:25]
 
+        ctx = live_context or {}
+        live_duration = build_live_duration_snapshot(
+            total_active_sec=active_sec,
+            total_afk_sec=afk_sec,
+            server_ts=ctx.get("server_ts"),
+            current_idle_sec=float(ctx.get("current_idle_sec") or 0.0),
+            is_paused=bool(ctx.get("is_paused", False)),
+            is_locked=bool(ctx.get("is_locked", False)),
+            afk_threshold_sec=float(ctx.get("afk_threshold_sec", 180.0)),
+            is_today=bool(ctx.get("is_today", is_today)),
+            has_active_collectors=bool(ctx.get("has_active_collectors", True)),
+        )
+
         summary: dict[str, Any] = {
             "start_date": start,
             "end_date": end,
             "total_active_sec": round(active_sec, 1),
             "total_afk_sec": round(afk_sec, 1),
-            "total_active_formatted": _format_duration(active_sec),
-            "total_afk_formatted": _format_duration(afk_sec),
+            "total_active_formatted": format_duration_compact(active_sec),
+            "total_afk_formatted": format_duration_compact(afk_sec),
+            "total_active_hms": format_duration_hms(active_sec),
+            "total_afk_hms": format_duration_hms(afk_sec),
+            "live_duration": live_duration,
             "top_apps": top_apps,
             "top_domains": top_domains,
             "top_urls": top_urls,

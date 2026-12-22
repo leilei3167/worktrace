@@ -147,6 +147,24 @@ if _IS_WINDOWS:
     _user32.GetClipboardData.argtypes = [wintypes.UINT]
     _user32.GetClipboardData.restype = wintypes.HANDLE
 
+    _user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _user32.OpenInputDesktop.restype = wintypes.HANDLE
+
+    _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    _user32.CloseDesktop.restype = wintypes.BOOL
+
+    _user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+    _DESKTOP_SWITCHDESKTOP = 0x0100
+    _UOI_NAME = 2
+
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
 
@@ -261,6 +279,38 @@ def get_idle_seconds() -> float:
         return elapsed_ms / 1000.0
     except Exception:
         return 0.0
+
+
+_LOCK_PROCESSES = frozenset({"lockapp.exe", "logonui.exe"})
+
+
+def is_workstation_locked(info: Optional[WindowInfo] = None) -> bool:
+    """Return True if the Windows workstation appears locked (LockApp/LogonUI or non-Default desktop)."""
+    if info is not None and (info.process_name or "").strip().lower() in _LOCK_PROCESSES:
+        return True
+    if not _IS_WINDOWS:
+        return False
+    try:
+        hdesk = _user32.OpenInputDesktop(0, False, _DESKTOP_SWITCHDESKTOP)
+        if not hdesk:
+            return True
+        try:
+            needed = wintypes.DWORD(0)
+            buf = ctypes.create_unicode_buffer(128)
+            ok = _user32.GetUserObjectInformationW(
+                hdesk,
+                _UOI_NAME,
+                buf,
+                ctypes.sizeof(buf),
+                ctypes.byref(needed),
+            )
+            if ok and buf.value:
+                return buf.value.strip().lower() != "default"
+            return False
+        finally:
+            _user32.CloseDesktop(hdesk)
+    except Exception:
+        return False
 
 
 def get_clipboard_sequence_number() -> int:

@@ -383,18 +383,19 @@ class WorkTraceDB:
                 "SELECT * FROM window_events ORDER BY id DESC LIMIT 1"
             ).fetchone()
 
-            if last is not None and (
-                last["process_name"] == process_name
-                and last["window_title"] == window_title
-                and last["url"] == url
-                and last["is_afk"] == afk_int
-            ):
+            if last is not None:
                 last_end_dt = _parse_iso(last["ended_at"])
                 cur_dt = _parse_iso(timestamp)
                 start_dt = _parse_iso(last["started_at"])
+                same_window = (
+                    last["process_name"] == process_name
+                    and last["window_title"] == window_title
+                    and last["url"] == url
+                    and last["is_afk"] == afk_int
+                )
                 if last_end_dt and cur_dt and start_dt:
                     gap = (cur_dt - last_end_dt).total_seconds()
-                    if -2.0 <= gap <= heartbeat_gap_sec:
+                    if same_window and -2.0 <= gap <= heartbeat_gap_sec:
                         new_end_dt = max(last_end_dt, cur_dt)
                         new_ended_at = (
                             timestamp if cur_dt >= last_end_dt else last["ended_at"]
@@ -442,6 +443,12 @@ class WorkTraceDB:
                         )
                         conn.commit()
                         return int(last["id"])
+                    if not same_window and 0.0 < gap <= heartbeat_gap_sec:
+                        closed_duration = max(0.0, (cur_dt - start_dt).total_seconds())
+                        conn.execute(
+                            "UPDATE window_events SET ended_at = ?, duration_sec = ? WHERE id = ?",
+                            (timestamp, closed_duration, last["id"]),
+                        )
 
             cur = conn.execute(
                 """
@@ -483,6 +490,91 @@ class WorkTraceDB:
             )
             conn.commit()
             return row_id
+
+    def backfill_afk_window(
+        self,
+        *,
+        before_id: int,
+        now_iso: str,
+        idle_sec: float,
+        afk_threshold_sec: float,
+        heartbeat_gap_sec: float = 30.0,
+    ) -> int:
+        """Reclassify trailing active wait-window events before ``before_id`` to AFK.
+
+        Bounded by ``min(idle_sec, afk_threshold_sec)``, local day boundary of ``now_iso``,
+        and any sleep gap ``> heartbeat_gap_sec``.
+        """
+        now_dt = _parse_iso(now_iso)
+        window_sec = min(max(0.0, float(idle_sec or 0.0)), max(0.0, float(afk_threshold_sec or 0.0)))
+        if now_dt is None or window_sec <= 0.0 or before_id <= 0:
+            return 0
+
+        day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff = max(now_dt - timedelta(seconds=window_sec), day_start)
+        cutoff_iso = cutoff.isoformat()
+        gap_limit = max(0.0, float(heartbeat_gap_sec or 30.0))
+
+        affected = 0
+        with self._write_lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                "SELECT * FROM window_events WHERE id < ? ORDER BY id DESC LIMIT 100",
+                (int(before_id),),
+            ).fetchall()
+
+            cursor_dt = now_dt
+            for row in rows:
+                if row["is_afk"]:
+                    break
+                ev_start = _parse_iso(row["started_at"])
+                ev_end = _parse_iso(row["ended_at"])
+                if ev_start is None or ev_end is None:
+                    break
+                if (cursor_dt - ev_end).total_seconds() > gap_limit:
+                    break
+                if ev_end <= cutoff:
+                    break
+
+                if ev_start >= cutoff:
+                    conn.execute(
+                        "UPDATE window_events SET is_afk = 1, category = 'afk' WHERE id = ?",
+                        (row["id"],),
+                    )
+                    affected += 1
+                    cursor_dt = ev_start
+                else:
+                    # Straddles cutoff: keep [ev_start, cutoff] active, split [cutoff, ev_end] to AFK.
+                    active_dur = max(0.0, (cutoff - ev_start).total_seconds())
+                    afk_dur = max(0.0, (ev_end - cutoff).total_seconds())
+                    conn.execute(
+                        "UPDATE window_events SET ended_at = ?, duration_sec = ? WHERE id = ?",
+                        (cutoff_iso, active_dur, row["id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO window_events (
+                            started_at, ended_at, duration_sec, process_name, app_name,
+                            window_title, url, category, is_afk, project_hint
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'afk', 1, ?)
+                        """,
+                        (
+                            cutoff_iso,
+                            row["ended_at"],
+                            afk_dur,
+                            row["process_name"],
+                            row["app_name"],
+                            row["window_title"],
+                            row["url"],
+                            row["project_hint"],
+                        ),
+                    )
+                    affected += 1
+                    break
+
+            if affected > 0:
+                conn.commit()
+        return affected
 
     # ------------------------------------------------------------------
     # OCR / UIA semantic records
@@ -1250,6 +1342,32 @@ class WorkTraceDB:
         return self._query_table(
             "window_events", "started_at", start_date, end_date, clauses, limit=limit
         )
+
+    def query_window_events_overlapping(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        include_afk: bool = True,
+        limit: int = 5000,
+    ) -> list[dict[str, Any]]:
+        """Return window events whose interval overlaps ``[start_date, end_date]``."""
+        clauses = [] if include_afk else ["is_afk = 0"]
+        params: list[Any] = []
+        start_bound = _normalize_date_bound(start_date, end_of_day=False)
+        end_bound = _normalize_date_bound(end_date, end_of_day=True)
+        if start_bound:
+            clauses.append("ended_at >= ?")
+            params.append(start_bound)
+        if end_bound:
+            clauses.append("started_at <= ?")
+            params.append(end_bound)
+        sql = "SELECT * FROM window_events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY started_at DESC, id DESC LIMIT ?"
+        params.append(limit)
+        conn = self._get_conn()
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def query_ocr_records(
         self,

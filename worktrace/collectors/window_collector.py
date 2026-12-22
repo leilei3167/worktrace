@@ -186,13 +186,39 @@ class WindowCollector(BaseCollector):
 
     def _collect_once(self) -> dict[str, Any]:
         info = win32_utils.get_foreground_window_info()
+        win_cfg = self._config.collectors.window
+        ts_iso = win32_utils.now_iso()
+        proc_lower = (info.process_name or "").strip().lower()
+        locked_fn = getattr(win32_utils, "is_workstation_locked", None)
+        is_locked = proc_lower in {"lockapp.exe", "logonui.exe"} or (
+            bool(locked_fn(info)) if callable(locked_fn) else False
+        )
+        if is_locked:
+            row_id = self._db.upsert_window_heartbeat(
+                timestamp=ts_iso,
+                process_name="LockScreen",
+                app_name="Screen Lock",
+                window_title="Locked",
+                url="",
+                category="afk",
+                is_afk=True,
+                project_hint="",
+                heartbeat_gap_sec=float(win_cfg.heartbeat_gap_sec),
+            )
+            return {
+                "row_id": row_id,
+                "process_name": "LockScreen",
+                "category": "afk",
+                "is_afk": True,
+                "is_locked": True,
+            }
+
         if not info.process_name and not info.window_title:
             return {"skipped": "no_window"}
         if (info.window_title or "").strip().lower() in _NOISE_WINDOW_TITLES:
             return {"skipped": "noise_window"}
 
         idle_sec = win32_utils.get_idle_seconds()
-        win_cfg = self._config.collectors.window
         is_afk = idle_sec >= float(win_cfg.afk_threshold_sec)
 
         url = win32_utils.extract_browser_url(info.hwnd, info.process_name)
@@ -210,7 +236,7 @@ class WindowCollector(BaseCollector):
         project_hint = extract_project_hint(info.process_name, safe_title)
 
         row_id = self._db.upsert_window_heartbeat(
-            timestamp=win32_utils.now_iso(),
+            timestamp=ts_iso,
             process_name=info.process_name,
             app_name=info.app_name,
             window_title=safe_title,
@@ -220,9 +246,18 @@ class WindowCollector(BaseCollector):
             project_hint=project_hint,
             heartbeat_gap_sec=float(win_cfg.heartbeat_gap_sec),
         )
+        if is_afk:
+            self._db.backfill_afk_window(
+                before_id=row_id,
+                now_iso=ts_iso,
+                idle_sec=idle_sec,
+                afk_threshold_sec=float(win_cfg.afk_threshold_sec),
+                heartbeat_gap_sec=float(win_cfg.heartbeat_gap_sec),
+            )
         return {
             "row_id": row_id,
             "process_name": info.process_name,
             "category": category,
             "is_afk": is_afk,
+            "is_locked": False,
         }

@@ -1000,6 +1000,135 @@
     }
   }
 
+  // Live duration ticking counter (today only)
+  const MAX_TICK_DELTA_SEC = 5.0;
+  const LIVE_SYNC_INTERVAL_MS = 30000;
+  const liveDurationState = {
+    state: "idle",
+    totalActiveSec: 0,
+    totalAfkSec: 0,
+    isToday: false,
+    lastTickMs: 0,
+    tickTimer: null,
+    syncTimer: null,
+  };
+
+  function formatDurationHms(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds || 0)));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return `${h}h ${m}m ${s}s`;
+  }
+
+  function renderLiveDurationBadge(liveState, isToday) {
+    const badge = $("#m-active-badge");
+    if (!badge) return;
+    if (!isToday || liveState === "idle") {
+      badge.className = "live-status-badge hidden";
+      badge.textContent = "";
+      return;
+    }
+    if (liveState === "active") {
+      badge.className = "live-status-badge is-active";
+      badge.textContent = "活跃中";
+    } else if (liveState === "afk") {
+      badge.className = "live-status-badge is-afk";
+      badge.textContent = "AFK中";
+    } else if (liveState === "paused") {
+      badge.className = "live-status-badge is-paused";
+      badge.textContent = "已暂停";
+    } else {
+      badge.className = "live-status-badge hidden";
+      badge.textContent = "";
+    }
+  }
+
+  function stopLiveDurationTimers() {
+    if (liveDurationState.tickTimer) {
+      clearInterval(liveDurationState.tickTimer);
+      liveDurationState.tickTimer = null;
+    }
+    if (liveDurationState.syncTimer) {
+      clearInterval(liveDurationState.syncTimer);
+      liveDurationState.syncTimer = null;
+    }
+  }
+
+  function renderLiveDurationValues() {
+    const activeEl = $("#m-active");
+    const afkEl = $("#m-afk");
+    if (activeEl) activeEl.textContent = formatDurationHms(liveDurationState.totalActiveSec);
+    if (afkEl) afkEl.textContent = formatDurationHms(liveDurationState.totalAfkSec);
+  }
+
+  async function syncLiveDurationFromServer() {
+    const date = $("#dash-date")?.value || todayStr();
+    if (date !== todayStr()) {
+      stopLiveDurationTimers();
+      return;
+    }
+    try {
+      const summary = await api(`/api/summary?date=${encodeURIComponent(date)}`);
+      if (summary && summary.live_duration) {
+        applyLiveDurationSnapshot(summary.live_duration, summary);
+      }
+    } catch (_) {
+      // Ignore transient network errors; next tick/sync will retry.
+    }
+  }
+
+  function applyLiveDurationSnapshot(live, summaryFallback) {
+    const selectedDate = $("#dash-date")?.value || todayStr();
+    const isToday = Boolean(live && live.is_today) && selectedDate === todayStr();
+    if (!isToday) {
+      stopLiveDurationTimers();
+      liveDurationState.isToday = false;
+      liveDurationState.state = "idle";
+      renderLiveDurationBadge("idle", false);
+      $("#m-active").textContent = (summaryFallback && summaryFallback.total_active_formatted) || "0s";
+      $("#m-afk").textContent = (summaryFallback && summaryFallback.total_afk_formatted) || "0s";
+      return;
+    }
+
+    liveDurationState.isToday = true;
+    liveDurationState.state = live.state || "idle";
+    liveDurationState.totalActiveSec = Number(live.total_active_sec || 0);
+    liveDurationState.totalAfkSec = Number(live.total_afk_sec || 0);
+    liveDurationState.lastTickMs = Date.now();
+
+    renderLiveDurationBadge(liveDurationState.state, true);
+    renderLiveDurationValues();
+
+    if (!liveDurationState.tickTimer) {
+      liveDurationState.tickTimer = setInterval(() => {
+        if (!liveDurationState.isToday) {
+          stopLiveDurationTimers();
+          return;
+        }
+        const nowMs = Date.now();
+        const rawDeltaSec = Math.max(0, (nowMs - liveDurationState.lastTickMs) / 1000);
+        liveDurationState.lastTickMs = nowMs;
+        // Cap delta to avoid inflating counters across browser throttling or PC sleep jumps.
+        const deltaSec = Math.min(rawDeltaSec, MAX_TICK_DELTA_SEC);
+        if (liveDurationState.state === "active") {
+          liveDurationState.totalActiveSec += deltaSec;
+        } else if (liveDurationState.state === "afk") {
+          liveDurationState.totalAfkSec += deltaSec;
+        }
+        renderLiveDurationValues();
+      }, 1000);
+    }
+
+    if (!liveDurationState.syncTimer) {
+      liveDurationState.syncTimer = setInterval(() => {
+        if (document.visibilityState === "visible") {
+          syncLiveDurationFromServer();
+        }
+      }, LIVE_SYNC_INTERVAL_MS);
+    }
+  }
+
   // Tab 1: Dashboard
   async function loadDashboard() {
     const date = $("#dash-date").value || todayStr();
@@ -1008,8 +1137,14 @@
       const s = data.summary || {};
       updatePrivacyUI(data.status);
 
-      $("#m-active").textContent = s.total_active_formatted || "0s";
-      $("#m-afk").textContent = s.total_afk_formatted || "0s";
+      if (s.live_duration) {
+        applyLiveDurationSnapshot(s.live_duration, s);
+      } else {
+        stopLiveDurationTimers();
+        renderLiveDurationBadge("idle", false);
+        $("#m-active").textContent = s.total_active_formatted || "0s";
+        $("#m-afk").textContent = s.total_afk_formatted || "0s";
+      }
       $("#m-ai").textContent = String((s.ai_sessions || []).length);
       const imCount = Object.values(s.im_activities || {}).reduce(
         (acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0),
@@ -3092,5 +3227,10 @@
     bindEvents();
     loadDashboard();
     startAutoRefreshLoop();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && ($("#dash-date")?.value || todayStr()) === todayStr()) {
+        syncLiveDurationFromServer();
+      }
+    });
   });
 })();
