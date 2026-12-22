@@ -655,6 +655,23 @@ class WorkAggregator:
         summary = self.get_work_summary(
             s_date, e_date, include_raw_details=(resolved_style == "detailed")
         )
+        saved_daily_reports: list[dict[str, Any]] = []
+        if rtype == "weekly":
+            saved_daily = self.db.get_best_daily_reports_in_range(s_date, e_date)
+            saved_daily_reports = [
+                {
+                    "id": r["id"],
+                    "date": r["report_date"],
+                    "source": r["source"],
+                    "source_label": "手动生成" if r["source"] == "manual" else "AI 自动生成",
+                    "updated_at": r["updated_at"],
+                    "markdown": str(r["markdown"] or "")[:2000],
+                }
+                for r in saved_daily
+            ]
+            if saved_daily_reports:
+                summary["saved_daily_reports"] = saved_daily_reports
+
         custom_prompt = (user_report_prompt or "").strip()
 
         if custom_prompt:
@@ -686,7 +703,13 @@ class WorkAggregator:
                 "优先体现 work_cards 与 [手动记录]，时间统计保持与 summary 一致。"
             )
 
-        return {
+        if saved_daily_reports:
+            instructions_for_agent += (
+                "\n4. 【周报参考】本次返回包含 `saved_daily_reports`（本周已保存的每日日报，手动生成版本优先级更高），"
+                "请优先结合这些已保存日报与 `work_cards` 汇总本周核心脉络与产出，并补充遗漏细节。"
+            )
+
+        result: dict[str, Any] = {
             "report_type": rtype,
             "style": resolved_style,
             "start_date": s_date,
@@ -698,6 +721,9 @@ class WorkAggregator:
             "summary": summary,
             "markdown_draft": markdown_draft,
         }
+        if rtype == "weekly":
+            result["saved_daily_reports"] = saved_daily_reports
+        return result
 
     # ------------------------------------------------------------------
     # Dedicated work-cards timeline (cross-midnight safe)

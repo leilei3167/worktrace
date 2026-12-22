@@ -23,6 +23,7 @@ _TABLE_META: dict[str, tuple[str, Optional[str]]] = {
     "im_activities": ("timestamp", "im_activity"),
     "git_and_file_events": ("timestamp", "git_file"),
     "work_cards": ("date", "work_card"),
+    "saved_reports": ("report_date", "saved_report"),
 }
 
 _RAW_TABLES = [
@@ -50,6 +51,8 @@ _SOURCE_ALIASES: dict[str, str] = {
     "git_file": "git_file",
     "card": "work_card",
     "work_card": "work_card",
+    "report": "saved_report",
+    "saved_report": "saved_report",
 }
 
 _SCHEMA_SQL = """
@@ -175,6 +178,23 @@ CREATE TABLE IF NOT EXISTS work_cards (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_work_cards_date ON work_cards(date);
+
+CREATE TABLE IF NOT EXISTS saved_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_type TEXT NOT NULL DEFAULT 'daily',
+    report_date TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    style TEXT NOT NULL DEFAULT 'concise',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_used TEXT NOT NULL DEFAULT '',
+    markdown TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saved_reports_type_date ON saved_reports(report_type, report_date);
+CREATE INDEX IF NOT EXISTS idx_saved_reports_range ON saved_reports(start_date, end_date);
 
 CREATE TABLE IF NOT EXISTS app_state (
     key TEXT PRIMARY KEY,
@@ -1854,6 +1874,8 @@ class WorkTraceDB:
             "file_deleted": ("git_and_file_events", "git_file"),
             "work_card": ("work_cards", "work_card"),
             "card": ("work_cards", "work_card"),
+            "saved_report": ("saved_reports", "saved_report"),
+            "report": ("saved_reports", "saved_report"),
         }
         entry = source_map.get(norm)
         if entry is None:
@@ -1902,6 +1924,256 @@ class WorkTraceDB:
             )
             conn.commit()
             return int(cur.rowcount) > 0
+
+    # ------------------------------------------------------------------
+    # Saved reports (daily / weekly persistence & calendar history)
+    # ------------------------------------------------------------------
+    def insert_saved_report(
+        self,
+        *,
+        report_type: str,
+        report_date: str,
+        start_date: str,
+        end_date: str,
+        markdown: str,
+        source: str = "manual",
+        style: str = "concise",
+        model: str = "",
+        prompt_used: str = "",
+        created_at: Optional[str] = None,
+    ) -> int:
+        rtype = (report_type or "daily").strip().lower()
+        rdate = (report_date or start_date or "").strip()[:10]
+        sdate = (start_date or rdate).strip()[:10]
+        edate = (end_date or sdate).strip()[:10]
+        src = (source or "manual").strip() or "manual"
+        st = (style or "concise").strip() or "concise"
+        mdl = (model or "").strip()
+        prompt_str = str(prompt_used or "")
+        md_str = str(markdown or "")
+        now_iso = created_at or datetime.now().astimezone().isoformat()
+        label = "周报" if rtype == "weekly" else "日报"
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                """
+                INSERT INTO saved_reports (
+                    report_type, report_date, start_date, end_date,
+                    source, style, model, prompt_used, markdown,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rtype,
+                    rdate,
+                    sdate,
+                    edate,
+                    src,
+                    st,
+                    mdl,
+                    prompt_str,
+                    md_str,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+            self._upsert_search_index(
+                conn,
+                source_type="saved_report",
+                source_id=row_id,
+                timestamp=rdate,
+                title=f"[{label}] {rdate}",
+                body=md_str,
+                metadata={
+                    "report_type": rtype,
+                    "report_date": rdate,
+                    "start_date": sdate,
+                    "end_date": edate,
+                    "source": src,
+                    "style": st,
+                    "model": mdl,
+                },
+            )
+            conn.commit()
+            return row_id
+
+    def update_saved_report(
+        self,
+        report_id: int,
+        *,
+        markdown: str,
+        source: Optional[str] = None,
+    ) -> bool:
+        now_iso = datetime.now().astimezone().isoformat()
+        md_str = str(markdown or "")
+        with self._write_lock:
+            conn = self._get_conn()
+            existing = conn.execute(
+                "SELECT * FROM saved_reports WHERE id = ?",
+                (int(report_id),),
+            ).fetchone()
+            if existing is None:
+                return False
+            new_source = (source.strip() if isinstance(source, str) and source.strip() else str(existing["source"]))
+            conn.execute(
+                "UPDATE saved_reports SET markdown = ?, source = ?, updated_at = ? WHERE id = ?",
+                (md_str, new_source, now_iso, int(report_id)),
+            )
+            rtype = str(existing["report_type"])
+            rdate = str(existing["report_date"])
+            label = "周报" if rtype == "weekly" else "日报"
+            self._upsert_search_index(
+                conn,
+                source_type="saved_report",
+                source_id=int(report_id),
+                timestamp=rdate,
+                title=f"[{label}] {rdate}",
+                body=md_str,
+                metadata={
+                    "report_type": rtype,
+                    "report_date": rdate,
+                    "start_date": str(existing["start_date"]),
+                    "end_date": str(existing["end_date"]),
+                    "source": new_source,
+                    "style": str(existing["style"]),
+                    "model": str(existing["model"]),
+                },
+            )
+            conn.commit()
+            return True
+
+    def delete_saved_report(self, report_id: int) -> bool:
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute(
+                "DELETE FROM search_index WHERE source_type = 'saved_report' AND source_id = ?",
+                (int(report_id),),
+            )
+            cur = conn.execute(
+                "DELETE FROM saved_reports WHERE id = ?",
+                (int(report_id),),
+            )
+            conn.commit()
+            return int(cur.rowcount) > 0
+
+    def get_saved_report(self, report_id: int) -> Optional[dict[str, Any]]:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT * FROM saved_reports WHERE id = ?",
+            (int(report_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def query_saved_reports(
+        self,
+        *,
+        report_type: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        source: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if report_type and report_type.strip():
+            clauses.append("report_type = ?")
+            params.append(report_type.strip().lower())
+        if source and source.strip():
+            clauses.append("source = ?")
+            params.append(source.strip())
+        if start_date and start_date.strip():
+            clauses.append("end_date >= ?")
+            params.append(start_date.strip()[:10])
+        if end_date and end_date.strip():
+            clauses.append("start_date <= ?")
+            params.append(end_date.strip()[:10])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit or 100)))
+        conn = self._get_conn()
+        rows = conn.execute(
+            f"""
+            SELECT * FROM saved_reports
+            {where_sql}
+            ORDER BY report_date DESC, updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_saved_report_for_date(self, report_type: str, report_date: str) -> bool:
+        rtype = (report_type or "daily").strip().lower()
+        rdate = (report_date or "").strip()[:10]
+        if not rdate:
+            return False
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT 1 FROM saved_reports WHERE report_type = ? AND report_date = ? LIMIT 1",
+            (rtype, rdate),
+        ).fetchone()
+        return row is not None
+
+    def get_saved_reports_calendar(self, year_month: str) -> dict[str, Any]:
+        ym = (year_month or "").strip()[:7]
+        if len(ym) != 7 or ym[4] != "-":
+            ym = datetime.now().astimezone().strftime("%Y-%m")
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT id, report_type, report_date, start_date, end_date,
+                   source, style, model, updated_at, markdown
+            FROM saved_reports
+            WHERE report_date LIKE ?
+            ORDER BY report_date DESC, updated_at DESC, id DESC
+            """,
+            (f"{ym}-%",),
+        ).fetchall()
+        days: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            d = str(r["report_date"])
+            preview = str(r["markdown"] or "")[:120]
+            days.setdefault(d, []).append(
+                {
+                    "id": int(r["id"]),
+                    "report_type": str(r["report_type"]),
+                    "report_date": d,
+                    "start_date": str(r["start_date"]),
+                    "end_date": str(r["end_date"]),
+                    "source": str(r["source"]),
+                    "style": str(r["style"]),
+                    "model": str(r["model"]),
+                    "updated_at": str(r["updated_at"]),
+                    "preview": preview,
+                }
+            )
+        return {"month": ym, "days": days}
+
+    def get_best_daily_reports_in_range(
+        self, start_date: str, end_date: str
+    ) -> list[dict[str, Any]]:
+        s = (start_date or "").strip()[:10]
+        e = (end_date or "").strip()[:10]
+        if not s or not e:
+            return []
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT * FROM saved_reports
+            WHERE report_type = 'daily' AND report_date >= ? AND report_date <= ?
+            ORDER BY report_date ASC,
+                     CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC,
+                     updated_at DESC,
+                     id DESC
+            """,
+            (s, e),
+        ).fetchall()
+        best_by_date: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = str(r["report_date"])
+            if d not in best_by_date:
+                best_by_date[d] = dict(r)
+        return [best_by_date[k] for k in sorted(best_by_date.keys())]
 
     def count_activities_since(self, since_iso: str) -> int:
         """Count new meaningful activity records created/updated strictly after ``since_iso``."""
@@ -2144,8 +2416,8 @@ class WorkTraceDB:
             conn = self._get_conn()
             for table in target_tables:
                 ts_col, source_type = _TABLE_META[table]
-                start_val = start_iso[:10] if table == "work_cards" else start_iso
-                end_val = end_iso[:10] if table == "work_cards" else end_iso
+                start_val = start_iso[:10] if table in ("work_cards", "saved_reports") else start_iso
+                end_val = end_iso[:10] if table in ("work_cards", "saved_reports") else end_iso
                 extra_where = (
                     " AND generated_by != 'manual'"
                     if (table == "work_cards" and not include_manual_cards)

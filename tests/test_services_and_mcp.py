@@ -370,6 +370,7 @@ def test_mcp_server_tools_and_prompts(tmp_path: Path) -> None:
             "get_record_detail",
             "get_work_summary",
             "generate_report_context",
+            "get_saved_reports",
             "search_activities",
             "get_ai_sessions",
             "get_im_and_mail_records",

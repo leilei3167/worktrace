@@ -42,6 +42,25 @@ _STATE_KEY_WATERMARK = "auto_card_watermark_iso"
 _STATE_KEY_LAST_TRIGGERED = "auto_card_last_triggered_at"
 _STATE_KEY_LAST_REASON = "auto_card_last_reason"
 _STATE_KEY_EMPTY_STREAK = "auto_card_empty_streak"
+_STATE_KEY_AUTO_REPORT_LAST_DATE = "auto_daily_report_last_date"
+_STATE_KEY_AUTO_REPORT_LAST_AT = "auto_daily_report_last_at"
+_STATE_KEY_AUTO_REPORT_LAST_ID = "auto_daily_report_last_id"
+
+
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    """Parse an HH:MM string into (hour, minute), defaulting to (20, 0) on invalid input."""
+    raw = (value or "").strip()
+    if ":" not in raw:
+        return (20, 0)
+    parts = raw.split(":", 1)
+    try:
+        hour = int(parts[0].strip())
+        minute = int(parts[1].strip())
+    except ValueError:
+        return (20, 0)
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return (hour, minute)
+    return (20, 0)
 
 
 def _parse_iso_dt(ts: str | None) -> Optional[datetime]:
@@ -373,6 +392,8 @@ class CollectorManager:
             until = self.privacy.paused_until()
             auto_start = bool(self.config.server.auto_start)
             llm_enabled = bool(self.config.llm.enabled)
+            auto_daily_enabled = bool(self.config.llm.auto_daily_report_enabled)
+            auto_daily_time = (self.config.llm.auto_daily_report_time or "20:00").strip()
             assist_enabled = bool(self.config.llm.enabled and self.config.llm.assist_extraction)
             min_events = max(1, int(self.config.llm.min_events_to_trigger or 20))
             min_interval_min = max(10, int(self.config.llm.min_trigger_interval_min or 10))
@@ -399,6 +420,7 @@ class CollectorManager:
             empty_streak=empty_streak,
         )
 
+        local_today = datetime.now().astimezone().date().isoformat()
         return {
             "collectors": collector_status,
             "privacy_paused": paused,
@@ -406,6 +428,13 @@ class CollectorManager:
             "db_stats": self.db.get_stats(),
             "auto_start": auto_start,
             "llm_enabled": llm_enabled,
+            "auto_daily_report": {
+                "enabled": bool(llm_enabled and auto_daily_enabled),
+                "schedule_time": auto_daily_time,
+                "today_has_report": self.db.has_saved_report_for_date("daily", local_today),
+                "last_run_date": self.db.get_state(_STATE_KEY_AUTO_REPORT_LAST_DATE) or "",
+                "last_run_at": self.db.get_state(_STATE_KEY_AUTO_REPORT_LAST_AT) or "",
+            },
             "llm_auto_trigger": {
                 "enabled": assist_enabled,
                 "new_events_since_last": decision["new_events_since_last"],
@@ -541,10 +570,78 @@ class CollectorManager:
                     self.db.set_state(_STATE_KEY_LAST_REASON, decision["reason"])
                     self.db.set_state(_STATE_KEY_EMPTY_STREAK, str(new_streak))
 
-        # 4. Periodic background update check (first after 45s, then every N hours)
+        # 4. Scheduled daily report generation (e.g., 20:00 local time)
+        self._maybe_run_scheduled_daily_report()
+
+        # 5. Periodic background update check (first after 45s, then every N hours)
         self._maybe_schedule_update_check(now)
 
         self._last_maintenance_error = None
+
+    def _has_effective_work_for_date(self, date_str: str) -> tuple[bool, dict[str, Any]]:
+        cards = self.db.query_work_cards(start_date=date_str, end_date=date_str, limit=5)
+        snap = self.db.get_activity_signal_snapshot(f"{date_str}T00:00:00")
+        card_count = len(cards)
+        signal_score = int(snap.get("signal_score") or 0)
+        has_work = card_count >= 1 or signal_score >= 30
+        return has_work, {"work_cards_count": card_count, "signal_score": signal_score}
+
+    def _maybe_run_scheduled_daily_report(
+        self, now_dt: Optional[datetime] = None
+    ) -> dict[str, Any]:
+        current = now_dt if now_dt is not None else datetime.now().astimezone()
+        today = current.date().isoformat()
+        with self._lock:
+            cfg = self.config
+            llm_enabled = bool(cfg.llm.enabled)
+            auto_enabled = bool(cfg.llm.auto_daily_report_enabled)
+            schedule_time = (cfg.llm.auto_daily_report_time or "20:00").strip()
+            draining = self._draining
+        if not llm_enabled or not auto_enabled:
+            return {"triggered": False, "reason": "disabled"}
+        if draining:
+            return {"triggered": False, "reason": "draining"}
+        if self.privacy.is_paused():
+            return {"triggered": False, "reason": "privacy_paused"}
+        if not self.llm_summarizer.is_configured():
+            return {"triggered": False, "reason": "llm_not_configured"}
+
+        target_h, target_m = _parse_hhmm(schedule_time)
+        if (current.hour, current.minute) < (target_h, target_m):
+            return {"triggered": False, "reason": "before_schedule_time"}
+        if (self.db.get_state(_STATE_KEY_AUTO_REPORT_LAST_DATE) or "").strip() == today:
+            return {"triggered": False, "reason": "already_ran_today"}
+        if self.db.has_saved_report_for_date("daily", today):
+            return {"triggered": False, "reason": "report_already_exists"}
+
+        has_work, info = self._has_effective_work_for_date(today)
+        if not has_work:
+            return {"triggered": False, "reason": "no_effective_work", **info}
+
+        ctx = (
+            self.work_tracker.track("定时自动生成日报")
+            if self.work_tracker is not None
+            else nullcontext()
+        )
+        with ctx:
+            res = self.llm_summarizer.generate_report(
+                report_type="daily",
+                date=today,
+                style="concise",
+                save_to_db=True,
+                source="auto_scheduled",
+            )
+        if isinstance(res, dict) and res.get("ok"):
+            self.db.set_state(_STATE_KEY_AUTO_REPORT_LAST_DATE, today)
+            self.db.set_state(_STATE_KEY_AUTO_REPORT_LAST_AT, win32_utils.now_iso())
+            self.db.set_state(
+                _STATE_KEY_AUTO_REPORT_LAST_ID, str(res.get("saved_report_id") or "")
+            )
+        return {
+            "triggered": True,
+            "ok": bool(res.get("ok")) if isinstance(res, dict) else False,
+            "saved_report_id": res.get("saved_report_id") if isinstance(res, dict) else None,
+        }
 
     def _maybe_schedule_update_check(self, now: float) -> None:
         if self.is_draining():

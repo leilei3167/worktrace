@@ -237,6 +237,8 @@ class LLMConfig(BaseModel):
     max_stale_interval_min: int = 45
     report_prompt: str = ""
     im_card_policy: str = "participated_only"
+    auto_daily_report_enabled: bool = True
+    auto_daily_report_time: str = "20:00"
 
 
 class UserProfileConfig(BaseModel):

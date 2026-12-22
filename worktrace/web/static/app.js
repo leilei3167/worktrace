@@ -33,6 +33,11 @@
     reportPromptInitialized: false,
     reportAbortController: null,
     reportStreaming: false,
+    repCalMonth: "",
+    repCalData: {},
+    repSelectedDate: "",
+    activeSavedReportId: null,
+    activeSavedReportMeta: null,
     lastPollAt: 0,
     lastAutoTriggeredAt: null,
     lastWorkCardCount: null,
@@ -1640,6 +1645,369 @@
   }
 
   // Tab 5: Report (LLM-Only)
+  function getMonthStr(dateStr) {
+    const s = String(dateStr || todayStr());
+    return s.slice(0, 7);
+  }
+
+  function shiftMonthStr(monthStr, delta) {
+    const [yStr, mStr] = String(monthStr || getMonthStr()).split("-");
+    const y = Number(yStr) || new Date().getFullYear();
+    const m = Number(mStr) || new Date().getMonth() + 1;
+    const d = new Date(y, m - 1 + delta, 1);
+    const yy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    return `${yy}-${mm}`;
+  }
+
+  function formatMonthLabel(monthStr) {
+    const [y, m] = String(monthStr || getMonthStr()).split("-");
+    return `${y} 年 ${Number(m)} 月`;
+  }
+
+  function formatDateYMD(dateObj) {
+    const yy = dateObj.getFullYear();
+    const mm = String(dateObj.getMonth() + 1).padStart(2, "0");
+    const dd = String(dateObj.getDate()).padStart(2, "0");
+    return `${yy}-${mm}-${dd}`;
+  }
+
+  function getWeekRangeForDate(dateStr) {
+    const [y, m, d] = String(dateStr || todayStr()).split("-").map(Number);
+    const dt = new Date(y, (m || 1) - 1, d || 1);
+    const day = dt.getDay(); // 0=Sun, 1=Mon
+    const diffToMon = day === 0 ? -6 : 1 - day;
+    const mon = new Date(dt);
+    mon.setDate(dt.getDate() + diffToMon);
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    return { start_date: formatDateYMD(mon), end_date: formatDateYMD(sun) };
+  }
+
+  function isAutoReportSource(source) {
+    const s = String(source || "").toLowerCase();
+    return s === "auto" || s === "ai_auto" || s === "scheduled";
+  }
+
+  function formatReportTypeLabel(reportType) {
+    return reportType === "weekly" ? "周报" : "日报";
+  }
+
+  function updateActiveReportBadge() {
+    const badge = $("#rep-active-badge");
+    if (!badge) return;
+    const meta = state.activeSavedReportMeta;
+    if (!state.activeSavedReportId || !meta) {
+      badge.className = "rep-active-badge";
+      badge.textContent = "未保存草稿";
+      return;
+    }
+    const rDate = meta.report_date || $("#rep-date").value || todayStr();
+    const rTypeLabel = formatReportTypeLabel(meta.report_type);
+    const auto = isAutoReportSource(meta.source);
+    const srcText = auto ? "🤖 AI 自动生成" : "✍️ 手动生成";
+    badge.className = `rep-active-badge ${auto ? "is-auto" : "is-manual"}`;
+    badge.textContent = `${rDate} ${rTypeLabel} · ${srcText}`;
+  }
+
+  function renderReportCalendar() {
+    const grid = $("#rep-calendar-grid");
+    const titleEl = $("#rep-cal-title");
+    if (!grid) return;
+
+    const monthStr = state.repCalMonth || getMonthStr($("#rep-date").value || todayStr());
+    if (titleEl) {
+      titleEl.textContent = formatMonthLabel(monthStr);
+    }
+
+    const [yStr, mStr] = monthStr.split("-");
+    const year = Number(yStr) || new Date().getFullYear();
+    const month = (Number(mStr) || 1) - 1; // 0-indexed
+    const firstDay = new Date(year, month, 1);
+    const firstWeekday = (firstDay.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const daysInPrevMonth = new Date(year, month, 0).getDate();
+
+    const today = todayStr();
+    const selected = state.repSelectedDate || $("#rep-date").value || today;
+    const daysMap = state.repCalData || {};
+
+    const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+    const cells = weekdays.map((w) => `<div class="rep-cal-weekday">${w}</div>`);
+
+    const totalCells = Math.ceil((firstWeekday + daysInMonth) / 7) * 7;
+    for (let i = 0; i < totalCells; i++) {
+      let cellDate;
+      let isOtherMonth = false;
+      if (i < firstWeekday) {
+        const dayNum = daysInPrevMonth - firstWeekday + 1 + i;
+        cellDate = new Date(year, month - 1, dayNum);
+        isOtherMonth = true;
+      } else if (i >= firstWeekday + daysInMonth) {
+        const dayNum = i - (firstWeekday + daysInMonth) + 1;
+        cellDate = new Date(year, month + 1, dayNum);
+        isOtherMonth = true;
+      } else {
+        const dayNum = i - firstWeekday + 1;
+        cellDate = new Date(year, month, dayNum);
+      }
+
+      const dateStr = formatDateYMD(cellDate);
+      const dayItems = Array.isArray(daysMap[dateStr]) ? daysMap[dateStr] : [];
+      const hasReport = dayItems.length > 0;
+      const hasManual = dayItems.some((r) => !isAutoReportSource(r.source));
+      const hasAuto = dayItems.some((r) => isAutoReportSource(r.source));
+      const hasWeekly = dayItems.some((r) => r.report_type === "weekly");
+
+      const classes = ["rep-cal-cell"];
+      if (isOtherMonth) classes.push("is-other-month");
+      if (dateStr === today) classes.push("is-today");
+      if (dateStr === selected) classes.push("is-selected");
+      if (hasReport) classes.push("has-report");
+
+      let dotsHtml = "";
+      if (hasReport) {
+        const dots = [];
+        if (hasManual) dots.push('<span class="dot-manual" title="手动生成"></span>');
+        if (hasAuto) dots.push('<span class="dot-auto" title="AI 自动生成"></span>');
+        if (hasWeekly) dots.push('<span class="dot-weekly" title="周报"></span>');
+        dotsHtml = `<div class="rep-cal-dots">${dots.join("")}</div>`;
+      }
+
+      cells.push(
+        `<button type="button" class="${classes.join(" ")}" data-cal-date="${dateStr}" title="${dateStr}${hasReport ? `（${dayItems.length} 份报告）` : ""}">
+          <span class="rep-cal-day-num">${cellDate.getDate()}</span>
+          ${dotsHtml}
+        </button>`
+      );
+    }
+
+    grid.innerHTML = cells.join("");
+  }
+
+  function renderReportDayList(dateStr) {
+    const listEl = $("#rep-day-list");
+    const titleEl = $("#rep-day-panel-title");
+    const countEl = $("#rep-day-count");
+    if (!listEl) return;
+
+    const targetDate = dateStr || state.repSelectedDate || $("#rep-date").value || todayStr();
+    const items = Array.isArray(state.repCalData?.[targetDate]) ? state.repCalData[targetDate] : [];
+
+    if (titleEl) {
+      titleEl.textContent = `${targetDate} 已保存报告`;
+    }
+    if (countEl) {
+      countEl.textContent = `${items.length} 份`;
+    }
+
+    if (!items.length) {
+      listEl.innerHTML = '<div class="empty-state">当日暂无已保存的日报 / 周报</div>';
+      return;
+    }
+
+    listEl.innerHTML = items
+      .map((r) => {
+        const auto = isAutoReportSource(r.source);
+        const typeLabel = formatReportTypeLabel(r.report_type);
+        const srcBadge = auto
+          ? '<span class="badge-rep-auto">🤖 AI 自动生成</span>'
+          : '<span class="badge-rep-manual">✍️ 手动生成</span>';
+        const weeklyBadge =
+          r.report_type === "weekly"
+            ? '<span class="badge-rep-weekly">周报</span>'
+            : '<span class="badge-rep-type">日报</span>';
+        const isActive = String(state.activeSavedReportId) === String(r.id);
+        const updatedTime = String(r.updated_at || "").replace("T", " ").slice(11, 16);
+        const preview = String(r.preview || "").trim().replace(/\s+/g, " ").slice(0, 88);
+        return `
+          <div class="rep-day-item${isActive ? " is-active" : ""}" data-report-id="${escapeHtml(r.id)}">
+            <div class="rep-day-item-head">
+              <div class="rep-day-item-badges">
+                ${weeklyBadge}
+                ${srcBadge}
+              </div>
+              <div class="rep-day-item-actions">
+                ${updatedTime ? `<span class="rep-day-time">${escapeHtml(updatedTime)}</span>` : ""}
+                <button type="button" class="btn-card-delete" data-delete-report-id="${escapeHtml(r.id)}" title="删除该报告">🗑️</button>
+              </div>
+            </div>
+            <div class="rep-day-item-preview">${escapeHtml(preview || `点击查看 ${typeLabel} 内容`)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadReportCalendar(monthStr) {
+    const targetMonth = monthStr || state.repCalMonth || getMonthStr($("#rep-date").value || todayStr());
+    try {
+      const data = await api(`/api/reports/calendar?month=${encodeURIComponent(targetMonth)}`);
+      state.repCalMonth = data?.month || targetMonth;
+      state.repCalData = data?.days && typeof data.days === "object" ? data.days : {};
+      if (!state.repSelectedDate) {
+        state.repSelectedDate = $("#rep-date").value || todayStr();
+      }
+      renderReportCalendar();
+      renderReportDayList(state.repSelectedDate);
+    } catch (err) {
+      toast(`加载报告日历失败: ${err.message}`, "error");
+    }
+  }
+
+  async function openSavedReport(id) {
+    if (!id) return;
+    try {
+      const data = await api(`/api/reports/${encodeURIComponent(id)}`);
+      const rep = data?.report;
+      if (!rep) {
+        toast("未找到该报告记录", "error");
+        return;
+      }
+      state.activeSavedReportId = rep.id;
+      state.activeSavedReportMeta = rep;
+      const md = String(rep.markdown ?? "");
+      $("#rep-markdown").value = md;
+      $("#rep-preview").innerHTML = renderMarkdown(md);
+      if (rep.report_date) {
+        $("#rep-date").value = rep.report_date;
+        state.repSelectedDate = rep.report_date;
+      }
+      if (rep.report_type) {
+        state.repType = rep.report_type;
+        $$("#rep-type .seg-btn").forEach((b) =>
+          b.classList.toggle("active", b.dataset.val === rep.report_type)
+        );
+      }
+      if (rep.style && $("#rep-style")) {
+        $("#rep-style").value = rep.style;
+      }
+      updateActiveReportBadge();
+      renderReportCalendar();
+      renderReportDayList(state.repSelectedDate);
+    } catch (err) {
+      toast(`读取报告失败: ${err.message}`, "error");
+    }
+  }
+
+  async function selectReportCalendarDate(dateStr) {
+    if (!dateStr) return;
+    state.repSelectedDate = dateStr;
+    $("#rep-date").value = dateStr;
+
+    const targetMonth = getMonthStr(dateStr);
+    if (targetMonth !== state.repCalMonth) {
+      await loadReportCalendar(targetMonth);
+    } else {
+      renderReportCalendar();
+      renderReportDayList(dateStr);
+    }
+
+    const items = Array.isArray(state.repCalData?.[dateStr]) ? state.repCalData[dateStr] : [];
+    if (items.length > 0) {
+      await openSavedReport(items[0].id);
+    } else {
+      state.activeSavedReportId = null;
+      state.activeSavedReportMeta = null;
+      updateActiveReportBadge();
+      renderReportDayList(dateStr);
+    }
+  }
+
+  async function saveReportDraft() {
+    const markdown = $("#rep-markdown").value;
+    if (!String(markdown || "").trim()) {
+      toast("报告内容为空，请先生成或输入内容", "error");
+      return;
+    }
+
+    const btn = $("#btn-rep-save-draft");
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+    }
+
+    try {
+      let savedReport = null;
+      let savedId = null;
+      if (state.activeSavedReportId) {
+        const res = await api(`/api/reports/${encodeURIComponent(state.activeSavedReportId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ markdown, source: "manual" }),
+        });
+        savedReport = res?.report || null;
+        savedId = savedReport?.id ?? state.activeSavedReportId;
+      } else {
+        const date = $("#rep-date").value || todayStr();
+        const style = $("#rep-style").value;
+        const range =
+          state.repType === "weekly"
+            ? getWeekRangeForDate(date)
+            : { start_date: date, end_date: date };
+        const res = await api("/api/reports", {
+          method: "POST",
+          body: JSON.stringify({
+            report_type: state.repType,
+            date,
+            start_date: range.start_date,
+            end_date: range.end_date,
+            markdown,
+            style,
+            source: "manual",
+          }),
+        });
+        savedReport = res?.report || null;
+        savedId = res?.id ?? savedReport?.id ?? null;
+      }
+
+      if (savedId) {
+        state.activeSavedReportId = savedId;
+        state.activeSavedReportMeta = savedReport || {
+          ...(state.activeSavedReportMeta || {}),
+          id: savedId,
+          report_type: state.repType,
+          report_date: $("#rep-date").value || todayStr(),
+          source: "manual",
+        };
+      }
+      updateActiveReportBadge();
+      const targetMonth = getMonthStr(
+        state.activeSavedReportMeta?.report_date || $("#rep-date").value || todayStr()
+      );
+      await loadReportCalendar(targetMonth);
+      toast("报告修改已保存", "success");
+    } catch (err) {
+      toast(`保存报告失败: ${err.message}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
+  async function deleteSavedReport(id) {
+    if (!id) return;
+    if (!window.confirm("确定要删除这份已保存的报告吗？删除后无法恢复。")) {
+      return;
+    }
+    try {
+      await api(`/api/reports/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (String(state.activeSavedReportId) === String(id)) {
+        state.activeSavedReportId = null;
+        state.activeSavedReportMeta = null;
+        $("#rep-markdown").value = "";
+        $("#rep-preview").innerHTML = renderMarkdown("");
+        updateActiveReportBadge();
+      }
+      await loadReportCalendar(state.repCalMonth || getMonthStr($("#rep-date").value || todayStr()));
+      toast("已删除报告", "success");
+    } catch (err) {
+      toast(`删除报告失败: ${err.message}`, "error");
+    }
+  }
+
   async function loadReport() {
     const date = $("#rep-date").value || todayStr();
     const style = $("#rep-style").value;
@@ -1678,6 +2046,10 @@
       if (!$("#rep-markdown").value.trim()) {
         $("#rep-preview").innerHTML = renderMarkdown("");
       }
+
+      state.repSelectedDate = date;
+      updateActiveReportBadge();
+      await loadReportCalendar(getMonthStr(date));
     } catch (err) {
       toast(`加载报表状态失败: ${err.message}`, "error");
     }
@@ -1748,6 +2120,7 @@
     let charCount = 0;
     let streamError = null;
     let aborted = false;
+    let savedReportInfo = null;
 
     const handleEvent = (payload) => {
       if (!payload || typeof payload !== "object") return;
@@ -1772,6 +2145,14 @@
         if (typeof finalMd === "string" && finalMd.length >= fullMarkdown.length) {
           fullMarkdown = finalMd;
           mdEl.value = fullMarkdown;
+        }
+        if (payload.saved_report_id) {
+          savedReportInfo = {
+            id: payload.saved_report_id,
+            source: payload.source || "manual",
+            report_date: payload.report_date || date,
+            report_type: payload.report_type || state.repType,
+          };
         }
       }
     };
@@ -1842,7 +2223,16 @@
         throw new Error(streamError);
       }
 
-      toast("LLM 报告生成成功", "success");
+      if (savedReportInfo?.id) {
+        state.activeSavedReportId = savedReportInfo.id;
+        state.activeSavedReportMeta = savedReportInfo;
+        state.repSelectedDate = savedReportInfo.report_date || date;
+        updateActiveReportBadge();
+        await loadReportCalendar(getMonthStr(state.repSelectedDate));
+        toast("LLM 报告生成成功并已自动保存", "success");
+      } else {
+        toast("LLM 报告生成成功", "success");
+      }
     } catch (err) {
       if (err && err.name === "AbortError") {
         aborted = true;
@@ -1982,6 +2372,12 @@
         : "";
     }
     $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
+    if ($("#cfg-llm-auto-daily")) {
+      $("#cfg-llm-auto-daily").checked = llm.auto_daily_report_enabled !== false;
+    }
+    if ($("#cfg-llm-auto-daily-time")) {
+      $("#cfg-llm-auto-daily-time").value = llm.auto_daily_report_time || "20:00";
+    }
 
     const upd = cfg.update || {};
     if ($("#cfg-update-enabled")) {
@@ -2093,6 +2489,12 @@
         .filter(Boolean);
     }
     cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
+    if ($("#cfg-llm-auto-daily")) {
+      cfg.llm.auto_daily_report_enabled = $("#cfg-llm-auto-daily").checked;
+    }
+    if ($("#cfg-llm-auto-daily-time")) {
+      cfg.llm.auto_daily_report_time = $("#cfg-llm-auto-daily-time").value || "20:00";
+    }
 
     cfg.update = cfg.update || {};
     if ($("#cfg-update-enabled")) {
@@ -2519,6 +2921,45 @@
     $("#btn-rep-save-prompt").addEventListener("click", saveReportPrompt);
     $("#btn-rep-generate").addEventListener("click", generateLLMReport);
     $("#btn-rep-stop").addEventListener("click", stopReportStream);
+    $("#btn-rep-save-draft")?.addEventListener("click", saveReportDraft);
+    $("#rep-date")?.addEventListener("change", () => {
+      const d = $("#rep-date").value || todayStr();
+      state.repSelectedDate = d;
+      const m = getMonthStr(d);
+      if (m !== state.repCalMonth) {
+        loadReportCalendar(m);
+      } else {
+        renderReportCalendar();
+        renderReportDayList(d);
+      }
+    });
+    $("#rep-cal-prev")?.addEventListener("click", () => {
+      const nextM = shiftMonthStr(state.repCalMonth || getMonthStr($("#rep-date").value), -1);
+      loadReportCalendar(nextM);
+    });
+    $("#rep-cal-next")?.addEventListener("click", () => {
+      const nextM = shiftMonthStr(state.repCalMonth || getMonthStr($("#rep-date").value), 1);
+      loadReportCalendar(nextM);
+    });
+    $("#rep-cal-today")?.addEventListener("click", () => {
+      selectReportCalendarDate(todayStr());
+    });
+    $("#rep-calendar-grid")?.addEventListener("click", (e) => {
+      const cell = e.target.closest("[data-cal-date]");
+      if (!cell) return;
+      selectReportCalendarDate(cell.dataset.calDate);
+    });
+    $("#rep-day-list")?.addEventListener("click", (e) => {
+      const delBtn = e.target.closest("[data-delete-report-id]");
+      if (delBtn) {
+        e.stopPropagation();
+        deleteSavedReport(delBtn.dataset.deleteReportId);
+        return;
+      }
+      const item = e.target.closest("[data-report-id]");
+      if (!item) return;
+      openSavedReport(item.dataset.reportId);
+    });
     $("#rep-markdown").addEventListener("input", () => {
       if (!state.reportStreaming) {
         $("#rep-preview").innerHTML = renderMarkdown($("#rep-markdown").value);

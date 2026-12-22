@@ -954,6 +954,23 @@ class LLMSummarizer:
             "git_commits": summary["git_commits"][:30],
             "top_modified_files": summary["top_modified_files"][:15],
         }
+        if rtype == "weekly":
+            saved_daily = self._db.get_best_daily_reports_in_range(start, end)
+            if saved_daily:
+                compact_summary["saved_daily_reports"] = [
+                    {
+                        "date": r["report_date"],
+                        "source": r["source"],
+                        "source_label": "手动生成" if r["source"] == "manual" else "AI 自动生成",
+                        "markdown": str(r["markdown"] or "")[:2000],
+                    }
+                    for r in saved_daily
+                ]
+                system_prompt += (
+                    "\n\n参考规则：数据中包含 saved_daily_reports（本周已保存的每日日报，"
+                    "其中手动生成版本优先级更高），请以这些日报为核心脉络进行汇总提炼，"
+                    "并结合 work_cards 与原始记录补充遗漏细节。"
+                )
         if include_raw and "raw_details" in summary:
             compact_summary["raw_details"] = summary["raw_details"]
 
@@ -965,6 +982,7 @@ class LLMSummarizer:
             "start_date": start,
             "end_date": end,
             "report_label": report_label,
+            "effective_prompt": req_prompt or saved_prompt,
             "system_prompt": system_prompt,
             "user_content": (
                 f"请基于以下 {start} 至 {end} 的工作活动数据生成 Markdown {report_label}：\n"
@@ -981,6 +999,8 @@ class LLMSummarizer:
         end_date: str | None = None,
         style: str = "concise",
         custom_prompt: str | None = None,
+        save_to_db: bool = True,
+        source: str = "manual",
     ) -> dict[str, Any]:
         """Generate a daily/weekly Markdown report using the configured LLM."""
         if not self.is_configured():
@@ -1038,16 +1058,36 @@ class LLMSummarizer:
         if choices and isinstance(choices[0], dict):
             markdown = str((choices[0].get("message") or {}).get("content") or "").strip()
 
-        return {
+        report_date = end if rtype == "weekly" else start
+        saved_report_id: int | None = None
+        if save_to_db and markdown:
+            saved_report_id = self._db.insert_saved_report(
+                report_type=rtype,
+                report_date=report_date,
+                start_date=start,
+                end_date=end,
+                markdown=markdown,
+                source=source,
+                style=style,
+                model=model,
+                prompt_used=req.get("effective_prompt", ""),
+            )
+
+        res: dict[str, Any] = {
             "ok": True,
             "llm_configured": True,
             "report_type": rtype,
+            "report_date": report_date,
             "start_date": start,
             "end_date": end,
             "model": model,
+            "source": source,
             "markdown": markdown,
             "summary": summary,
         }
+        if saved_report_id is not None:
+            res["saved_report_id"] = saved_report_id
+        return res
 
     def stream_report(
         self,
@@ -1057,6 +1097,8 @@ class LLMSummarizer:
         end_date: str | None = None,
         style: str = "concise",
         custom_prompt: str | None = None,
+        save_to_db: bool = True,
+        source: str = "manual",
     ) -> Iterator[dict[str, Any]]:
         """Stream a daily/weekly Markdown report via SSE-compatible event dicts."""
         if not self.is_configured():
@@ -1165,14 +1207,35 @@ class LLMSummarizer:
             return
 
         full_md = "".join(chunks)
-        yield {
+        rtype = req["report_type"]
+        report_date = end if rtype == "weekly" else start
+        saved_report_id: int | None = None
+        if save_to_db and full_md.strip():
+            saved_report_id = self._db.insert_saved_report(
+                report_type=rtype,
+                report_date=report_date,
+                start_date=start,
+                end_date=end,
+                markdown=full_md,
+                source=source,
+                style=style,
+                model=model,
+                prompt_used=req.get("effective_prompt", ""),
+            )
+        done_event: dict[str, Any] = {
             "type": "done",
             "markdown": full_md,
             "model": model,
+            "report_type": rtype,
+            "report_date": report_date,
             "start_date": start,
             "end_date": end,
+            "source": source,
             "char_count": len(full_md),
         }
+        if saved_report_id is not None:
+            done_event["saved_report_id"] = saved_report_id
+        yield done_event
 
     def extract_activity_summary(
         self,

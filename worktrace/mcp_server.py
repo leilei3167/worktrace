@@ -134,7 +134,7 @@ def create_mcp_server(
     status_provider: Callable[[], dict[str, Any]] | None = None,
     config_provider: Callable[[], AppConfig] | None = None,
 ) -> MCPServer:
-    """Create and configure the WorkTrace MCP server with 10 tools and 2 dynamic prompts.
+    """Create and configure the WorkTrace MCP server with 11 tools and 2 dynamic prompts.
 
     Can be mounted into FastAPI via ``mcp.streamable_http_app()`` at ``/mcp``
     or run directly over ``stdio`` via ``mcp.run(transport="stdio")``.
@@ -165,7 +165,8 @@ def create_mcp_server(
             "to get cross-source matches and `discovered_locations` (workspace_paths, urls, projects).\n"
             "4. Feishu / IM / Mail queries: call `get_im_and_mail_records`.\n"
             "5. Full untruncated record drill-down: call `get_record_detail(source, id)`.\n"
-            "6. All date-accepting tools support relative dates: today/今天, yesterday/昨天, 前天, 大前天, Nd (e.g. 2d/7d), this_week/本周, last_week/上周, YYYY-MM-DD."
+            "6. Saved historical daily/weekly reports (已保存的日报/周报回溯与周报参考): call `get_saved_reports`.\n"
+            "7. All date-accepting tools support relative dates: today/今天, yesterday/昨天, 前天, 大前天, Nd (e.g. 2d/7d), this_week/本周, last_week/上周, YYYY-MM-DD."
         ),
     )
 
@@ -336,6 +337,44 @@ def create_mcp_server(
             user_report_prompt=live_prompt,
         )
         return _to_json(ctx)
+
+    @mcp.tool()
+    def get_saved_reports(
+        report_type: str = "",
+        start_date: str = "",
+        end_date: str = "",
+        source: str = "",
+        limit: int = 20,
+    ) -> str:
+        """查询已保存的历史日报与周报（区分手动生成与 AI 自动生成）。支持相对日期。
+        Query persisted daily/weekly reports by type, date range, and source. Supports relative dates.
+        """
+        s, e = _resolve_date_range(start_date, end_date, default_to_today=False)
+        rows = resolved_db.query_saved_reports(
+            report_type=report_type or None,
+            start_date=s or None,
+            end_date=e or None,
+            source=source or None,
+            limit=limit,
+        )
+        items = [
+            {
+                "id": r["id"],
+                "report_type": r["report_type"],
+                "report_date": r["report_date"],
+                "start_date": r["start_date"],
+                "end_date": r["end_date"],
+                "source": r["source"],
+                "source_label": "手动生成" if r["source"] == "manual" else "AI 自动生成",
+                "style": r["style"],
+                "model": r["model"],
+                "markdown": r["markdown"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+        return _to_json({"count": len(items), "reports": items})
 
     @mcp.tool()
     def search_activities(

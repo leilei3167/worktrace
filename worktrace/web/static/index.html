@@ -306,7 +306,43 @@
                 <button class="btn btn-primary btn-sm" id="btn-rep-generate">✨ 使用 LLM 生成日报 / 周报</button>
                 <div class="flex-1"></div>
                 <button class="btn btn-secondary btn-sm" id="btn-rep-write-memory">💾 写入每日记忆 Markdown</button>
+                <button class="btn btn-secondary btn-sm" id="btn-rep-save-draft">💾 保存修改</button>
                 <button class="btn btn-secondary btn-sm" id="btn-rep-copy">📋 一键复制</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="rep-history-card">
+            <div class="card-header">
+              <h2>历史日报 / 周报日历</h2>
+              <div class="rep-cal-legend">
+                <span class="rep-legend-item"><span class="dot-manual"></span>手动生成</span>
+                <span class="rep-legend-item"><span class="dot-auto"></span>AI 自动生成</span>
+                <span class="rep-legend-item"><span class="dot-weekly"></span>周报</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="rep-history-grid">
+                <div class="rep-cal-panel">
+                  <div class="rep-cal-header">
+                    <div class="rep-cal-nav">
+                      <button type="button" class="btn btn-ghost btn-xs" id="rep-cal-prev" title="上个月">◀</button>
+                      <span class="rep-cal-title" id="rep-cal-title">--年--月</span>
+                      <button type="button" class="btn btn-ghost btn-xs" id="rep-cal-next" title="下个月">▶</button>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-xs" id="rep-cal-today">今天</button>
+                  </div>
+                  <div class="rep-cal-grid" id="rep-calendar-grid"></div>
+                </div>
+                <div class="rep-day-panel">
+                  <div class="rep-day-panel-head">
+                    <span class="rep-day-panel-title" id="rep-day-panel-title">当日已保存报告</span>
+                    <span class="muted small-text" id="rep-day-count">0 份</span>
+                  </div>
+                  <div class="rep-day-list" id="rep-day-list">
+                    <div class="empty-state">选择日期查看历史报告</div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -344,7 +380,10 @@
 
           <div class="two-col-grid">
             <div class="card">
-              <div class="card-header"><h2>Markdown 草稿（可编辑）</h2></div>
+              <div class="card-header">
+                <h2>Markdown 草稿（可编辑）</h2>
+                <span class="rep-active-badge" id="rep-active-badge">未保存草稿</span>
+              </div>
               <div class="card-body">
                 <textarea id="rep-markdown" class="code-textarea" rows="20" placeholder="点击上方「✨ 使用 LLM 生成日报 / 周报」生成内容..."></textarea>
               </div>
@@ -589,6 +628,19 @@
                 <span>默认日报 / 周报自定义提示词</span>
                 <textarea id="cfg-llm-report-prompt" rows="3" placeholder="用于日报/周报生成的默认格式与风格指令..."></textarea>
               </label>
+              <div class="sub-box">
+                <div class="sub-title">每日定时自动生成日报</div>
+                <label class="switch-row">
+                  <input type="checkbox" id="cfg-llm-auto-daily" />
+                  <span>每日定时自动生成日报（当天有有效工作轨迹且尚未生成时自动执行）</span>
+                </label>
+                <div class="field-grid-2">
+                  <label class="field">
+                    <span>每日自动生成时间</span>
+                    <input type="time" id="cfg-llm-auto-daily-time" value="20:00" />
+                  </label>
+                </div>
+              </div>
               <div class="btn-row">
                 <button class="btn btn-secondary btn-sm" id="btn-llm-test">🔌 测试连通性</button>
                 <button class="btn btn-secondary btn-sm" id="btn-llm-gen">✨ 立即生成今日卡片</button>

@@ -168,6 +168,21 @@ class ExtractNowRequest(BaseModel):
     use_multimodal: Optional[bool] = None
 
 
+class SaveReportRequest(BaseModel):
+    report_type: str = "daily"
+    date: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    markdown: str
+    style: str = "concise"
+    source: str = "manual"
+
+
+class UpdateReportRequest(BaseModel):
+    markdown: str
+    source: Optional[str] = None
+
+
 def _build_mcp_snippets(cfg: AppConfig, data_dir: Path) -> dict[str, Any]:
     host = cfg.server.host or "127.0.0.1"
     port = int(cfg.server.port or 18765)
@@ -293,7 +308,7 @@ def create_app(
 
     app = FastAPI(
         title="WorkTrace",
-        version="0.2.1",
+        version="0.2.2",
         description="Local Windows Work-Activity Tracker, Web Console & MCP Server",
         lifespan=lifespan,
     )
@@ -621,6 +636,82 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.get("/api/reports")
+    def list_saved_reports(
+        report_type: Optional[str] = Query(default=None),
+        start_date: Optional[str] = Query(default=None),
+        end_date: Optional[str] = Query(default=None),
+        source: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        items = db.query_saved_reports(
+            report_type=report_type,
+            start_date=start_date,
+            end_date=end_date,
+            source=source,
+            limit=limit,
+        )
+        return {"count": len(items), "reports": items}
+
+    @app.get("/api/reports/calendar")
+    def get_reports_calendar(
+        month: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        ym = (month or "").strip()[:7] or datetime.now().astimezone().strftime("%Y-%m")
+        return db.get_saved_reports_calendar(ym)
+
+    @app.get("/api/reports/{report_id}")
+    def get_saved_report_detail(report_id: int) -> dict[str, Any]:
+        item = db.get_saved_report(report_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Saved report not found")
+        return {"ok": True, "report": item}
+
+    @app.post("/api/reports")
+    def create_saved_report(req: SaveReportRequest) -> dict[str, Any]:
+        md = (req.markdown or "").strip()
+        if not md:
+            raise HTTPException(status_code=400, detail="markdown must not be empty")
+        rtype = "weekly" if (req.report_type or "").strip().lower() == "weekly" else "daily"
+        s_date, e_date = manager.aggregator._resolve_report_range(
+            report_type=rtype,
+            date=req.date,
+            start_date=req.start_date,
+            end_date=req.end_date,
+        )
+        r_date = e_date if rtype == "weekly" else s_date
+        report_id = db.insert_saved_report(
+            report_type=rtype,
+            report_date=r_date,
+            start_date=s_date,
+            end_date=e_date,
+            markdown=md,
+            source=(req.source or "manual").strip() or "manual",
+            style=(req.style or "concise").strip() or "concise",
+            model="",
+            prompt_used="",
+        )
+        item = db.get_saved_report(report_id)
+        return {"ok": True, "id": report_id, "report": item}
+
+    @app.put("/api/reports/{report_id}")
+    def update_saved_report_endpoint(report_id: int, req: UpdateReportRequest) -> dict[str, Any]:
+        md = (req.markdown or "").strip()
+        if not md:
+            raise HTTPException(status_code=400, detail="markdown must not be empty")
+        updated = db.update_saved_report(report_id, markdown=md, source=req.source)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Saved report not found")
+        item = db.get_saved_report(report_id)
+        return {"ok": True, "report": item}
+
+    @app.delete("/api/reports/{report_id}")
+    def delete_saved_report_endpoint(report_id: int) -> dict[str, Any]:
+        deleted = db.delete_saved_report(report_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Saved report not found")
+        return {"ok": True, "deleted_id": report_id}
 
     @app.get("/api/config")
     def get_config() -> dict[str, Any]:
