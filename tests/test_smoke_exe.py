@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from scripts.smoke_exe import (
     get_expected_mcp_tools,
     parse_tools_from_mcp_stdout,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+
 from scripts.bump_version import bump_version, check_versions, main, read_versions
 
 

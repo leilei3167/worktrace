@@ -8,9 +8,9 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from scripts.bump_version import check_versions
 from scripts.secret_guard import scan_repo
-
 from worktrace import __version__
 from worktrace.config import AppConfig
 from worktrace.mcp_server import create_mcp_server
