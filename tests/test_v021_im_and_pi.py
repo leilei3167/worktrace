@@ -57,8 +57,8 @@ def _make_fake_httpx_client(captured: list[dict[str, Any]], reply_json: str = "[
 # 1. Version & Config defaults
 def test_v021_version_and_config_defaults(tmp_path: Path) -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert worktrace.__version__ == "0.2.3"
-    assert 'version = "0.2.3"' in pyproject.read_text(encoding="utf-8")
+    assert worktrace.__version__ == "0.2.4"
+    assert 'version = "0.2.4"' in pyproject.read_text(encoding="utf-8")
 
     cfg = AppConfig()
     assert cfg.user_profile == UserProfileConfig()
@@ -68,7 +68,7 @@ def test_v021_version_and_config_defaults(tmp_path: Path) -> None:
     assert cfg.llm.im_card_policy == "participated_only"
 
     app = create_app(data_dir=tmp_path)
-    assert app.version == "0.2.3"
+    assert app.version == "0.2.4"
 
 
 # 2. win32_utils.get_focused_control_text guards
