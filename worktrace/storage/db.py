@@ -722,13 +722,27 @@ class WorkTraceDB:
     # ------------------------------------------------------------------
     # AI sessions & turns
     # ------------------------------------------------------------------
-    def get_ai_session_mtime(self, source_file: str) -> Optional[float]:
+    def get_ai_session_mtime(self, source_file: str, tool: Optional[str] = None) -> Optional[float]:
         conn = self._get_conn()
-        row = conn.execute(
-            "SELECT file_mtime FROM ai_sessions WHERE source_file = ? LIMIT 1",
-            (source_file,),
-        ).fetchone()
+        if tool is not None:
+            row = conn.execute(
+                "SELECT file_mtime FROM ai_sessions WHERE source_file = ? AND tool = ? LIMIT 1",
+                (source_file, tool),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT file_mtime FROM ai_sessions WHERE source_file = ? LIMIT 1",
+                (source_file,),
+            ).fetchone()
         return float(row["file_mtime"]) if row is not None else None
+
+    def list_ai_session_tools(self) -> list[str]:
+        """Return sorted distinct non-empty tool identifiers stored in ``ai_sessions``."""
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT DISTINCT tool FROM ai_sessions WHERE tool != '' ORDER BY tool ASC"
+        ).fetchall()
+        return [str(r["tool"]) for r in rows]
 
     def upsert_ai_session(
         self,

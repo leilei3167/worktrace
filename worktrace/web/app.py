@@ -18,9 +18,13 @@ from pydantic import BaseModel, Field
 
 import worktrace
 from worktrace.collectors import win32_utils
+from worktrace.collectors.custom_agent_parser import (
+    normalize_tool_id,
+    preview_custom_source,
+)
 from worktrace.collectors.manager import CollectorManager
 from worktrace.collectors.ocr_collector import capture_redacted_screenshot_jpeg_b64
-from worktrace.config import AppConfig, get_data_dir, load_config
+from worktrace.config import AppConfig, CustomAgentSourceConfig, get_data_dir, load_config
 from worktrace.mcp_server import create_mcp_server
 from worktrace.privacy import PrivacyGuard
 from worktrace.services.autostart import (
@@ -621,6 +625,72 @@ def create_app(
         )
         return {"count": len(sessions), "sessions": sessions}
 
+    @app.get("/api/ai-sources/tools")
+    def get_ai_source_tools() -> dict[str, Any]:
+        ai_cfg = manager.config.collectors.ai_agents
+        builtin_defs = [
+            ("agy", "Antigravity (agy)", bool(ai_cfg.agy)),
+            ("dsh", "DSH (dsh)", bool(ai_cfg.dsh)),
+            ("codex", "Codex", bool(ai_cfg.codex)),
+            ("claude", "Claude Code", bool(ai_cfg.claude)),
+            ("pi", "Pi Agent (pi)", bool(ai_cfg.pi)),
+        ]
+        by_id: dict[str, dict[str, Any]] = {}
+        for tid, label, enabled in builtin_defs:
+            by_id[tid] = {
+                "id": tid,
+                "name": label,
+                "builtin": True,
+                "enabled": enabled,
+                "parser": tid,
+            }
+        for src in ai_cfg.custom_sources or []:
+            tid = normalize_tool_id(src.id or src.name)
+            by_id[tid] = {
+                "id": tid,
+                "name": src.name or tid,
+                "builtin": False,
+                "enabled": bool(src.enabled),
+                "parser": src.parser or "auto",
+            }
+
+        ai_collector = manager.collectors.get("ai_agents")
+        discovered: list[dict[str, Any]] = []
+        if ai_collector is not None and hasattr(ai_collector, "get_discovered_sources"):
+            discovered = ai_collector.get_discovered_sources()
+            for item in discovered:
+                tid = str(item.get("id") or "").strip()
+                if tid and tid not in by_id:
+                    by_id[tid] = {
+                        "id": tid,
+                        "name": tid,
+                        "builtin": False,
+                        "enabled": not bool(item.get("excluded")),
+                        "parser": "auto",
+                        "auto_discovered": True,
+                    }
+
+        for tid in db.list_ai_session_tools():
+            if tid and tid not in by_id:
+                by_id[tid] = {
+                    "id": tid,
+                    "name": tid,
+                    "builtin": False,
+                    "enabled": True,
+                    "parser": "historical",
+                }
+
+        return {
+            "tools": list(by_id.values()),
+            "discovered": discovered,
+            "auto_discover": bool(ai_cfg.auto_discover),
+            "auto_discover_exclude": list(ai_cfg.auto_discover_exclude or []),
+        }
+
+    @app.post("/api/ai-sources/test")
+    def test_ai_source(source: CustomAgentSourceConfig) -> dict[str, Any]:
+        return preview_custom_source(source, privacy=manager.privacy, max_files=20)
+
     @app.get("/api/im-records")
     def get_im_records(
         start_date: Optional[str] = Query(default=None),
@@ -809,6 +879,9 @@ def create_app(
         prev_autostart = bool(manager.config.server.auto_start)
         updated = manager.update_config(new_cfg)
         app.state.config = updated
+        ai_collector = manager.collectors.get("ai_agents")
+        if ai_collector is not None and hasattr(ai_collector, "invalidate_autodiscover_cache"):
+            ai_collector.invalidate_autodiscover_cache()
         autostart_result: dict[str, Any] = {
             "changed": prev_autostart != bool(updated.server.auto_start),
             "enabled": bool(updated.server.auto_start),

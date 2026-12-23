@@ -95,6 +95,51 @@ class WorkspaceFilesCollectorConfig(BaseModel):
     debounce_sec: float = 3.0
 
 
+class CustomAgentFieldMap(BaseModel):
+    """Optional dot-path mapping for non-standard JSONL/JSON AI conversation schemas."""
+
+    messages_path: str = ""
+    role_path: str = ""
+    content_path: str = ""
+    user_prompt_path: str = ""
+    assistant_reply_path: str = ""
+    timestamp_path: str = ""
+    workspace_path: str = ""
+    model_path: str = ""
+    session_id_path: str = ""
+    title_path: str = ""
+    user_roles: list[str] = Field(
+        default_factory=lambda: ["user", "human", "user_input", "user/message"]
+    )
+    assistant_roles: list[str] = Field(
+        default_factory=lambda: [
+            "assistant",
+            "agent",
+            "model",
+            "planner_response",
+            "assistant/message",
+        ]
+    )
+
+
+class CustomAgentSourceConfig(BaseModel):
+    """Declarative configuration for a user-defined AI agent conversation source."""
+
+    id: str = ""
+    name: str = ""
+    enabled: bool = True
+    parser: str = "auto"  # auto | codex | claude | pi | agy | dsh | generic_jsonl | generic_json
+    paths: list[str] = Field(default_factory=list)
+    include_globs: list[str] = Field(
+        default_factory=lambda: ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.zstd"]
+    )
+    exclude_globs: list[str] = Field(
+        default_factory=lambda: ["**/cache/**", "**/Cache/**", "**/logs/**", "**/node_modules/**"]
+    )
+    max_file_size_mb: int = 50
+    field_map: CustomAgentFieldMap = Field(default_factory=CustomAgentFieldMap)
+
+
 class AIAgentsCollectorConfig(BaseModel):
     enabled: bool = True
     poll_interval_sec: float = 30.0
@@ -103,7 +148,10 @@ class AIAgentsCollectorConfig(BaseModel):
     codex: bool = True
     claude: bool = True
     pi: bool = True
+    auto_discover: bool = True
+    auto_discover_exclude: list[str] = Field(default_factory=list)
     custom_paths: list[str] = Field(default_factory=list)
+    custom_sources: list[CustomAgentSourceConfig] = Field(default_factory=list)
 
 
 class CollectorsConfig(BaseModel):
