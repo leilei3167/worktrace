@@ -48,6 +48,10 @@
     updatePollTimer: null,
     updateReconnecting: false,
     updateChecking: false,
+    customAiSources: [],
+    autoDiscoverExclude: [],
+    editingAiSourceIndex: -1,
+    aiSourceTools: [],
   };
 
   function todayStr() {
@@ -259,11 +263,14 @@
     else if (tab === "raw-explorer") {
       if ($("#search-query").value.trim()) runSearch();
       else loadTimeline();
-    } else if (tab === "ai-sessions") loadAISessions();
-    else if (tab === "im-records") loadIMRecords();
+    } else if (tab === "ai-sessions") {
+      loadAiSourceTools();
+      loadAISessions();
+    } else if (tab === "im-records") loadIMRecords();
     else if (tab === "report") loadReport();
     else if (tab === "config") {
       loadConfig();
+      loadAiSourceTools();
       loadMCPSnippets();
       scanGitDefaults(false);
     }
@@ -2553,6 +2560,16 @@
       $("#cfg-git-autodiscover").checked = c.git_commits?.auto_discover_common_dirs !== false;
     }
     $("#cfg-ai-custom-paths").value = (c.ai_agents.custom_paths || []).join("\n");
+    if ($("#cfg-ai-auto-discover")) {
+      $("#cfg-ai-auto-discover").checked = c.ai_agents.auto_discover !== false;
+    }
+    state.autoDiscoverExclude = Array.isArray(c.ai_agents.auto_discover_exclude)
+      ? [...c.ai_agents.auto_discover_exclude]
+      : [];
+    state.customAiSources = Array.isArray(c.ai_agents.custom_sources)
+      ? c.ai_agents.custom_sources.map((s) => ({ ...s, field_map: { ...(s.field_map || {}) } }))
+      : [];
+    renderCustomAiSources();
 
     $("#cfg-fs-appid").value = cfg.feishu_openapi.app_id || "";
     $("#cfg-fs-secret").value = cfg.feishu_openapi.app_secret || "";
@@ -2642,6 +2659,11 @@
       c.ai_agents.pi = $("#cfg-ai-pi").checked;
     }
     c.ai_agents.custom_paths = linesToArr($("#cfg-ai-custom-paths").value);
+    if ($("#cfg-ai-auto-discover")) {
+      c.ai_agents.auto_discover = $("#cfg-ai-auto-discover").checked;
+    }
+    c.ai_agents.auto_discover_exclude = [...(state.autoDiscoverExclude || [])];
+    c.ai_agents.custom_sources = (state.customAiSources || []).map((s) => ({ ...s }));
 
     c.window.poll_interval_sec = Number($("#cfg-win-poll").value || 2);
     c.window.afk_threshold_sec = Number($("#cfg-win-afk").value || 180);
@@ -2734,6 +2756,231 @@
       cfg.update.download_proxy_prefix = $("#cfg-update-proxy").value.trim();
     }
     return cfg;
+  }
+
+  function _escAi(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function _normalizeSlug(raw) {
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/-{2,}/g, "-")
+      .replace(/^[-_]+|[-_]+$/g, "")
+      .slice(0, 40) || "custom";
+  }
+
+  async function loadAiSourceTools() {
+    try {
+      const data = await api("/api/ai-sources/tools");
+      const tools = Array.isArray(data?.tools) ? data.tools : [];
+      state.aiSourceTools = tools;
+
+      const sel = $("#ai-tool-filter");
+      if (sel) {
+        const prev = sel.value;
+        const opts = ['<option value="">全部 AI 工具</option>'];
+        const seen = new Set();
+        for (const t of tools) {
+          const id = String(t?.id || "").trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          opts.push(`<option value="${_escAi(id)}">${_escAi(t.name || id)}</option>`);
+        }
+        sel.innerHTML = opts.join("");
+        if (prev && seen.has(prev)) sel.value = prev;
+      }
+
+      const box = $("#ai-autodiscovered-box");
+      const list = $("#ai-autodiscovered-list");
+      const discovered = Array.isArray(data?.discovered) ? data.discovered : [];
+      if (box && list) {
+        if (!discovered.length) {
+          box.classList.add("hidden");
+          list.innerHTML = "";
+        } else {
+          box.classList.remove("hidden");
+          list.innerHTML = discovered
+            .map((item) => {
+              const id = String(item.id || "");
+              const excluded = Boolean(item.excluded);
+              const count = Number(item.file_count || 0);
+              return `<span class="chip-check" title="${_escAi(item.root_dir || "")}">
+                <span>${_escAi(id)} (${count})</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-auto-toggle="${_escAi(id)}">${excluded ? "恢复" : "忽略"}</button>
+              </span>`;
+            })
+            .join("");
+          list.querySelectorAll("[data-auto-toggle]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const tid = btn.dataset.autoToggle;
+              const set = new Set(state.autoDiscoverExclude || []);
+              if (set.has(tid)) set.delete(tid);
+              else set.add(tid);
+              state.autoDiscoverExclude = Array.from(set);
+              toast("已更新自动发现忽略列表，点击「保存配置」生效");
+              loadAiSourceTools();
+            });
+          });
+        }
+      }
+    } catch (_) {
+      // keep existing static options if request fails
+    }
+  }
+
+  function renderCustomAiSources() {
+    const list = $("#cfg-custom-ai-sources-list");
+    if (!list) return;
+    const sources = state.customAiSources || [];
+    if (!sources.length) {
+      list.innerHTML = '<div class="muted small-text">暂无自定义源（默认已启用自动发现）。</div>';
+      return;
+    }
+    list.innerHTML = sources
+      .map((s, idx) => {
+        const label = s.name || s.id || "custom";
+        const pathsText = Array.isArray(s.paths) ? s.paths.join(" ; ") : "";
+        return `<div class="ai-source-item">
+          <div class="ai-source-meta">
+            <strong>${_escAi(label)} <span class="muted small-text">(${_escAi(s.id || "custom")} · ${_escAi(s.parser || "auto")})</span></strong>
+            <span class="muted small-text">${_escAi(pathsText)}</span>
+          </div>
+          <div class="ai-source-actions">
+            <label class="chip-check"><input type="checkbox" data-src-toggle="${idx}" ${s.enabled !== false ? "checked" : ""} /> 启用</label>
+            <button type="button" class="btn btn-secondary btn-xs" data-src-edit="${idx}">编辑</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-src-del="${idx}">删除</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    list.querySelectorAll("[data-src-toggle]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.srcToggle);
+        if (state.customAiSources[i]) state.customAiSources[i].enabled = el.checked;
+      });
+    });
+    list.querySelectorAll("[data-src-edit]").forEach((el) => {
+      el.addEventListener("click", () => openAiSourceEditor(Number(el.dataset.srcEdit)));
+    });
+    list.querySelectorAll("[data-src-del]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const i = Number(el.dataset.srcDel);
+        state.customAiSources.splice(i, 1);
+        renderCustomAiSources();
+        toast("已移除该自定义源，点击「保存配置」生效");
+      });
+    });
+  }
+
+  function openAiSourceEditor(idx = -1) {
+    const editor = $("#ai-source-editor");
+    const preview = $("#ai-src-preview");
+    if (!editor) return;
+    state.editingAiSourceIndex = idx;
+    if (preview) {
+      preview.classList.add("hidden");
+      preview.innerHTML = "";
+    }
+    const existing = idx >= 0 ? state.customAiSources[idx] : null;
+    $("#ai-src-name").value = existing?.name || "";
+    $("#ai-src-id").value = existing?.id || "";
+    $("#ai-src-paths").value = (existing?.paths || []).join("\n");
+    $("#ai-src-parser").value = existing?.parser || "auto";
+    $("#ai-src-include").value = (existing?.include_globs || ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.zstd"]).join("\n");
+    $("#ai-src-exclude").value = (existing?.exclude_globs || ["**/cache/**", "**/Cache/**", "**/logs/**", "**/node_modules/**"]).join("\n");
+    const fm = existing?.field_map || {};
+    $("#ai-src-fm-messages").value = fm.messages_path || "";
+    $("#ai-src-fm-ts").value = fm.timestamp_path || "";
+    $("#ai-src-fm-role").value = fm.role_path || "";
+    $("#ai-src-fm-content").value = fm.content_path || "";
+    editor.classList.remove("hidden");
+  }
+
+  function readAiSourceEditorPayload() {
+    const name = $("#ai-src-name").value.trim();
+    const rawId = $("#ai-src-id").value.trim() || name;
+    return {
+      id: _normalizeSlug(rawId),
+      name: name || _normalizeSlug(rawId),
+      enabled: true,
+      parser: $("#ai-src-parser").value || "auto",
+      paths: linesToArr($("#ai-src-paths").value),
+      include_globs: linesToArr($("#ai-src-include").value),
+      exclude_globs: linesToArr($("#ai-src-exclude").value),
+      max_file_size_mb: 50,
+      field_map: {
+        messages_path: $("#ai-src-fm-messages").value.trim(),
+        timestamp_path: $("#ai-src-fm-ts").value.trim(),
+        role_path: $("#ai-src-fm-role").value.trim(),
+        content_path: $("#ai-src-fm-content").value.trim(),
+      },
+    };
+  }
+
+  async function testAiSourcePreview() {
+    const preview = $("#ai-src-preview");
+    if (!preview) return;
+    const payload = readAiSourceEditorPayload();
+    if (!payload.paths.length) {
+      preview.className = "ai-preview-box warn";
+      preview.textContent = "请至少填写一个目录或文件路径。";
+      return;
+    }
+    preview.className = "ai-preview-box";
+    preview.textContent = "正在扫描与试解析...";
+    try {
+      const res = await api("/api/ai-sources/test", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      preview.className = res.ok ? "ai-preview-box ok" : "ai-preview-box warn";
+      const fmts = (res.detected_formats || []).join(", ") || "无";
+      const titles = (res.sample_titles || [])
+        .map((t) => `<li>${_escAi(t)}</li>`)
+        .join("");
+      const errs = (res.errors || []).map((e) => `<div class="muted">${_escAi(e)}</div>`).join("");
+      preview.innerHTML = `<div><strong>${res.ok ? "✅ 发现成功" : "⚠️ 未解析到有效对话"}</strong> · ID: <code>${_escAi(res.tool_id)}</code> · 命中 ${res.files_matched} 个文件 · 格式: <code>${_escAi(fmts)}</code> · 会话 ${res.sessions_found} 个 / ${res.turns_found} 轮</div>` +
+        (titles ? `<ul style="margin:6px 0 0 18px;">${titles}</ul>` : "") +
+        errs;
+    } catch (err) {
+      preview.className = "ai-preview-box warn";
+      preview.textContent = `测试失败: ${err.message || err}`;
+    }
+  }
+
+  function saveAiSourceFromEditor() {
+    const payload = readAiSourceEditorPayload();
+    if (!payload.paths.length) {
+      toast("请填写至少一个日志路径");
+      return;
+    }
+    if (state.editingAiSourceIndex >= 0) {
+      const prev = state.customAiSources[state.editingAiSourceIndex];
+      payload.enabled = prev?.enabled !== false;
+      state.customAiSources[state.editingAiSourceIndex] = payload;
+    } else {
+      state.customAiSources.push(payload);
+    }
+    $("#ai-source-editor")?.classList.add("hidden");
+    renderCustomAiSources();
+    toast("已暂存自定义源，点击「保存配置」持久化并生效");
+  }
+
+  function bindCustomAiSourceEvents() {
+    $("#btn-add-ai-source")?.addEventListener("click", () => openAiSourceEditor(-1));
+    $("#btn-ai-src-cancel")?.addEventListener("click", () => {
+      $("#ai-source-editor")?.classList.add("hidden");
+    });
+    $("#btn-ai-src-test")?.addEventListener("click", testAiSourcePreview);
+    $("#btn-ai-src-save")?.addEventListener("click", saveAiSourceFromEditor);
   }
 
   function renderGitDefaultsPanel(data) {
@@ -3114,6 +3361,7 @@
     // AI & IM
     $("#btn-ai-search").addEventListener("click", loadAISessions);
     $("#btn-im-search").addEventListener("click", loadIMRecords);
+    bindCustomAiSourceEvents();
 
     // Report
     $("#btn-go-llm-config").addEventListener("click", jumpToLlmConfig);

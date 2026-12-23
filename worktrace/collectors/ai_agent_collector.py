@@ -911,7 +911,9 @@ class CustomJSONLParser(BaseAgentParser):
     tool = "custom"
 
     def __init__(self, custom_paths: Optional[list[str | Path]] = None) -> None:
-        self._custom_paths = [Path(p).expanduser() for p in (custom_paths or []) if str(p).strip()]
+        from worktrace.collectors.custom_agent_parser import expand_user_path
+
+        self._custom_paths = [expand_user_path(str(p)) for p in (custom_paths or []) if str(p).strip()]
 
     def discover_files(self) -> list[Path]:
         found: dict[Path, None] = {}
@@ -1041,9 +1043,26 @@ class AIAgentCollector(BaseCollector):
         db: WorkTraceDB,
         privacy: PrivacyGuard,
         parsers: Optional[list[BaseAgentParser]] = None,
+        auto_scanner: Optional[Any] = None,
     ) -> None:
         super().__init__(config=config, db=db, privacy=privacy)
         self._custom_parsers = parsers
+        if auto_scanner is not None:
+            self._auto_scanner = auto_scanner
+        else:
+            from worktrace.collectors.custom_agent_parser import AutoDiscoveredAgentScanner
+
+            self._auto_scanner = AutoDiscoveredAgentScanner()
+
+    def invalidate_autodiscover_cache(self) -> None:
+        if hasattr(self._auto_scanner, "invalidate_cache"):
+            self._auto_scanner.invalidate_cache()
+
+    def get_discovered_sources(self) -> list[dict[str, Any]]:
+        cfg = self._config.collectors.ai_agents
+        if not cfg.auto_discover or not hasattr(self._auto_scanner, "list_discovered_summary"):
+            return []
+        return list(self._auto_scanner.list_discovered_summary(exclude_tools=cfg.auto_discover_exclude))
 
     def is_enabled(self, config: AppConfig) -> bool:
         return config.collectors.ai_agents.enabled
@@ -1054,6 +1073,8 @@ class AIAgentCollector(BaseCollector):
     def _build_parsers(self) -> list[BaseAgentParser]:
         if self._custom_parsers is not None:
             return list(self._custom_parsers)
+
+        from worktrace.collectors.custom_agent_parser import ConfigurableAgentParser
 
         cfg = self._config.collectors.ai_agents
         parsers: list[BaseAgentParser] = []
@@ -1067,9 +1088,47 @@ class AIAgentCollector(BaseCollector):
             parsers.append(ClaudeCodeParser())
         if cfg.pi:
             parsers.append(PiAgentParser())
+        for src in cfg.custom_sources or []:
+            if src.enabled and src.paths:
+                parsers.append(ConfigurableAgentParser(src))  # type: ignore[arg-type]
         if cfg.custom_paths:
             parsers.append(CustomJSONLParser(cfg.custom_paths))
         return parsers
+
+    def _persist_sessions(self, parsed_sessions: list[ParsedSession]) -> tuple[int, int]:
+        sessions_updated = 0
+        turns_saved = 0
+        for sess in parsed_sessions:
+            safe_title = self._privacy.redact(sess.title)
+            turns_payload: list[dict[str, Any]] = []
+            for turn in sess.turns:
+                prompt = _truncate_text(self._privacy.redact(turn.user_prompt))
+                reply = _truncate_text(self._privacy.redact(turn.assistant_reply))
+                turns_payload.append(
+                    {
+                        "turn_index": turn.turn_index,
+                        "timestamp": turn.timestamp,
+                        "user_prompt": prompt,
+                        "assistant_reply": reply,
+                        "model": turn.model,
+                    }
+                )
+
+            session_id = self._db.upsert_ai_session(
+                tool=sess.tool,
+                external_id=sess.external_id,
+                title=safe_title,
+                workspace_path=sess.workspace_path,
+                started_at=sess.started_at,
+                updated_at=sess.updated_at,
+                source_file=sess.source_file,
+                file_mtime=sess.file_mtime,
+                turn_count=len(turns_payload),
+            )
+            self._db.replace_ai_turns(session_id, turns_payload)
+            sessions_updated += 1
+            turns_saved += len(turns_payload)
+        return sessions_updated, turns_saved
 
     def _collect_once(self) -> dict[str, Any]:
         if self._privacy.is_paused():
@@ -1085,15 +1144,24 @@ class AIAgentCollector(BaseCollector):
         files_skipped = 0
         sessions_updated = 0
         turns_saved = 0
+        seen_files: set[str] = set()
+
+        def _norm_key(p: Path) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
 
         for parser in self._build_parsers():
             for path in parser.discover_files():
+                key = _norm_key(path)
+                if key in seen_files:
+                    continue
+                seen_files.add(key)
+
                 try:
                     mtime = path.stat().st_mtime
                 except OSError:
                     continue
 
-                prev_mtime = self._db.get_ai_session_mtime(str(path))
+                prev_mtime = self._db.get_ai_session_mtime(str(path), tool=parser.tool)
                 if prev_mtime is not None and abs(mtime - prev_mtime) < 1e-6:
                     files_skipped += 1
                     continue
@@ -1105,36 +1173,40 @@ class AIAgentCollector(BaseCollector):
                     _LOGGER.warning("Failed parsing %s with %s: %s", path, parser.tool, exc)
                     continue
 
-                for sess in parsed_sessions:
-                    safe_title = self._privacy.redact(sess.title)
-                    turns_payload: list[dict[str, Any]] = []
-                    for turn in sess.turns:
-                        prompt = _truncate_text(self._privacy.redact(turn.user_prompt))
-                        reply = _truncate_text(self._privacy.redact(turn.assistant_reply))
-                        turns_payload.append(
-                            {
-                                "turn_index": turn.turn_index,
-                                "timestamp": turn.timestamp,
-                                "user_prompt": prompt,
-                                "assistant_reply": reply,
-                                "model": turn.model,
-                            }
-                        )
+                su, ts = self._persist_sessions(parsed_sessions)
+                sessions_updated += su
+                turns_saved += ts
 
-                    session_id = self._db.upsert_ai_session(
-                        tool=sess.tool,
-                        external_id=sess.external_id,
-                        title=safe_title,
-                        workspace_path=sess.workspace_path,
-                        started_at=sess.started_at,
-                        updated_at=sess.updated_at,
-                        source_file=sess.source_file,
-                        file_mtime=sess.file_mtime,
-                        turn_count=len(turns_payload),
-                    )
-                    self._db.replace_ai_turns(session_id, turns_payload)
-                    sessions_updated += 1
-                    turns_saved += len(turns_payload)
+        cfg = self._config.collectors.ai_agents
+        if self._custom_parsers is None and cfg.auto_discover:
+            for tool_id, path in self._auto_scanner.discover_entries(
+                exclude_tools=cfg.auto_discover_exclude
+            ):
+                key = _norm_key(path)
+                if key in seen_files:
+                    continue
+                seen_files.add(key)
+
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+
+                prev_mtime = self._db.get_ai_session_mtime(str(path), tool=tool_id)
+                if prev_mtime is not None and abs(mtime - prev_mtime) < 1e-6:
+                    files_skipped += 1
+                    continue
+
+                files_scanned += 1
+                try:
+                    parsed_sessions = self._auto_scanner.parse_file(tool_id, path)
+                except Exception as exc:
+                    _LOGGER.warning("Failed auto-parsing %s as %s: %s", path, tool_id, exc)
+                    continue
+
+                su, ts = self._persist_sessions(parsed_sessions)
+                sessions_updated += su
+                turns_saved += ts
 
         return {
             "files_scanned": files_scanned,
