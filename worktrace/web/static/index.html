@@ -308,21 +308,19 @@
           <div class="card">
             <div class="card-body">
               <div class="filter-bar">
-                <div class="segmented" id="rep-type">
-                  <button class="seg-btn active" data-val="daily">日报</button>
-                  <button class="seg-btn" data-val="weekly">周报</button>
-                </div>
                 <input type="date" id="rep-date" />
                 <select id="rep-style">
                   <option value="concise">精简模式</option>
                   <option value="detailed">详细模式</option>
                 </select>
-                <button class="btn btn-primary btn-sm" id="btn-rep-generate">✨ 使用 LLM 生成日报 / 周报</button>
+                <button class="btn btn-primary btn-sm" id="btn-rep-generate-daily">✨ 生成日报</button>
+                <button class="btn btn-weekly btn-sm" id="btn-rep-generate-weekly">📊 生成周报</button>
                 <div class="flex-1"></div>
                 <button class="btn btn-secondary btn-sm" id="btn-rep-write-memory">💾 写入每日记忆 Markdown</button>
                 <button class="btn btn-secondary btn-sm" id="btn-rep-save-draft">💾 保存修改</button>
                 <button class="btn btn-secondary btn-sm" id="btn-rep-copy">📋 一键复制</button>
               </div>
+              <div class="rep-scope-bar" id="rep-scope-bar"></div>
             </div>
           </div>
 
@@ -363,7 +361,13 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>自定义日报 / 周报提示词（控制你想要的格式与风格）</h2>
+              <div class="rep-prompt-head-left">
+                <h2>自定义提示词</h2>
+                <div class="segmented" id="rep-prompt-tabs">
+                  <button type="button" class="seg-btn active" data-prompt-type="daily">📝 日报提示词</button>
+                  <button type="button" class="seg-btn" data-prompt-type="weekly">📊 周报提示词</button>
+                </div>
+              </div>
               <div class="btn-row">
                 <button class="btn btn-ghost btn-xs rep-preset-btn" data-preset="standard">标准研发日报</button>
                 <button class="btn btn-ghost btn-xs rep-preset-btn" data-preset="outcome">成果导向周报</button>
@@ -371,10 +375,10 @@
               </div>
             </div>
             <div class="card-body form-stack">
-              <textarea id="rep-custom-prompt" rows="3" placeholder="输入你的日报/周报格式要求，例如：按项目分组、突出关键产出与明日计划、使用简洁要点..."></textarea>
+              <textarea id="rep-custom-prompt" rows="3" placeholder="输入你的日报格式要求，例如：按项目分组、突出关键产出与明日计划、使用简洁要点..."></textarea>
               <div class="btn-row">
-                <button class="btn btn-secondary btn-sm" id="btn-rep-save-prompt">💾 保存提示词</button>
-                <span class="muted small-text">保存后将作为默认提示词持久化到配置中心</span>
+                <button class="btn btn-secondary btn-sm" id="btn-rep-save-prompt">💾 保存日报提示词</button>
+                <span class="muted small-text" id="rep-prompt-hint">保存后将作为默认日报提示词持久化到配置中心</span>
               </div>
             </div>
           </div>
@@ -399,7 +403,7 @@
                 <span class="rep-active-badge" id="rep-active-badge">未保存草稿</span>
               </div>
               <div class="card-body">
-                <textarea id="rep-markdown" class="code-textarea" rows="20" placeholder="点击上方「✨ 使用 LLM 生成日报 / 周报」生成内容..."></textarea>
+                <textarea id="rep-markdown" class="code-textarea" rows="20" placeholder="点击上方「✨ 生成日报」或「📊 生成周报」生成内容..."></textarea>
               </div>
             </div>
             <div class="card">
@@ -497,8 +501,12 @@
                 <textarea id="cfg-llm-prompt" rows="2"></textarea>
               </label>
               <label class="field">
-                <span>默认日报 / 周报自定义提示词</span>
-                <textarea id="cfg-llm-report-prompt" rows="3" placeholder="用于日报/周报生成的默认格式与风格指令..."></textarea>
+                <span>默认日报自定义提示词</span>
+                <textarea id="cfg-llm-report-prompt" rows="3" placeholder="用于日报生成的默认格式与风格指令..."></textarea>
+              </label>
+              <label class="field">
+                <span>默认周报自定义提示词（可选，留空时沿用日报提示词）</span>
+                <textarea id="cfg-llm-weekly-report-prompt" rows="3" placeholder="用于周报生成的专用格式与风格指令（留空则沿用日报提示词）..."></textarea>
               </label>
               <div class="sub-box">
                 <div class="sub-title">每日定时自动生成日报</div>

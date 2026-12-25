@@ -17,6 +17,10 @@
     tab: "dashboard",
     tlGranularity: "session",
     repType: "daily",
+    repPromptTab: "daily",
+    dailyReportPrompt: "",
+    weeklyReportPrompt: "",
+    weeklyDailyRefs: [],
     mcpMode: "streamable_http",
     mcpSnippets: null,
     config: null,
@@ -1930,7 +1934,7 @@
     const meta = state.activeSavedReportMeta;
     if (!state.activeSavedReportId || !meta) {
       badge.className = "rep-active-badge";
-      badge.textContent = "未保存草稿";
+      badge.textContent = `未保存${formatReportTypeLabel(state.repType)}草稿`;
       return;
     }
     const rDate = meta.report_date || $("#rep-date").value || todayStr();
@@ -2106,9 +2110,6 @@
       }
       if (rep.report_type) {
         state.repType = rep.report_type;
-        $$("#rep-type .seg-btn").forEach((b) =>
-          b.classList.toggle("active", b.dataset.val === rep.report_type)
-        );
       }
       if (rep.style && $("#rep-style")) {
         $("#rep-style").value = rep.style;
@@ -2116,6 +2117,7 @@
       updateActiveReportBadge();
       renderReportCalendar();
       renderReportDayList(state.repSelectedDate);
+      refreshWeeklyScopeHint(state.repSelectedDate);
     } catch (err) {
       toast(`读取报告失败: ${err.message}`, "error");
     }
@@ -2143,6 +2145,7 @@
       updateActiveReportBadge();
       renderReportDayList(dateStr);
     }
+    refreshWeeklyScopeHint(dateStr);
   }
 
   async function saveReportDraft() {
@@ -2207,6 +2210,7 @@
         state.activeSavedReportMeta?.report_date || $("#rep-date").value || todayStr()
       );
       await loadReportCalendar(targetMonth);
+      await refreshWeeklyScopeHint(state.repSelectedDate || $("#rep-date").value || todayStr());
       toast("报告修改已保存", "success");
     } catch (err) {
       toast(`保存报告失败: ${err.message}`, "error");
@@ -2233,10 +2237,100 @@
         updateActiveReportBadge();
       }
       await loadReportCalendar(state.repCalMonth || getMonthStr($("#rep-date").value || todayStr()));
+      await refreshWeeklyScopeHint(state.repSelectedDate || $("#rep-date").value || todayStr());
       toast("已删除报告", "success");
     } catch (err) {
       toast(`删除报告失败: ${err.message}`, "error");
     }
+  }
+
+  function storeActivePromptToState() {
+    const el = $("#rep-custom-prompt");
+    if (!el) return;
+    if (state.repPromptTab === "weekly") {
+      state.weeklyReportPrompt = el.value;
+    } else {
+      state.dailyReportPrompt = el.value;
+    }
+  }
+
+  function renderPromptEditorForTab(tabType) {
+    const resolved = tabType === "weekly" ? "weekly" : "daily";
+    state.repPromptTab = resolved;
+    $$("#rep-prompt-tabs .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.promptType === resolved)
+    );
+    const ta = $("#rep-custom-prompt");
+    if (ta) {
+      ta.value = resolved === "weekly" ? state.weeklyReportPrompt : state.dailyReportPrompt;
+      ta.placeholder =
+        resolved === "weekly"
+          ? "输入你的周报格式要求（可选，留空时自动沿用日报提示词或内置周报结构）..."
+          : "输入你的日报格式要求，例如：按项目分组、突出关键产出与明日计划、使用简洁要点...";
+    }
+    const saveBtn = $("#btn-rep-save-prompt");
+    if (saveBtn) {
+      saveBtn.textContent = resolved === "weekly" ? "💾 保存周报提示词" : "💾 保存日报提示词";
+    }
+    const hint = $("#rep-prompt-hint");
+    if (hint) {
+      hint.textContent =
+        resolved === "weekly"
+          ? "周报提示词留空时默认沿用日报提示词或内置周报结构"
+          : "保存后将作为默认日报提示词持久化到配置中心";
+    }
+  }
+
+  async function refreshWeeklyScopeHint(dateStr) {
+    const bar = $("#rep-scope-bar");
+    if (!bar) return;
+    const targetDate = dateStr || $("#rep-date").value || todayStr();
+    const { start_date, end_date } = getWeekRangeForDate(targetDate);
+
+    let refs = [];
+    try {
+      const data = await api(
+        `/api/reports?report_type=daily&start_date=${encodeURIComponent(start_date)}&end_date=${encodeURIComponent(end_date)}&limit=50`
+      );
+      const list = Array.isArray(data?.reports) ? data.reports : [];
+      const bestByDate = new Map();
+      for (const r of list) {
+        const d = String(r.report_date || "").slice(0, 10);
+        if (!d) continue;
+        const existing = bestByDate.get(d);
+        if (!existing) {
+          bestByDate.set(d, r);
+          continue;
+        }
+        const curManual = !isAutoReportSource(r.source);
+        const exManual = !isAutoReportSource(existing.source);
+        if (curManual && !exManual) {
+          bestByDate.set(d, r);
+        }
+      }
+      refs = Array.from(bestByDate.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([, r]) => r);
+    } catch {
+      refs = [];
+    }
+
+    state.weeklyDailyRefs = refs;
+    const refHtml = refs.length
+      ? `<span class="rep-scope-item">将结合本周工作轨迹 + <span class="rep-scope-highlight">${refs.length} 份当周日报</span> ${refs
+          .map((r) => {
+            const d = String(r.report_date || "").slice(0, 10);
+            const auto = isAutoReportSource(r.source);
+            const srcLabel = auto ? "AI 自动" : "手动";
+            return `<span class="rep-scope-chip${auto ? " is-auto" : ""}" title="${escapeHtml(d)}（${srcLabel}）">${escapeHtml(d.slice(5))}</span>`;
+          })
+          .join("")}</span>`
+      : `<span class="rep-scope-item">当周暂无已保存日报，将直接基于本周工作轨迹生成</span>`;
+
+    bar.innerHTML =
+      `<span class="rep-scope-item">📅 日报目标：<span class="rep-scope-highlight">${escapeHtml(targetDate)}</span></span>` +
+      `<span class="rep-scope-item">📊 周报范围：<span class="rep-scope-highlight">${escapeHtml(start_date)} ~ ${escapeHtml(end_date)}</span></span>` +
+      refHtml;
   }
 
   async function loadReport() {
@@ -2254,10 +2348,15 @@
         repData.llm_configured ?? statusData?.llm_configured
       );
       state.llmConfigured = llmConfigured;
-      const reportPrompt =
+      const dailyPrompt =
         repData.report_prompt ??
         statusData?.report_prompt ??
         state.config?.llm?.report_prompt ??
+        "";
+      const weeklyPrompt =
+        repData.weekly_report_prompt ??
+        statusData?.weekly_report_prompt ??
+        state.config?.llm?.weekly_report_prompt ??
         "";
 
       if (!llmConfigured) {
@@ -2269,9 +2368,11 @@
       $("#rep-no-llm-card").classList.add("hidden");
       $("#rep-llm-workspace").classList.remove("hidden");
 
-      if (!state.reportPromptInitialized || !$("#rep-custom-prompt").value.trim()) {
-        $("#rep-custom-prompt").value = reportPrompt;
+      if (!state.reportPromptInitialized) {
+        state.dailyReportPrompt = dailyPrompt;
+        state.weeklyReportPrompt = weeklyPrompt;
         state.reportPromptInitialized = true;
+        renderPromptEditorForTab(state.repPromptTab);
       }
 
       if (!$("#rep-markdown").value.trim()) {
@@ -2280,7 +2381,10 @@
 
       state.repSelectedDate = date;
       updateActiveReportBadge();
-      await loadReportCalendar(getMonthStr(date));
+      await Promise.all([
+        loadReportCalendar(getMonthStr(date)),
+        refreshWeeklyScopeHint(date),
+      ]);
     } catch (err) {
       toast(`加载报表状态失败: ${err.message}`, "error");
     }
@@ -2328,23 +2432,40 @@
     }
   }
 
-  async function generateLLMReport() {
+  async function generateLLMReport(targetType) {
     if (state.reportStreaming) return;
-    const btn = $("#btn-rep-generate");
+    const reportType = targetType === "weekly" ? "weekly" : "daily";
+    state.repType = reportType;
+    storeActivePromptToState();
+
+    const btnDaily = $("#btn-rep-generate-daily");
+    const btnWeekly = $("#btn-rep-generate-weekly");
+    const activeBtn = reportType === "weekly" ? btnWeekly : btnDaily;
+    const origDailyText = btnDaily ? btnDaily.textContent : "";
+    const origWeeklyText = btnWeekly ? btnWeekly.textContent : "";
+
     const mdEl = $("#rep-markdown");
     const date = $("#rep-date").value || todayStr();
     const style = $("#rep-style").value;
-    const customPrompt = $("#rep-custom-prompt").value;
+    const customPrompt =
+      reportType === "weekly" ? state.weeklyReportPrompt : state.dailyReportPrompt;
 
     const controller = new AbortController();
     state.reportAbortController = controller;
     state.reportStreaming = true;
 
-    btn.disabled = true;
-    const origText = btn.textContent;
-    btn.textContent = "⏳ 正在生成中...";
+    if (btnDaily) btnDaily.disabled = true;
+    if (btnWeekly) btnWeekly.disabled = true;
+    if (activeBtn) {
+      activeBtn.textContent = reportType === "weekly" ? "⏳ 正在生成周报..." : "⏳ 正在生成日报...";
+    }
     mdEl.value = "";
-    setStreamingBanner(true, "正在汇总本地工作轨迹...");
+    setStreamingBanner(
+      true,
+      reportType === "weekly"
+        ? "正在汇总本周工作轨迹与当周已保存日报..."
+        : "正在汇总当日工作轨迹..."
+    );
     renderReportPreviewWithCursor("", true);
 
     let fullMarkdown = "";
@@ -2382,7 +2503,11 @@
             id: payload.saved_report_id,
             source: payload.source || "manual",
             report_date: payload.report_date || date,
-            report_type: payload.report_type || state.repType,
+            report_type: payload.report_type || reportType,
+            referenced_daily_count: payload.referenced_daily_count || 0,
+            referenced_daily_dates: Array.isArray(payload.referenced_daily_dates)
+              ? payload.referenced_daily_dates
+              : [],
           };
         }
       }
@@ -2393,7 +2518,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          report_type: state.repType,
+          report_type: reportType,
           date,
           style,
           custom_prompt: customPrompt,
@@ -2459,10 +2584,20 @@
         state.activeSavedReportMeta = savedReportInfo;
         state.repSelectedDate = savedReportInfo.report_date || date;
         updateActiveReportBadge();
-        await loadReportCalendar(getMonthStr(state.repSelectedDate));
-        toast("LLM 报告生成成功并已自动保存", "success");
+        await Promise.all([
+          loadReportCalendar(getMonthStr(state.repSelectedDate)),
+          refreshWeeklyScopeHint(state.repSelectedDate),
+        ]);
+        if (reportType === "weekly" && savedReportInfo.referenced_daily_count > 0) {
+          toast(
+            `周报生成成功并已自动保存（已参考当周 ${savedReportInfo.referenced_daily_count} 份日报）`,
+            "success"
+          );
+        } else {
+          toast(`${formatReportTypeLabel(reportType)}生成成功并已自动保存`, "success");
+        }
       } else {
-        toast("LLM 报告生成成功", "success");
+        toast(`${formatReportTypeLabel(reportType)}生成成功`, "success");
       }
     } catch (err) {
       if (err && err.name === "AbortError") {
@@ -2476,8 +2611,14 @@
       state.reportAbortController = null;
       setStreamingBanner(false);
       renderReportPreviewWithCursor(mdEl.value, false);
-      btn.disabled = false;
-      btn.textContent = origText;
+      if (btnDaily) {
+        btnDaily.disabled = false;
+        btnDaily.textContent = origDailyText;
+      }
+      if (btnWeekly) {
+        btnWeekly.disabled = false;
+        btnWeekly.textContent = origWeeklyText;
+      }
       if (aborted && !mdEl.value.trim()) {
         $("#rep-preview").innerHTML = renderMarkdown("");
       }
@@ -2485,20 +2626,28 @@
   }
 
   async function saveReportPrompt() {
-    const promptVal = $("#rep-custom-prompt").value;
+    storeActivePromptToState();
+    const isWeekly = state.repPromptTab === "weekly";
+    const promptVal = isWeekly ? state.weeklyReportPrompt : state.dailyReportPrompt;
     try {
       if (!state.config) {
         state.config = await api("/api/config");
       }
       const cfg = structuredClone(state.config);
       cfg.llm = cfg.llm || {};
-      cfg.llm.report_prompt = promptVal;
+      if (isWeekly) {
+        cfg.llm.weekly_report_prompt = promptVal;
+      } else {
+        cfg.llm.report_prompt = promptVal;
+      }
       const res = await api("/api/config", { method: "PUT", body: JSON.stringify(cfg) });
       state.config = res.config;
-      if ($("#cfg-llm-report-prompt")) {
+      if (isWeekly && $("#cfg-llm-weekly-report-prompt")) {
+        $("#cfg-llm-weekly-report-prompt").value = promptVal;
+      } else if (!isWeekly && $("#cfg-llm-report-prompt")) {
         $("#cfg-llm-report-prompt").value = promptVal;
       }
-      toast("默认日报/周报提示词已保存", "success");
+      toast(isWeekly ? "默认周报提示词已保存" : "默认日报提示词已保存", "success");
     } catch (err) {
       toast(`保存提示词失败: ${err.message}`, "error");
     }
@@ -2613,6 +2762,9 @@
         : "";
     }
     $("#cfg-llm-report-prompt").value = llm.report_prompt || "";
+    if ($("#cfg-llm-weekly-report-prompt")) {
+      $("#cfg-llm-weekly-report-prompt").value = llm.weekly_report_prompt || "";
+    }
     if ($("#cfg-llm-auto-daily")) {
       $("#cfg-llm-auto-daily").checked = llm.auto_daily_report_enabled !== false;
     }
@@ -2735,6 +2887,9 @@
         .filter(Boolean);
     }
     cfg.llm.report_prompt = $("#cfg-llm-report-prompt").value;
+    if ($("#cfg-llm-weekly-report-prompt")) {
+      cfg.llm.weekly_report_prompt = $("#cfg-llm-weekly-report-prompt").value;
+    }
     if ($("#cfg-llm-auto-daily")) {
       cfg.llm.auto_daily_report_enabled = $("#cfg-llm-auto-daily").checked;
     }
@@ -3365,25 +3520,32 @@
 
     // Report
     $("#btn-go-llm-config").addEventListener("click", jumpToLlmConfig);
-    $$("#rep-type .seg-btn").forEach((b) =>
+    $$("#rep-prompt-tabs .seg-btn").forEach((b) =>
       b.addEventListener("click", () => {
-        $$("#rep-type .seg-btn").forEach((x) => x.classList.remove("active"));
-        b.classList.add("active");
-        state.repType = b.dataset.val;
-        loadReport();
+        storeActivePromptToState();
+        renderPromptEditorForTab(b.dataset.promptType);
       })
     );
     $$(".rep-preset-btn").forEach((b) =>
       b.addEventListener("click", () => {
-        const preset = REPORT_PRESETS[b.dataset.preset];
-        if (preset) {
-          $("#rep-custom-prompt").value = preset;
-          toast(`已填充「${b.textContent}」提示词`);
+        const presetKey = b.dataset.preset;
+        const preset = REPORT_PRESETS[presetKey];
+        if (!preset) return;
+        storeActivePromptToState();
+        if (presetKey === "outcome") {
+          renderPromptEditorForTab("weekly");
+        } else if (presetKey === "standard") {
+          renderPromptEditorForTab("daily");
         }
+        $("#rep-custom-prompt").value = preset;
+        storeActivePromptToState();
+        toast(`已填充「${b.textContent}」提示词`);
       })
     );
+    $("#rep-custom-prompt")?.addEventListener("input", storeActivePromptToState);
     $("#btn-rep-save-prompt").addEventListener("click", saveReportPrompt);
-    $("#btn-rep-generate").addEventListener("click", generateLLMReport);
+    $("#btn-rep-generate-daily")?.addEventListener("click", () => generateLLMReport("daily"));
+    $("#btn-rep-generate-weekly")?.addEventListener("click", () => generateLLMReport("weekly"));
     $("#btn-rep-stop").addEventListener("click", stopReportStream);
     $("#btn-rep-save-draft")?.addEventListener("click", saveReportDraft);
     $("#rep-date")?.addEventListener("change", () => {
@@ -3396,6 +3558,7 @@
         renderReportCalendar();
         renderReportDayList(d);
       }
+      refreshWeeklyScopeHint(d);
     });
     $("#rep-cal-prev")?.addEventListener("click", () => {
       const nextM = shiftMonthStr(state.repCalMonth || getMonthStr($("#rep-date").value), -1);

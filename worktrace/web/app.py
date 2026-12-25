@@ -390,6 +390,7 @@ def create_app(
         }
         payload["llm_configured"] = manager.llm_summarizer.is_configured()
         payload["report_prompt"] = manager.config.llm.report_prompt
+        payload["weekly_report_prompt"] = manager.config.llm.weekly_report_prompt
         today = _local_today()
         today_summary = manager.aggregator.get_work_summary(
             today,
@@ -733,15 +734,24 @@ def create_app(
         end_date: Optional[str] = Query(default=None),
         style: str = Query(default="concise"),
     ) -> dict[str, Any]:
+        rtype = (report_type or "daily").strip().lower()
+        effective_prompt = (
+            (manager.config.llm.weekly_report_prompt or "").strip()
+            or (manager.config.llm.report_prompt or "").strip()
+            if rtype == "weekly"
+            else (manager.config.llm.report_prompt or "").strip()
+        )
         payload = manager.aggregator.generate_report_context(
             report_type=report_type,
             date=date or None,
             start_date=start_date or None,
             end_date=end_date or None,
             style=style,
+            user_report_prompt=effective_prompt,
         )
         payload["llm_configured"] = manager.llm_summarizer.is_configured()
         payload["report_prompt"] = manager.config.llm.report_prompt
+        payload["weekly_report_prompt"] = manager.config.llm.weekly_report_prompt
         return payload
 
     @app.post("/api/report/generate-llm")
@@ -750,7 +760,10 @@ def create_app(
     ) -> dict[str, Any]:
         if req.save_prompt and req.custom_prompt is not None:
             updated_cfg = manager.config.model_copy(deep=True)
-            updated_cfg.llm.report_prompt = req.custom_prompt
+            if (req.report_type or "").strip().lower() == "weekly":
+                updated_cfg.llm.weekly_report_prompt = req.custom_prompt
+            else:
+                updated_cfg.llm.report_prompt = req.custom_prompt
             manager.update_config(updated_cfg)
             app.state.config = updated_cfg
         with work_tracker.track("generate_report"):
@@ -769,7 +782,10 @@ def create_app(
     ) -> StreamingResponse:
         if req.save_prompt and req.custom_prompt is not None:
             updated_cfg = manager.config.model_copy(deep=True)
-            updated_cfg.llm.report_prompt = req.custom_prompt
+            if (req.report_type or "").strip().lower() == "weekly":
+                updated_cfg.llm.weekly_report_prompt = req.custom_prompt
+            else:
+                updated_cfg.llm.report_prompt = req.custom_prompt
             manager.update_config(updated_cfg)
             app.state.config = updated_cfg
 

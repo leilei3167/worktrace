@@ -284,6 +284,7 @@ class LLMConfig(BaseModel):
     min_trigger_interval_min: int = 10
     max_stale_interval_min: int = 45
     report_prompt: str = ""
+    weekly_report_prompt: str = ""
     im_card_policy: str = "participated_only"
     auto_daily_report_enabled: bool = True
     auto_daily_report_time: str = "20:00"

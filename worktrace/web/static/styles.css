@@ -195,6 +195,8 @@ body {
 .btn-xs { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
 .btn-primary { background: var(--primary); color: #ffffff; }
 .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+.btn-weekly { background: #d97706; color: #ffffff; border: 1px solid #d97706; }
+.btn-weekly:hover:not(:disabled) { background: #b45309; border-color: #b45309; }
 .btn-secondary {
   background: #f1f5f9;
   color: var(--text);
@@ -1401,6 +1403,49 @@ textarea { resize: vertical; }
 }
 
 /* Saved Reports Calendar & Active Badge */
+.rep-scope-bar {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.rep-scope-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rep-scope-highlight {
+  color: var(--text);
+  font-weight: 600;
+}
+.rep-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  font-size: 11px;
+  font-weight: 500;
+}
+.rep-scope-chip.is-auto {
+  background: #ccfbf1;
+  color: #0f766e;
+}
+.rep-prompt-head-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
 .rep-cal-legend {
   display: inline-flex;
   flex-wrap: wrap;
