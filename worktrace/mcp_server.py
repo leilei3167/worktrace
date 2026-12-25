@@ -333,7 +333,13 @@ def create_mcp_server(
             resolved_start, resolved_end = _resolve_date_range(
                 start_date, end_date, default_to_today=False, today=ref
             )
-        live_prompt = (_get_config().llm.report_prompt or "").strip()
+        cfg_llm = _get_config().llm
+        if (report_type or "").strip().lower() == "weekly":
+            live_prompt = (cfg_llm.weekly_report_prompt or "").strip() or (
+                cfg_llm.report_prompt or ""
+            ).strip()
+        else:
+            live_prompt = (cfg_llm.report_prompt or "").strip()
         ctx = aggregator.generate_report_context(
             report_type=report_type,
             date=resolved_date or None,

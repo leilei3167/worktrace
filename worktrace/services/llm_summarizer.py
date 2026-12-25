@@ -886,15 +886,16 @@ class LLMSummarizer:
         style: str = "concise",
         custom_prompt: str | None = None,
     ) -> dict[str, Any]:
-        _, base_url, api_key, model, _ = self._get_llm_settings()
-        with self._lock:
-            saved_report_prompt = (self._config.llm.report_prompt or "").strip()
-
         rtype = (
             "weekly"
             if report_type == "weekly"
             else ("custom" if (start_date and end_date) else "daily")
         )
+        _, base_url, api_key, model, _ = self._get_llm_settings()
+        with self._lock:
+            saved_daily_prompt = (self._config.llm.report_prompt or "").strip()
+            saved_weekly_prompt = (self._config.llm.weekly_report_prompt or "").strip()
+
         start, end = self._aggregator._resolve_report_range(
             report_type=report_type,
             date=date,
@@ -908,7 +909,11 @@ class LLMSummarizer:
 
         report_label = "周报" if rtype == "weekly" else "日报"
         req_prompt = (custom_prompt or "").strip()
-        saved_prompt = saved_report_prompt
+        saved_prompt = (
+            (saved_weekly_prompt or saved_daily_prompt)
+            if rtype == "weekly"
+            else saved_daily_prompt
+        )
         base = _BASE_REPORT_GUARDRAILS.format(report_label=report_label)
         if req_prompt:
             system_prompt = (
@@ -954,15 +959,17 @@ class LLMSummarizer:
             "git_commits": summary["git_commits"][:30],
             "top_modified_files": summary["top_modified_files"][:15],
         }
+        referenced_daily_dates: list[str] = []
         if rtype == "weekly":
             saved_daily = self._db.get_best_daily_reports_in_range(start, end)
             if saved_daily:
+                referenced_daily_dates = [str(r["report_date"]) for r in saved_daily]
                 compact_summary["saved_daily_reports"] = [
                     {
                         "date": r["report_date"],
                         "source": r["source"],
                         "source_label": "手动生成" if r["source"] == "manual" else "AI 自动生成",
-                        "markdown": str(r["markdown"] or "")[:2000],
+                        "markdown": str(r["markdown"] or "")[:3000],
                     }
                     for r in saved_daily
                 ]
@@ -983,6 +990,8 @@ class LLMSummarizer:
             "end_date": end,
             "report_label": report_label,
             "effective_prompt": req_prompt or saved_prompt,
+            "referenced_daily_dates": referenced_daily_dates,
+            "referenced_daily_count": len(referenced_daily_dates),
             "system_prompt": system_prompt,
             "user_content": (
                 f"请基于以下 {start} 至 {end} 的工作活动数据生成 Markdown {report_label}：\n"
@@ -1085,6 +1094,9 @@ class LLMSummarizer:
             "markdown": markdown,
             "summary": summary,
         }
+        if rtype == "weekly":
+            res["referenced_daily_dates"] = req.get("referenced_daily_dates", [])
+            res["referenced_daily_count"] = req.get("referenced_daily_count", 0)
         if saved_report_id is not None:
             res["saved_report_id"] = saved_report_id
         return res
@@ -1128,11 +1140,29 @@ class LLMSummarizer:
         model = req["model"]
         start = req["start_date"]
         end = req["end_date"]
+        rtype = req["report_type"]
+        ref_dates = req.get("referenced_daily_dates", [])
+        ref_count = req.get("referenced_daily_count", 0)
+
+        if rtype == "weekly" and ref_count > 0:
+            short_dates = ", ".join(d[5:] if len(d) >= 10 else d for d in ref_dates)
+            stage_msg = (
+                f"已汇总本周工作轨迹并参考当周 {ref_count} 份日报（{short_dates}），"
+                f"正在调用 {model} 流式生成周报..."
+            )
+        elif rtype == "weekly":
+            stage_msg = (
+                f"已汇总本周工作轨迹（当周暂无已保存日报），正在调用 {model} 流式生成周报..."
+            )
+        else:
+            stage_msg = f"正在调用 {model} 流式生成日报..."
 
         yield {
             "type": "stage",
             "stage": "generating",
-            "message": f"正在调用 {model} 流式生成...",
+            "message": stage_msg,
+            "referenced_daily_count": ref_count,
+            "referenced_daily_dates": ref_dates,
         }
 
         url = f"{base_url}/chat/completions"
@@ -1233,6 +1263,9 @@ class LLMSummarizer:
             "source": source,
             "char_count": len(full_md),
         }
+        if rtype == "weekly":
+            done_event["referenced_daily_count"] = ref_count
+            done_event["referenced_daily_dates"] = ref_dates
         if saved_report_id is not None:
             done_event["saved_report_id"] = saved_report_id
         yield done_event
