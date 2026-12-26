@@ -18,6 +18,8 @@ _CODING_PROCESSES = frozenset(
         "windsurf.exe",
         "zed.exe",
         "antigravity.exe",
+        "openidea.exe",
+        "winc.exe",
         "pycharm64.exe",
         "idea64.exe",
         "webstorm64.exe",
@@ -149,6 +151,7 @@ def extract_project_hint(process_name: str, window_title: str) -> str:
             return parts[0]
 
     if proc in {
+        "openidea.exe",
         "pycharm64.exe",
         "idea64.exe",
         "webstorm64.exe",
@@ -161,6 +164,14 @@ def extract_project_hint(process_name: str, window_title: str) -> str:
                 candidate = title.split(sep, 1)[0].strip()
                 if candidate:
                     return candidate
+
+    if proc == "winc.exe":
+        generic = {"", "winc", "设置", "settings", "preferences"}
+        for sep in (" – ", " - "):
+            if sep in title:
+                candidate = title.split(sep, 1)[0].strip()
+                return "" if candidate.lower() in generic else candidate
+        return "" if title.lower() in generic else title
 
     if proc in _TERMINAL_PROCESSES:
         match = _WIN_PATH_RE.search(title)

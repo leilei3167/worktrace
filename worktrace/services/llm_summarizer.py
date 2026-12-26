@@ -24,7 +24,7 @@ _ANTI_HALLUCINATION_RULES = """严格质量与反幻觉规则：
 - 严禁将纯浏览行业新闻/资讯文章且无实际产出、停留较短（< 5 分钟）的随手阅读单独生成工作卡片；
 - 每张卡片必须准确填写基于原始事件时间的 start_time 和 end_time（HH:MM 格式）。"""
 
-_DEFAULT_SYSTEM_PROMPT = f"""你是一个工作活动整理助手。请根据提供的本地工作记录，归纳出 2~6 张高信噪比的工作事件卡片（Work Cards）。
+_DEFAULT_SYSTEM_PROMPT = f"""你是一个工作活动整理助手。请根据提供的本地工作记录，按时间顺序归纳出覆盖全天各时段的高信噪比工作事件卡片（通常 3~10 张，按实际工作主题数量决定，避免遗漏上午或下午的实质工作）。
 {_ANTI_HALLUCINATION_RULES}
 严格输出 JSON 数组，不要输出多余解释。每张卡片包含以下字段：
 - title: 简短工作标题（中文或中英混合）
@@ -457,6 +457,142 @@ def _filter_im_grouped(
     return {"total": total, "by_platform": filtered_plat}
 
 
+def _sample_uniform(items: list[dict[str, Any]], max_items: int) -> list[dict[str, Any]]:
+    if max_items <= 0 or not items:
+        return []
+    if len(items) <= max_items:
+        return list(items)
+    if max_items == 1:
+        return [items[0]]
+    step = (len(items) - 1) / float(max_items - 1)
+    indices = sorted({int(round(i * step)) for i in range(max_items)})
+    return [items[idx] for idx in indices]
+
+
+def _build_full_day_activity_blocks(
+    window_events: list[dict[str, Any]],
+    evidence_tokens: set[str],
+    max_blocks: int = 80,
+) -> list[dict[str, Any]]:
+    ordered = sorted(
+        window_events,
+        key=lambda ev: str(ev.get("started_at") or ""),
+    )
+    merged: list[dict[str, Any]] = []
+    bucket_index: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for ev in ordered:
+        if bool(ev.get("is_afk")):
+            continue
+        proc = str(ev.get("process_name") or "").strip()
+        proc_low = proc.lower()
+        if proc_low in _NOISE_CARD_PROCESSES:
+            continue
+        if _is_casual_short_browser(ev, evidence_tokens):
+            continue
+        dur = float(ev.get("duration_sec") or 0.0)
+        project = str(ev.get("project_hint") or "").strip()
+        if dur < 15.0 and not _has_corroborating_evidence(proc, project, evidence_tokens):
+            continue
+
+        started_at = str(ev.get("started_at") or "")
+        ended_at = str(ev.get("ended_at") or started_at)
+        start_hhmm = _extract_hhmm_from_iso(started_at)
+        end_hhmm = _extract_hhmm_from_iso(ended_at) or start_hhmm
+        hour_bucket = start_hhmm[:2] if len(start_hhmm) >= 2 else ""
+        title = str(ev.get("window_title") or "").strip()
+        app = str(ev.get("app_name") or proc).strip()
+        url = str(ev.get("url") or "").strip()
+
+        key = (hour_bucket, proc_low, title)
+        existing = bucket_index.get(key)
+        if existing is not None:
+            existing["duration_sec"] = round(float(existing["duration_sec"]) + dur, 1)
+            existing["sessions"] = int(existing["sessions"]) + 1
+            if end_hhmm and (not existing["end_time"] or end_hhmm > existing["end_time"]):
+                existing["end_time"] = end_hhmm
+            if start_hhmm and (not existing["start_time"] or start_hhmm < existing["start_time"]):
+                existing["start_time"] = start_hhmm
+            if not existing["url"] and url:
+                existing["url"] = url
+            if not existing["project"] and project:
+                existing["project"] = project
+        else:
+            block: dict[str, Any] = {
+                "start_time": start_hhmm,
+                "end_time": end_hhmm,
+                "app": app,
+                "title": title[:140],
+                "url": url[:200],
+                "project": project,
+                "duration_sec": round(dur, 1),
+                "sessions": 1,
+                "_hour": hour_bucket,
+            }
+            bucket_index[key] = block
+            merged.append(block)
+
+    if len(merged) > max_blocks:
+        by_hour: dict[str, list[dict[str, Any]]] = {}
+        for block in merged:
+            by_hour.setdefault(str(block.get("_hour") or ""), []).append(block)
+        hour_keys = sorted(by_hour.keys())
+        per_hour = max(1, max_blocks // max(1, len(hour_keys)))
+        selected: list[dict[str, Any]] = []
+        leftover: list[dict[str, Any]] = []
+        for hk in hour_keys:
+            ranked = sorted(
+                by_hour[hk],
+                key=lambda b: float(b.get("duration_sec") or 0.0),
+                reverse=True,
+            )
+            selected.extend(ranked[:per_hour])
+            leftover.extend(ranked[per_hour:])
+        if len(selected) < max_blocks and leftover:
+            leftover.sort(key=lambda b: float(b.get("duration_sec") or 0.0), reverse=True)
+            selected.extend(leftover[: max_blocks - len(selected)])
+        elif len(selected) > max_blocks:
+            selected.sort(key=lambda b: float(b.get("duration_sec") or 0.0), reverse=True)
+            selected = selected[:max_blocks]
+        merged = sorted(selected, key=lambda b: (str(b.get("start_time") or ""), str(b.get("end_time") or "")))
+
+    for block in merged:
+        block.pop("_hour", None)
+    return merged
+
+
+def _build_full_day_im_activities(
+    raw_im_rows: list[dict[str, Any]],
+    policy: str,
+    identity_tokens: list[str],
+    max_items: int = 40,
+) -> list[dict[str, Any]]:
+    ordered = sorted(raw_im_rows, key=lambda r: str(r.get("timestamp") or ""))
+    filtered: list[dict[str, Any]] = []
+    for im in ordered:
+        if _is_hollow_im_item(
+            str(im.get("peer_or_channel") or ""),
+            str(im.get("summary_text") or ""),
+        ):
+            continue
+        participation = _classify_im_participation(im, policy, identity_tokens)
+        if participation is None:
+            continue
+        item = _format_im_item_for_llm(im, participation)
+        item["time"] = _extract_hhmm_from_iso(str(im.get("timestamp") or ""))
+        filtered.append(item)
+    return _sample_uniform(filtered, max_items)
+
+
+def _sample_chronological_highlights(
+    items: list[dict[str, Any]],
+    ts_key: str,
+    max_items: int,
+) -> list[dict[str, Any]]:
+    ordered = sorted(items, key=lambda r: str(r.get(ts_key) or ""))
+    return _sample_uniform(ordered, max_items)
+
+
 def _time_bounds_from_timestamps(timestamps: list[str]) -> tuple[str, str]:
     hhmms = sorted(h for h in (_extract_hhmm_from_iso(t) for t in timestamps) if h)
     if not hhmms:
@@ -742,16 +878,29 @@ class LLMSummarizer:
             user_profile = self._config.user_profile
 
         summary = self._aggregator.get_work_summary(
-            target_date, target_date, include_raw_details=True
+            target_date, target_date, include_raw_details=False
         )
-        timeline = self._aggregator.get_timeline(target_date, granularity="session", limit=80)
+        all_windows = self._db.query_window_events(
+            start_date=target_date, end_date=target_date, include_afk=False, limit=5000
+        )
+        all_im = self._db.query_im_activities(
+            start_date=target_date, end_date=target_date, limit=500
+        )
+        all_ocr = self._db.query_ocr_records(
+            start_date=target_date, end_date=target_date, limit=400
+        )
+        all_inputs = self._db.query_input_buffers(
+            start_date=target_date, end_date=target_date, limit=200
+        )
+        all_ai_turns = self._db.query_ai_turns_since(
+            f"{target_date}T00:00:00", end_date=target_date, limit=30
+        )
 
-        raw_details = summary.get("raw_details") or {}
         evidence_tokens = _collect_evidence_tokens(
             summary.get("git_commits") or [],
             summary.get("ai_sessions") or [],
-            raw_details.get("input_buffers") or [],
-            raw_details.get("ocr_snippets") or [],
+            all_inputs,
+            all_ocr,
         )
         filtered_apps = [
             app
@@ -768,32 +917,103 @@ class LLMSummarizer:
             if float(proj.get("duration_sec") or 0.0) >= 60.0
             or _has_corroborating_evidence("", str(proj.get("project") or ""), evidence_tokens)
         ]
-        filtered_timeline = [
-            item
-            for item in timeline[:60]
-            if str((item.get("meta") or {}).get("process_name") or "").strip().lower()
-            not in _NOISE_CARD_PROCESSES
-            and not _is_casual_short_browser(item, evidence_tokens)
+        activity_blocks = _build_full_day_activity_blocks(
+            all_windows, evidence_tokens, max_blocks=80
+        )
+        filtered_im_list = _build_full_day_im_activities(
+            all_im,
+            policy=im_policy,
+            identity_tokens=identity_tokens,
+            max_items=40,
+        )
+
+        seen_ocr: set[str] = set()
+        eligible_ocr: list[dict[str, Any]] = []
+        for r in sorted(all_ocr, key=lambda x: str(x.get("captured_at") or "")):
+            proc = str(r.get("process_name") or "").strip().lower()
+            if (
+                im_policy == "participated_only"
+                and proc in _IM_PROCESSES
+                and not _has_nearby_input(
+                    str(r.get("captured_at") or ""),
+                    proc,
+                    all_inputs,
+                    window_sec=90.0,
+                )
+            ):
+                continue
+            text = " ".join(str(r.get("ocr_text") or "").split())[:300]
+            if not text or text in seen_ocr:
+                continue
+            seen_ocr.add(text)
+            eligible_ocr.append(
+                {
+                    "time": _extract_hhmm_from_iso(str(r.get("captured_at") or "")),
+                    "captured_at": str(r.get("captured_at") or ""),
+                    "process": r.get("process_name", ""),
+                    "title": r.get("window_title", ""),
+                    "text": text,
+                }
+            )
+        screen_highlights = [
+            {k: v for k, v in item.items() if k != "captured_at"}
+            for item in _sample_chronological_highlights(
+                eligible_ocr, ts_key="captured_at", max_items=25
+            )
         ]
 
-        timestamps = [str(it.get("timestamp") or "") for it in timeline if it.get("timestamp")]
-        timestamps.extend(str(g.get("timestamp") or "") for g in (summary.get("git_commits") or []))
+        eligible_inputs = [
+            {
+                "time": _extract_hhmm_from_iso(str(b.get("started_at") or "")),
+                "started_at": str(b.get("started_at") or ""),
+                "process": b.get("process_name", ""),
+                "title": b.get("window_title", ""),
+                "text": " ".join(str(b.get("text_content") or "").split())[:260],
+            }
+            for b in all_inputs
+            if str(b.get("text_content") or "").strip()
+        ]
+        input_highlights = [
+            {k: v for k, v in item.items() if k != "started_at"}
+            for item in _sample_chronological_highlights(
+                eligible_inputs, ts_key="started_at", max_items=20
+            )
+        ]
+
+        timestamps: list[str] = []
+        timestamps.extend(str(ev.get("started_at") or "") for ev in all_windows if ev.get("started_at"))
+        timestamps.extend(str(ev.get("ended_at") or "") for ev in all_windows if ev.get("ended_at"))
+        timestamps.extend(str(g.get("timestamp") or "") for g in (summary.get("git_commits") or []) if g.get("timestamp"))
+        timestamps.extend(str(im.get("timestamp") or "") for im in all_im if im.get("timestamp"))
+        timestamps.extend(str(r.get("captured_at") or "") for r in all_ocr if r.get("captured_at"))
+        timestamps.extend(str(b.get("started_at") or "") for b in all_inputs if b.get("started_at"))
+        timestamps.extend(str(t.get("timestamp") or "") for t in all_ai_turns if t.get("timestamp"))
         earliest_hhmm, latest_hhmm = _time_bounds_from_timestamps(timestamps)
 
         compact_context: dict[str, Any] = {
             "date": target_date,
             "total_active": summary["total_active_formatted"],
-            "top_apps": filtered_apps[:8],
-            "top_projects": filtered_projects[:8],
-            "git_commits": summary["git_commits"][:20],
-            "top_modified_files": summary["top_modified_files"][:12],
-            "ai_sessions": summary["ai_sessions"][:10],
-            "im_activities": _filter_im_grouped(
-                summary["im_activities"],
-                policy=im_policy,
-                identity_tokens=identity_tokens,
-            ),
-            "timeline": filtered_timeline[:60],
+            "top_apps": filtered_apps[:10],
+            "top_projects": filtered_projects[:10],
+            "git_commits": summary["git_commits"][:30],
+            "top_modified_files": summary["top_modified_files"][:15],
+            "ai_sessions": summary["ai_sessions"][:15],
+            "ai_turns": [
+                {
+                    "time": _extract_hhmm_from_iso(str(t.get("timestamp") or "")),
+                    "tool": t.get("tool", ""),
+                    "workspace": t.get("workspace_path", ""),
+                    "session_title": t.get("session_title", ""),
+                    "user_prompt": str(t.get("user_prompt") or "")[:240],
+                    "assistant_reply": str(t.get("assistant_reply") or "")[:280],
+                }
+                for t in all_ai_turns[:25]
+            ],
+            "im_activities": filtered_im_list,
+            "activity_blocks": activity_blocks,
+            "screen_highlights": screen_highlights,
+            "input_highlights": input_highlights,
+            "timeline": activity_blocks,
         }
         if user_profile.display_name or user_profile.aliases:
             compact_context["current_user"] = {
@@ -1337,7 +1557,7 @@ class LLMSummarizer:
             else effective_since
         )
         window_events = self._db.query_window_events(
-            start_date=win_query_start, end_date=target_date, include_afk=False, limit=150
+            start_date=win_query_start, end_date=target_date, include_afk=False, limit=500
         )
         ocr_records = self._db.query_ocr_records(
             start_date=effective_since, end_date=target_date, limit=50
