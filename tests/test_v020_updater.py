@@ -40,11 +40,11 @@ def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
 
 
 def test_version_is_020(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.2.4"
+    assert worktrace.__version__ == "0.2.5"
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    assert 'version = "0.2.4"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "0.2.5"' in pyproject.read_text(encoding="utf-8")
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.2.4"
+    assert app.version == "0.2.5"
 
 
 def test_semver_parsing_and_comparison() -> None:
@@ -406,9 +406,9 @@ def test_update_rest_api_endpoints(tmp_path: Path) -> None:
     status_resp = client.get("/api/status")
     assert status_resp.status_code == 200
     status_data = status_resp.json()
-    assert status_data["version"] == "0.2.4"
+    assert status_data["version"] == "0.2.5"
     assert "update" in status_data
-    assert status_data["update"]["current_version"] == "0.2.4"
+    assert status_data["update"]["current_version"] == "0.2.5"
 
     upd_resp = client.get("/api/update/status")
     assert upd_resp.status_code == 200
