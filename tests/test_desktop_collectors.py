@@ -388,3 +388,102 @@ def test_clipboard_collector_sequence_dedup_trim_and_privacy(env, monkeypatch) -
     assert len(rows) == 2
     assert rows[0]["content"] == "Bearer [REDACTED]"
     assert rows[1]["content"] == "A" * 40
+
+
+class _FakePattern:
+    def __init__(self, value: str, read_only: bool = False) -> None:
+        self.Value = value
+        self.IsReadOnly = read_only
+
+
+class _FakeCtrl:
+    def __init__(
+        self,
+        control_type: str,
+        name: str = "",
+        automation_id: str = "",
+        class_name: str = "",
+        value: str = "",
+        children: list[_FakeCtrl] | None = None,
+        is_password: bool = False,
+    ) -> None:
+        self.ControlTypeName = control_type
+        self.Name = name
+        self.AutomationId = automation_id
+        self.ClassName = class_name
+        self._value = value
+        self._children = list(children or [])
+        self.IsPassword = is_password
+
+    def GetChildren(self) -> list[_FakeCtrl]:
+        return list(self._children)
+
+    def GetPattern(self, pattern_id: object) -> _FakePattern | None:
+        if self._value:
+            return _FakePattern(self._value)
+        return None
+
+
+def test_looks_like_url_and_browser_url_extraction(monkeypatch) -> None:
+    assert win32_utils._looks_like_url("https://github.com/org/repo") is True
+    assert win32_utils._looks_like_url("http://127.0.0.1:18765") is True
+    assert win32_utils._looks_like_url("127.0.0.1:18765") is True
+    assert win32_utils._looks_like_url("docs.feishu.cn/docx/abc") is True
+    assert win32_utils._looks_like_url("localhost:3000/app") is True
+
+    assert win32_utils._looks_like_url("1e80ccdf85cb1fdd9ee5bbe72f9732081167938889.jpg") is False
+    assert win32_utils._looks_like_url("report.pdf") is False
+    assert win32_utils._looks_like_url("config.docker.yaml") is False
+    assert win32_utils._looks_like_url("screenshot.png") is False
+    assert win32_utils._looks_like_url("how to fix url parsing") is False
+
+    # Build a Chrome-like UIA tree where >150 nodes live inside DocumentControl,
+    # and the Omnibox sits inside the toolbar branch.
+    heavy_doc_children = [
+        _FakeCtrl("TextControl", name=f"node-{i}") for i in range(160)
+    ]
+    omnibox = _FakeCtrl(
+        "EditControl",
+        name="地址和搜索栏",
+        automation_id="view_1012",
+        class_name="OmniboxViewViews",
+        value="127.0.0.1:18765",
+    )
+    toolbar = _FakeCtrl("ToolBarControl", name="toolbar", children=[omnibox])
+    doc = _FakeCtrl("DocumentControl", name="page", children=heavy_doc_children)
+    root = _FakeCtrl("WindowControl", class_name="Chrome_WidgetWin_1", children=[doc, toolbar])
+
+    fake_auto = MagicMock()
+    fake_auto.PatternId.ValuePattern = "ValuePattern"
+    fake_auto.ControlFromHandle.return_value = root
+    monkeypatch.setattr(win32_utils, "_get_uia", lambda: fake_auto)
+
+    assert win32_utils.extract_browser_url(1234, "chrome.exe") == "127.0.0.1:18765"
+
+    # Save As dialog EditControl with a .jpg filename must NOT be treated as a browser URL.
+    save_as_root = _FakeCtrl(
+        "WindowControl",
+        name="另存为",
+        children=[
+            _FakeCtrl(
+                "EditControl",
+                name="文件名:",
+                automation_id="1001",
+                class_name="Edit",
+                value="1e80ccdf85cb1fdd9ee5bbe72f9732081167938889.jpg",
+            )
+        ],
+    )
+    fake_auto.ControlFromHandle.return_value = save_as_root
+    assert win32_utils.extract_browser_url(5678, "chrome.exe") == ""
+
+
+def test_openidea_and_winc_classification_and_project_hint() -> None:
+    assert classify_window("openidea.exe", "work – config.docker.yaml") == "coding"
+    assert classify_window("winc.exe", "work") == "coding"
+    assert extract_project_hint("openidea.exe", "work – config.docker.yaml") == "work"
+    assert extract_project_hint("winc.exe", "work") == "work"
+    assert extract_project_hint("winc.exe", "work – main.rs") == "work"
+    assert extract_project_hint("winc.exe", "设置") == ""
+    assert extract_project_hint("winc.exe", "Winc") == ""
+

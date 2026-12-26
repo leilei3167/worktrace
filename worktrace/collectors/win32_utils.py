@@ -36,6 +36,8 @@ _APP_NAME_MAP: dict[str, str] = {
     "windsurf.exe": "Windsurf",
     "zed.exe": "Zed",
     "antigravity.exe": "Antigravity",
+    "openidea.exe": "OpenIdea",
+    "winc.exe": "Winc",
     "pycharm64.exe": "PyCharm",
     "idea64.exe": "IntelliJ IDEA",
     "webstorm64.exe": "WebStorm",
@@ -476,22 +478,134 @@ def _get_control_text_pattern(ctrl: Any, auto: Any, max_chars: int = 1000) -> st
     return ""
 
 
-def _looks_like_url(text: str) -> bool:
-    s = text.strip()
-    if not s or " " in s or "\n" in s:
+_MAX_BROWSER_URL_TIMEOUT_SEC = 0.25
+_BROWSER_URL_SKIP_TYPES: frozenset[str] = frozenset(
+    {
+        "DocumentControl",
+        "TabControl",
+        "TabItemControl",
+        "MenuBarControl",
+        "StatusBarControl",
+        "ScrollBarControl",
+    }
+)
+_BROWSER_URL_SKIP_CLASSES: frozenset[str] = frozenset(
+    {
+        "Intermediate D3D Window",
+        "Chrome_RenderWidgetHostHWND",
+        "TabStrip",
+        "BookmarkBarView",
+    }
+)
+_LOCAL_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "bmp",
+        "svg",
+        "ico",
+        "mp4",
+        "mov",
+        "mkv",
+        "avi",
+        "mp3",
+        "wav",
+        "pdf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "zip",
+        "rar",
+        "7z",
+        "tar",
+        "gz",
+        "exe",
+        "msi",
+        "txt",
+        "csv",
+        "json",
+        "yaml",
+        "yml",
+        "xml",
+        "log",
+        "md",
+        "py",
+        "js",
+        "ts",
+        "rs",
+        "go",
+        "java",
+        "cpp",
+        "h",
+        "html",
+        "css",
+    }
+)
+
+
+def _is_ipv4_host(host: str) -> bool:
+    parts = host.split(".")
+    if len(parts) != 4:
         return False
-    return "://" in s or "." in s or s.startswith("localhost")
+    for p in parts:
+        if not p.isdigit():
+            return False
+        val = int(p)
+        if not (0 <= val <= 255):
+            return False
+    return True
+
+
+def _looks_like_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or any(ch.isspace() for ch in s) or "\\" in s:
+        return False
+    low = s.lower()
+    if "://" in low:
+        return True
+    if low == "localhost" or low.startswith(("localhost:", "localhost/")):
+        return True
+    if "." not in s:
+        return False
+
+    has_slash = "/" in s
+    host_part = s.split("/", 1)[0]
+    has_port = ":" in host_part
+    if has_port:
+        host, port = host_part.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        host = host_part
+    host_low = host.strip().lower()
+    if not host_low or "." not in host_low:
+        return False
+    if _is_ipv4_host(host_low):
+        return True
+    labels = host_low.split(".")
+    tld = labels[-1]
+    if not has_slash and not has_port and tld in _LOCAL_FILE_EXTENSIONS:
+        return False
+    if not (2 <= len(tld) <= 24 and tld.isascii() and tld.isalpha()):
+        return False
+    return all(bool(lbl) and all(c.isalnum() or c == "-" for c in lbl) for lbl in labels)
 
 
 def extract_browser_url(
     hwnd: int,
     process_name: str = "",
-    timeout_sec: float = 0.15,
+    timeout_sec: float = _MAX_BROWSER_URL_TIMEOUT_SEC,
 ) -> str:
     """Extract the active address bar URL from supported browsers using bounded UIA."""
     if not hwnd or process_name.strip().lower() not in _BROWSER_PROCESSES:
         return ""
-    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_UIA_TIMEOUT_SEC))
+    bounded_timeout = max(0.02, min(float(timeout_sec), _MAX_BROWSER_URL_TIMEOUT_SEC))
     if not _uia_call_lock.acquire(timeout=bounded_timeout):
         return ""
     try:
@@ -506,8 +620,8 @@ def extract_browser_url(
 
         queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
         visited = 0
-        max_nodes = 120
-        max_depth = 10
+        max_nodes = 300
+        max_depth = 12
 
         while queue and visited < max_nodes and time.monotonic() < deadline:
             ctrl, depth = queue.popleft()
@@ -515,18 +629,29 @@ def extract_browser_url(
             try:
                 if getattr(ctrl, "IsPassword", False):
                     continue
-                if getattr(ctrl, "ControlTypeName", "") == "EditControl":
+                ctype = getattr(ctrl, "ControlTypeName", "") or ""
+                cls = (getattr(ctrl, "ClassName", "") or "").strip()
+                if ctype in _BROWSER_URL_SKIP_TYPES or cls in _BROWSER_URL_SKIP_CLASSES:
+                    continue
+                if ctype == "EditControl":
                     auto_id = (getattr(ctrl, "AutomationId", "") or "").lower()
                     name = (getattr(ctrl, "Name", "") or "").lower()
                     is_addr_hint = (
-                        auto_id in {"addresseditbox", "urlbar-input"}
+                        cls.lower() == "omniboxviewviews"
+                        or auto_id in {"addresseditbox", "urlbar-input"}
                         or "address" in name
                         or "url" in name
                         or "地址" in name
                     )
                     val = _get_control_value(ctrl, auto)
-                    if val and (is_addr_hint or _looks_like_url(val)):
-                        return val
+                    if val:
+                        val_low = val.lower()
+                        if is_addr_hint and _looks_like_url(val):
+                            return val
+                        if not is_addr_hint and (
+                            "://" in val_low or val_low.startswith("localhost")
+                        ):
+                            return val
                 if depth < max_depth and time.monotonic() < deadline:
                     for child in ctrl.GetChildren():
                         queue.append((child, depth + 1))
