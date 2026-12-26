@@ -51,11 +51,11 @@ def _mock_httpx_response(content: str) -> MagicMock:
 
 
 def test_v018_version_and_default_assist_extraction(tmp_path: Path) -> None:
-    assert worktrace.__version__ == "0.2.4"
+    assert worktrace.__version__ == "0.2.5"
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert 'version = "0.2.4"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "0.2.5"' in pyproject.read_text(encoding="utf-8")
     app = create_app(data_dir=tmp_path, start_collectors=False)
-    assert app.version == "0.2.4"
+    assert app.version == "0.2.5"
     assert LLMConfig().assist_extraction is True
     assert LLMConfig().max_stale_interval_min == 45
 
