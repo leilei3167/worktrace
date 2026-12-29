@@ -29,9 +29,44 @@ _TAG_LOCATION_RE = re.compile(r"/releases/tag/([^/?#]+)")
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[*]?(.+?)\s*$")
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-_DETACHED_PROCESS = 0x00000008
+# Note: Do NOT combine DETACHED_PROCESS (0x00000008) with CREATE_NO_WINDOW or powershell.exe.
+# On Windows they are mutually exclusive; from a windowless (console=False) parent process,
+# DETACHED_PROCESS leaves Windows PowerShell 5.1 ConsoleHost without a console host and it
+# exits immediately with code 0 without running the update script.
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
+
+
+def resolve_powershell_exe() -> str:
+    """Return the full Windows PowerShell 5.1 path when available, else 'powershell.exe'."""
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+    if system_root:
+        candidate = (
+            Path(system_root)
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
+        if candidate.is_file():
+            return str(candidate)
+    return "powershell.exe"
+
+
+def updater_creationflags(platform: str | None = None) -> int:
+    """Return Windows creation flags for spawning the detached PowerShell update helper."""
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        return _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+    return 0
+
+
+def resolve_helper_cwd(staging_root: Path, data_dir: Path) -> Path:
+    """Pick a safe working directory outside both install_dir and staging_root."""
+    parent = staging_root.parent
+    if parent != staging_root and parent.is_dir():
+        return parent
+    return data_dir
 
 
 def _now_iso() -> str:
@@ -201,13 +236,22 @@ def build_updater_script(
     return f"""$ErrorActionPreference = 'Stop'
 
 $OldPid = {int(old_pid)}
-$InstallDir = {_ps_quote(install_dir_str)}
-$StagingDir = {_ps_quote(staging_dir_str)}
-$StagingRoot = {_ps_quote(staging_root_str)}
+$InstallDir = {_ps_quote(install_dir_str)}.TrimEnd('\\')
+$StagingDir = {_ps_quote(staging_dir_str)}.TrimEnd('\\')
+$StagingRoot = {_ps_quote(staging_root_str)}.TrimEnd('\\')
 $ExeName = {_ps_quote(exe_name)}
 $RestartArgs = {restart_args_literal}
 $HealthUrl = {_ps_quote(health_url)}
 $LogPath = {_ps_quote(log_path_str)}
+
+$SafeWorkDir = Split-Path -Parent $StagingRoot
+if (-not $SafeWorkDir -or -not (Test-Path -LiteralPath $SafeWorkDir)) {{
+    $SafeWorkDir = $env:TEMP
+}}
+if ($SafeWorkDir -and (Test-Path -LiteralPath $SafeWorkDir)) {{
+    try {{ Set-Location -LiteralPath $SafeWorkDir }} catch {{}}
+    try {{ [System.IO.Directory]::SetCurrentDirectory($SafeWorkDir) }} catch {{}}
+}}
 
 $BackupDir = "$InstallDir.bak"
 $FailedDir = "$InstallDir.failed"
@@ -259,13 +303,23 @@ function Stop-InstallProcesses {{
     }}
 }}
 
+function Format-ProcessArgument {{
+    param([string]$Arg)
+    if ($Arg -eq '') {{ return '""' }}
+    if ($Arg -match '[\\s"]') {{
+        return '"' + ($Arg -replace '(\\\\*)"', '$1$1\\"' -replace '(\\\\+)$', '$1$1') + '"'
+    }}
+    return $Arg
+}}
+
 function Start-AppExe {{
     if (-not (Test-Path -LiteralPath $TargetExe)) {{
         Write-Log "ERROR: Target executable missing at $TargetExe"
         return $null
     }}
     if ($RestartArgs.Count -gt 0) {{
-        return Start-Process -FilePath $TargetExe -ArgumentList $RestartArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
+        $quotedArgs = @($RestartArgs | ForEach-Object {{ Format-ProcessArgument $_ }})
+        return Start-Process -FilePath $TargetExe -ArgumentList $quotedArgs -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
     }} else {{
         return Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
     }}
@@ -345,7 +399,7 @@ try {{
             Write-Log "ERROR restoring backup after swap failure: $($_.Exception.Message)"
         }}
     }}
-    Start-AppExe | Out-Null
+    try {{ Start-AppExe | Out-Null }} catch {{ Write-Log "Failed to restart exe after rollback: $($_.Exception.Message)" }}
     Write-Log "UPDATE_ROLLED_BACK"
     exit 1
 }}
@@ -358,10 +412,10 @@ try {{
     Write-Log "Failed to launch updated exe: $($_.Exception.Message)"
 }}
 
-# 4. Health check loop (up to 20s).
+# 4. Health check loop (up to 30s).
 $healthy = $false
 if ($HealthUrl) {{
-    $healthDeadline = (Get-Date).AddSeconds(20)
+    $healthDeadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $healthDeadline) {{
         try {{
             $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
@@ -395,7 +449,7 @@ if ($healthy) {{
     Write-Log "UPDATE_SUCCESS"
     exit 0
 }} else {{
-    Write-Log "Health check FAILED after 20s; initiating rollback."
+    Write-Log "Health check FAILED after 30s; initiating rollback."
     Stop-InstallProcesses
     Start-Sleep -Milliseconds 500
     try {{
@@ -411,7 +465,7 @@ if ($healthy) {{
     }} catch {{
         Write-Log "ERROR during rollback: $($_.Exception.Message)"
     }}
-    Start-AppExe | Out-Null
+    try {{ Start-AppExe | Out-Null }} catch {{ Write-Log "Failed to restart exe after rollback: $($_.Exception.Message)" }}
     Write-Log "UPDATE_ROLLED_BACK"
     exit 2
 }}
@@ -959,7 +1013,17 @@ class UpdateService:
         )
         script_path.write_text(script_text, encoding="utf-8-sig")
 
-        # 5. Update state to applying.
+        # 5. Update state to applying and log helper spawn details.
+        helper_cwd = resolve_helper_cwd(staging_root, self.data_dir)
+        creationflags = updater_creationflags()
+        ps_exe = resolve_powershell_exe()
+        logger.info(
+            "Spawning update helper script=%s ps=%s cwd=%s flags=0x%x",
+            script_path,
+            ps_exe,
+            helper_cwd,
+            creationflags,
+        )
         with self._lock:
             self._state = "applying"
 
@@ -975,29 +1039,38 @@ class UpdateService:
             except Exception:
                 pass
 
-        # 7. Spawn detached PowerShell helper.
-        creationflags = (
-            _CREATE_NEW_PROCESS_GROUP | _DETACHED_PROCESS | _CREATE_NO_WINDOW
-            if sys.platform == "win32"
-            else 0
-        )
-        subprocess.Popen(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                str(script_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=creationflags,
-        )
+        # 7. Spawn hidden PowerShell helper outside install_dir and staging_root.
+        try:
+            subprocess.Popen(
+                [
+                    ps_exe,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(script_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=str(helper_cwd),
+                close_fds=True,
+                creationflags=creationflags,
+            )
+        except Exception as exc:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{_now_iso()}] SPAWN_FAILED: {exc}\n")
+            except Exception:
+                pass
+            with self._lock:
+                self._state = "error"
+                self._last_error = f"启动更新脚本失败: {exc}"
+                self._apply_started = False
+            return
 
         # 8. Failsafe watchdog if graceful shutdown hangs after DB is closed.
         def _watchdog() -> None:
