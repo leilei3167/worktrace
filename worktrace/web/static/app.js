@@ -780,20 +780,77 @@
 
     const targetNorm = String(targetVersion || "").replace(/^v/i, "");
     const startedAt = Date.now();
-    const maxWaitMs = 60000;
+    const maxWaitMs = 90000;
     let sawDisconnect = false;
 
     while (Date.now() - startedAt < maxWaitMs) {
       await new Promise((r) => setTimeout(r, 1500));
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const reqTimer = controller ? setTimeout(() => controller.abort(), 3000) : null;
       try {
-        const res = await fetch("/api/status", { cache: "no-store" });
+        const fetchOpts = controller
+          ? { cache: "no-store", signal: controller.signal }
+          : { cache: "no-store" };
+        const res = await fetch("/api/status", fetchOpts);
         if (res.ok) {
           const data = await res.json();
           const curNorm = String(data?.version || "").replace(/^v/i, "");
-          if (sawDisconnect || (targetNorm && curNorm === targetNorm)) {
+          const updState = String(data?.update?.state || "");
+          if (targetNorm && curNorm === targetNorm) {
             state.updateReconnecting = false;
             state.updateBusy = false;
             toast(`✅ 已成功更新至 ${formatVersion(targetVersion || data?.version)}`, "success");
+            setTimeout(() => window.location.reload(), 600);
+            return;
+          }
+          if (updState === "error") {
+            let errMsg = String(data?.update?.last_error || "");
+            if (!errMsg) {
+              try {
+                const detailRes = await fetch("/api/update/status", { cache: "no-store" });
+                if (detailRes.ok) {
+                  const detailData = await detailRes.json();
+                  errMsg = String(detailData?.last_error || "");
+                }
+              } catch {
+                // ignore detail fetch failure
+              }
+            }
+            state.updateReconnecting = false;
+            state.updateBusy = false;
+            setUpdateProgressUI(
+              true,
+              100,
+              `更新失败：${errMsg || "请查看 logs/updater.log"}`,
+              { isError: true }
+            );
+            applyUpdateModalButtons();
+            toast(`更新失败：${errMsg || "请查看日志"}`, "error");
+            return;
+          }
+          if (
+            sawDisconnect &&
+            targetNorm &&
+            curNorm &&
+            curNorm !== targetNorm &&
+            !["quiescing", "applying", "ready_to_install"].includes(updState)
+          ) {
+            state.updateReconnecting = false;
+            state.updateBusy = false;
+            setUpdateProgressUI(
+              true,
+              100,
+              `更新未生效，服务已回滚至 ${formatVersion(curNorm)}，请查看 logs/updater.log。`,
+              { isError: true }
+            );
+            applyUpdateModalButtons();
+            toast(`更新未生效，已回滚至 ${formatVersion(curNorm)}`, "error");
+            return;
+          }
+          if (sawDisconnect && !targetNorm) {
+            state.updateReconnecting = false;
+            state.updateBusy = false;
+            toast(`✅ 已成功更新至 ${formatVersion(data?.version)}`, "success");
             setTimeout(() => window.location.reload(), 600);
             return;
           }
@@ -802,6 +859,8 @@
         }
       } catch {
         sawDisconnect = true;
+      } finally {
+        if (reqTimer) clearTimeout(reqTimer);
       }
     }
 
