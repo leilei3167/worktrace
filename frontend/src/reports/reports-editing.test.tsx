@@ -80,6 +80,144 @@ describe('草稿编辑与保存', () => {
     expect(screen.getByText(/已禁用远程图片：脚本图片/)).toBeTruthy()
   })
 
+  it('整篇 markdown/md 围栏仅在预览时解开，保留嵌套列表、内嵌代码块、图片防护和编辑原文', async () => {
+    const fake = installEditing()
+    const { props } = pageProps({ date: '2027-01-05' })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    render(<Reports {...props} />)
+
+    const editor = await screen.findByLabelText('Markdown 草稿')
+    const fenced = [
+      '',
+      '```markdown',
+      '# 工作日报',
+      '## 工作内容',
+      '1. 调整预览样式',
+      '   1. 验证长文本换行',
+      '   2. 检查列表',
+      '2. 保存报告',
+      '',
+      '![追踪像素](https://evil.example/pixel.png)',
+      '![本地图示](/assets/chart.png)',
+      '```',
+      '',
+    ].join('\n')
+    await userEvent.click(editor)
+    await userEvent.paste(fenced)
+
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
+    const preview = screen.getByRole('article')
+    expect(preview.querySelector('pre > code')).toBeNull()
+    expect(screen.getByRole('heading', { level: 1, name: '工作日报' })).toBeTruthy()
+    expect(screen.getByRole('heading', { level: 2, name: '工作内容' })).toBeTruthy()
+    expect(preview.querySelectorAll('ol ol > li')).toHaveLength(2)
+
+    const imgs = preview.querySelectorAll('img')
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0].getAttribute('src')).toBe('/assets/chart.png')
+    expect(screen.getByText(/已禁用远程图片：追踪像素/)).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '一键复制' }))
+    expect(writeText).toHaveBeenCalledWith(fenced)
+
+    await userEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(fake.callsTo('/api/reports', 'POST')).toHaveLength(1))
+    expect(fake.callsTo('/api/reports', 'POST')[0].body).toMatchObject({ markdown: fenced })
+
+    await userEvent.click(screen.getByRole('button', { name: '编辑' }))
+    expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', fenced)
+  })
+
+  it('已保存的 CRLF 整篇围栏报告在预览时正确解开并保留缩进', async () => {
+    const crlfFenced = ['  ```markdown', '  # 标题', '  1. 第一项', '     1. 子项', '  ```'].join('\r\n')
+    installEditing({
+      details: {
+        31: reportDetail({
+          id: 31,
+          report_date: '2027-01-05',
+          source: 'auto',
+          markdown: crlfFenced,
+        }),
+      },
+    })
+    const { props } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: '打开 2027-01-05 日报（AI 自动生成）' }),
+    )
+    const editor = await screen.findByLabelText('Markdown 草稿')
+    await waitFor(() => expect((editor as HTMLTextAreaElement).value).toContain('# 标题'))
+
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
+    const preview = screen.getByRole('article')
+    expect(preview.querySelector('pre > code')).toBeNull()
+    expect(screen.getByRole('heading', { level: 1, name: '标题' })).toBeTruthy()
+    expect(preview.querySelectorAll('ol ol > li')).toHaveLength(1)
+  })
+
+  it('支持 md 语言标签、波浪线和更长反引号围栏包裹真实代码块', async () => {
+    installEditing()
+    const { props } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    const cases = [
+      ['```MD', '# 短标签', '```'].join('\n'),
+      ['~~~markdown', '# 波浪线', '```ts', 'const ok = true', '```', '~~~'].join('\n'),
+      ['````markdown', '# 长围栏', '```ts', 'const ok = true', '```', '````'].join('\n'),
+    ]
+
+    for (const sample of cases) {
+      const editor = await screen.findByLabelText('Markdown 草稿')
+      await userEvent.clear(editor)
+      await userEvent.click(editor)
+      await userEvent.paste(sample)
+      await userEvent.click(screen.getByRole('button', { name: '预览' }))
+
+      const preview = screen.getByRole('article')
+      expect(preview.querySelector('h1')).toBeTruthy()
+      if (sample.includes('```ts')) {
+        const code = preview.querySelector('pre > code')
+        expect(code?.textContent).toContain('const ok = true')
+      } else {
+        expect(preview.querySelector('pre > code')).toBeNull()
+      }
+
+      await userEvent.click(screen.getByRole('button', { name: '编辑' }))
+    }
+  })
+
+  it('真实代码、无语言围栏、多个块、前后有正文或未闭合围栏保持原样显示为代码块', async () => {
+    installEditing()
+    const { props } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    const samples = [
+      ['```ts', '# not a heading', '```'].join('\n'),
+      ['```', '# plain fence', '```'].join('\n'),
+      ['```markdown', '# first', '```', '', '```markdown', '# second', '```'].join('\n'),
+      ['说明文字', '```markdown', '# wrapped', '```'].join('\n'),
+      ['```markdown', '# wrapped', '```', '结尾文字'].join('\n'),
+      ['```markdown', '# unclosed'].join('\n'),
+      ['```markdown', '# outer', '```ts', 'const x = 1', '```', 'trailing', '```'].join('\n'),
+    ]
+
+    for (const sample of samples) {
+      const editor = await screen.findByLabelText('Markdown 草稿')
+      await userEvent.clear(editor)
+      await userEvent.click(editor)
+      await userEvent.paste(sample)
+      await userEvent.click(screen.getByRole('button', { name: '预览' }))
+
+      const preview = screen.getByRole('article')
+      expect(preview.querySelector('h1'), sample).toBeNull()
+      expect(preview.querySelector('pre > code'), sample).not.toBeNull()
+
+      await userEvent.click(screen.getByRole('button', { name: '编辑' }))
+    }
+  })
+
   it('空内容保存被拒绝且不发请求', async () => {
     const fake = installEditing()
     const { props, holder } = pageProps({ date: '2027-01-05' })
