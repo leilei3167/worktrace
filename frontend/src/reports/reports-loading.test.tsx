@@ -22,7 +22,7 @@ describe('报告工作区加载', () => {
     vi.unstubAllGlobals()
   })
 
-  it('LLM 已配置时渲染日期、日历、提示词和编辑区', async () => {
+  it('LLM 已配置时渲染紧凑工具栏、可收起历史侧栏、编辑区，并可打开提示词抽屉', async () => {
     const fake = installDefaults()
     const { props } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
@@ -31,9 +31,13 @@ describe('报告工作区加载', () => {
     expect(screen.getByLabelText('报告日期')).toHaveProperty('value', '2027-01-05')
     expect(screen.getByLabelText('生成风格')).toBeTruthy()
     expect(screen.getByRole('heading', { name: '历史日报 / 周报日历' })).toBeTruthy()
-    expect(screen.getByRole('heading', { name: '自定义提示词' })).toBeTruthy()
     expect(screen.getByLabelText('Markdown 草稿')).toBeTruthy()
-    expect(screen.getByRole('heading', { name: '格式化预览' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '编辑' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByRole('button', { name: '预览' }).getAttribute('aria-pressed')).toBe('false')
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '自定义提示词' }))
+    expect(await screen.findByRole('dialog', { name: '自定义提示词' })).toBeTruthy()
 
     const calendarCall = fake.callsTo('/api/reports/calendar', 'GET')[0]
     expect(calendarCall.query.month).toBe('2027-01')
@@ -45,13 +49,42 @@ describe('报告工作区加载', () => {
     })
   })
 
-  it('未配置 LLM 时给出空态并可跳到设置页', async () => {
-    installDefaults({ llmConfigured: false })
+  it('未配置 LLM 时仍可编辑保存和复制历史，仅禁用生成并提供去配置入口', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const fake = installDefaults({
+      llmConfigured: false,
+      details: {
+        11: reportDetail({
+          id: 11,
+          report_date: '2027-01-05',
+          markdown: '## 历史日报正文',
+        }),
+      },
+    })
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
-    expect(await screen.findByRole('heading', { name: '尚未配置大模型（LLM）' })).toBeTruthy()
-    expect(screen.queryByLabelText('Markdown 草稿')).toBeNull()
+    const dailyBtn = (await screen.findByRole('button', { name: '生成日报' })) as HTMLButtonElement
+    const weeklyBtn = screen.getByRole('button', { name: '生成周报' }) as HTMLButtonElement
+    expect(dailyBtn.disabled).toBe(true)
+    expect(weeklyBtn.disabled).toBe(true)
+    expect(screen.getByText(/尚未配置大模型（LLM）/)).toBeTruthy()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: '打开 2027-01-05 日报（手动生成）' }),
+    )
+    const editor = screen.getByLabelText('Markdown 草稿')
+    await waitFor(() => expect(editor).toHaveProperty('value', '## 历史日报正文'))
+
+    await userEvent.click(screen.getByRole('button', { name: '一键复制' }))
+    expect(writeText).toHaveBeenCalledWith('## 历史日报正文')
+    expect(holder.messages).toContain('报告内容已复制到剪贴板')
+
+    await userEvent.type(editor, '\n- 补充内容')
+    await userEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(fake.callsTo('/api/reports/11', 'PUT')).toHaveLength(1))
+    expect(fake.callsTo('/api/report/generate-llm-stream', 'POST')).toHaveLength(0)
 
     await userEvent.click(screen.getByRole('button', { name: '前往配置中心设置 LLM' }))
     expect(holder.navigated).toEqual(['settings'])

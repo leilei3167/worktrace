@@ -1,3 +1,4 @@
+import { PanelLeftClose, PanelLeftOpen, SlidersHorizontal } from 'lucide-react'
 import { isAutoSource, sourceLabel } from './model'
 import type { ReportStyle, ReportType, SavedReportMeta } from './types'
 
@@ -5,6 +6,9 @@ interface ToolbarProps {
   selectedDate: string
   style: ReportStyle
   reportType: ReportType
+  llmConfigured: boolean
+  historyOpen: boolean
+  promptDirty: boolean
   streaming: boolean
   saving: boolean
   memoryWriting: boolean
@@ -13,6 +17,9 @@ interface ToolbarProps {
   weekRefs: SavedReportMeta[]
   onDateChange: (iso: string) => void
   onStyleChange: (style: ReportStyle) => void
+  onToggleHistory: () => void
+  onOpenPrompts: () => void
+  onOpenSettings: () => void
   onGenerate: (type: ReportType) => void
   onWriteMemory: () => void
   onSave: () => void
@@ -26,10 +33,27 @@ function generateLabel(type: ReportType, reportType: ReportType, streaming: bool
 }
 
 export function Toolbar(props: ToolbarProps) {
-  const { streaming } = props
+  const { streaming, llmConfigured } = props
+  const generateDisabled = streaming || !llmConfigured
+  const generateTitle = llmConfigured ? undefined : '请先在配置中心设置 LLM'
+
   return (
     <div className="panel rep-toolbar">
       <div className="rep-toolbar-row">
+        <button
+          type="button"
+          className="ghost rep-tool-btn"
+          aria-expanded={props.historyOpen}
+          aria-label={props.historyOpen ? '收起历史' : '展开历史'}
+          onClick={props.onToggleHistory}
+        >
+          {props.historyOpen ? (
+            <PanelLeftClose size={16} aria-hidden="true" />
+          ) : (
+            <PanelLeftOpen size={16} aria-hidden="true" />
+          )}
+          <span>{props.historyOpen ? '收起历史' : '展开历史'}</span>
+        </button>
         <label className="rep-field">
           <span className="muted">日期</span>
           <input
@@ -53,17 +77,29 @@ export function Toolbar(props: ToolbarProps) {
         <button
           type="button"
           className="primary"
-          disabled={streaming}
+          disabled={generateDisabled}
+          title={generateTitle}
           onClick={() => props.onGenerate('daily')}
         >
           {generateLabel('daily', props.reportType, streaming)}
         </button>
         <button
           type="button"
-          disabled={streaming}
+          disabled={generateDisabled}
+          title={generateTitle}
           onClick={() => props.onGenerate('weekly')}
         >
           {generateLabel('weekly', props.reportType, streaming)}
+        </button>
+        <button
+          type="button"
+          className="ghost rep-tool-btn"
+          aria-label="自定义提示词"
+          onClick={props.onOpenPrompts}
+        >
+          <SlidersHorizontal size={16} aria-hidden="true" />
+          <span>提示词</span>
+          {props.promptDirty && <span className="rep-dirty-dot" aria-hidden="true" />}
         </button>
         <span className="rep-spacer" />
         <button
@@ -81,9 +117,17 @@ export function Toolbar(props: ToolbarProps) {
           一键复制
         </button>
       </div>
+      {!llmConfigured && (
+        <div className="rep-llm-banner" role="status">
+          <span>尚未配置大模型（LLM），当前仅禁用自动生成；你仍可编辑、保存草稿及查阅或复制历史报告。</span>
+          <button type="button" className="ghost rep-llm-link" onClick={props.onOpenSettings}>
+            前往配置中心设置 LLM
+          </button>
+        </div>
+      )}
       <div className="rep-scope">
         <span>
-          日报目标：<b>{props.selectedDate}</b>
+          日报：<b>{props.selectedDate}</b>
         </span>
         <span>
           周报范围：<b>{props.weekStart} ~ {props.weekEnd}</b>

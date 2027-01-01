@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PageProps } from '../shared'
+import './reports.css'
 import {
   createSavedReport,
   deleteSavedReport,
@@ -67,6 +68,8 @@ export default function Reports(props: PageProps) {
     restoredDraft?.activeMeta ?? null,
   )
   const [promptTab, setPromptTab] = useState<ReportType>(restoredDraft?.promptTab ?? 'daily')
+  const [promptOpen, setPromptOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(true)
   const [prompts, setPrompts] = useState<PromptPair>(restoredDraft?.prompts ?? EMPTY_PROMPTS)
   const [promptBaseline, setPromptBaseline] = useState<PromptPair>(
     restoredDraft?.promptBaseline ?? EMPTY_PROMPTS,
@@ -117,7 +120,7 @@ export default function Reports(props: PageProps) {
         const configured = Boolean(context.llm_configured ?? status?.llm_configured)
         setLlmConfigured(configured)
         setLoadError(null)
-        if (configured && !promptsInitializedRef.current) {
+        if (!promptsInitializedRef.current) {
           promptsInitializedRef.current = true
           const nextPrompts: PromptPair = {
             daily: context.report_prompt ?? status?.report_prompt ?? '',
@@ -425,7 +428,7 @@ export default function Reports(props: PageProps) {
 
   const generateReport = useCallback(
     async (targetType: ReportType, options?: { skipConfirm?: boolean }) => {
-      if (abortRef.current) return
+      if (!llmConfigured || abortRef.current) return
       const type: ReportType = targetType === 'weekly' ? 'weekly' : 'daily'
       const hasUnsavedEdits = markdown.trim() !== '' && markdown !== baseline
       if (
@@ -532,7 +535,7 @@ export default function Reports(props: PageProps) {
         setStreamingStage(null)
       }
     },
-    [baseline, markdown, prompts, selectedDate, style, toast],
+    [baseline, llmConfigured, markdown, prompts, selectedDate, style, toast],
   )
 
   const badgeText =
@@ -540,6 +543,9 @@ export default function Reports(props: PageProps) {
       ? `${activeMeta.report_date || selectedDate} ${reportTypeLabel(activeMeta.report_type)} · ${sourceLabel(activeMeta.source)}`
       : `未保存${reportTypeLabel(reportType)}草稿`
   const badgeAuto = Boolean(activeMeta && isAutoSource(activeMeta.source))
+
+  const promptDirty =
+    prompts.daily !== promptBaseline.daily || prompts.weekly !== promptBaseline.weekly
 
   if (llmConfigured === null) {
     return (
@@ -560,31 +566,15 @@ export default function Reports(props: PageProps) {
     )
   }
 
-  if (!llmConfigured) {
-    return (
-      <section className="reports-page">
-        <div className="panel rep-empty">
-          <h2>尚未配置大模型（LLM）</h2>
-          <p>
-            为避免机械拼接导致日报/周报可读性差，内置报表生成功能需先配置 OpenAI 兼容大模型（如 DeepSeek、OpenAI、本地 Ollama 等）。
-          </p>
-          <p className="muted">
-            即使不配置本地 LLM，外部 AI Agent 仍可直接通过 MCP 查询你的工作轨迹并生成日报/周报。
-          </p>
-          <button type="button" className="primary" onClick={() => navigate('settings')}>
-            前往配置中心设置 LLM
-          </button>
-        </div>
-      </section>
-    )
-  }
-
   return (
     <section className="reports-page">
       <Toolbar
         selectedDate={selectedDate}
         style={style}
         reportType={reportType}
+        llmConfigured={llmConfigured}
+        historyOpen={historyOpen}
+        promptDirty={promptDirty}
         streaming={streaming}
         saving={saving}
         memoryWriting={memoryWriting}
@@ -598,67 +588,78 @@ export default function Reports(props: PageProps) {
           setCalMonth(monthOf(normalized))
         }}
         onStyleChange={setStyle}
+        onToggleHistory={() => setHistoryOpen((open) => !open)}
+        onOpenPrompts={() => setPromptOpen(true)}
+        onOpenSettings={() => navigate('settings')}
         onGenerate={(type) => void generateReport(type)}
         onWriteMemory={() => void writeMemory()}
         onSave={() => void saveReportDraft()}
         onCopy={() => void copyMarkdown()}
       />
 
-      <HistoryPanel
-        calMonth={calMonth}
-        cells={cells}
-        calDays={calDays}
-        selectedDate={selectedDate}
-        dayItems={dayItems}
-        activeId={activeId}
-        onShiftMonth={(delta) => setCalMonth((current) => shiftMonth(current, delta))}
-        onToday={() => void selectCalendarDate(todayIso())}
-        onSelectDate={(next) => void selectCalendarDate(next)}
-        onOpen={(id) => void openSavedReport(id)}
-        onDelete={(id) => void removeReport(id)}
-      />
+      <div className={historyOpen ? 'rep-layout' : 'rep-layout is-history-collapsed'}>
+        {historyOpen && (
+          <HistoryPanel
+            calMonth={calMonth}
+            cells={cells}
+            calDays={calDays}
+            selectedDate={selectedDate}
+            dayItems={dayItems}
+            activeId={activeId}
+            onShiftMonth={(delta) => setCalMonth((current) => shiftMonth(current, delta))}
+            onToday={() => void selectCalendarDate(todayIso())}
+            onSelectDate={(next) => void selectCalendarDate(next)}
+            onOpen={(id) => void openSavedReport(id)}
+            onDelete={(id) => void removeReport(id)}
+          />
+        )}
+
+        <div className="rep-main">
+          {streaming && (
+            <div className="rep-stream" role="status">
+              <span className="rep-stream-dot" aria-hidden="true" />
+              <span className="rep-stream-stage">{streamingStage}</span>
+              <button type="button" className="ghost" onClick={stopStream}>
+                停止生成
+              </button>
+              <div className="rep-stream-track" aria-hidden="true">
+                <div className="rep-stream-bar" />
+              </div>
+            </div>
+          )}
+
+          {streamError && (
+            <div className="panel rep-stream-error" role="alert">
+              <span>生成失败：{streamError}</span>
+              <button
+                type="button"
+                onClick={() => void generateReport(retryType, { skipConfirm: true })}
+              >
+                重试
+              </button>
+            </div>
+          )}
+
+          <EditorPanel
+            markdown={markdown}
+            badgeText={badgeText}
+            badgeAuto={badgeAuto}
+            streaming={streaming}
+            onMarkdownChange={setMarkdown}
+          />
+        </div>
+      </div>
 
       <PromptPanel
+        open={promptOpen}
         promptTab={promptTab}
         prompts={prompts}
         saving={promptSaving}
+        onOpenChange={setPromptOpen}
         onTabChange={setPromptTab}
         onPreset={applyPreset}
         onPromptChange={(value) => setPrompts((current) => ({ ...current, [promptTab]: value }))}
         onSave={() => void savePrompt()}
-      />
-
-      {streaming && (
-        <div className="rep-stream" role="status">
-          <span className="rep-stream-dot" aria-hidden="true" />
-          <span className="rep-stream-stage">{streamingStage}</span>
-          <button type="button" className="ghost" onClick={stopStream}>
-            停止生成
-          </button>
-          <div className="rep-stream-track" aria-hidden="true">
-            <div className="rep-stream-bar" />
-          </div>
-        </div>
-      )}
-
-      {streamError && (
-        <div className="panel rep-stream-error" role="alert">
-          <span>生成失败：{streamError}</span>
-          <button
-            type="button"
-            onClick={() => void generateReport(retryType, { skipConfirm: true })}
-          >
-            重试
-          </button>
-        </div>
-      )}
-
-      <EditorPanel
-        markdown={markdown}
-        badgeText={badgeText}
-        badgeAuto={badgeAuto}
-        streaming={streaming}
-        onMarkdownChange={setMarkdown}
       />
     </section>
   )

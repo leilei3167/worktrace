@@ -27,7 +27,7 @@ describe('草稿编辑与保存', () => {
     vi.unstubAllGlobals()
   })
 
-  it('输入草稿实时更新预览，并把未保存状态告诉壳层', async () => {
+  it('输入草稿后可切换预览查看渲染结果，并把未保存状态告诉壳层', async () => {
     installEditing()
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
@@ -35,9 +35,49 @@ describe('草稿编辑与保存', () => {
     const editor = await screen.findByLabelText('Markdown 草稿')
     await userEvent.type(editor, '## 今日重点\n- 迁移报告页')
 
-    expect(screen.getByRole('heading', { name: '今日重点' })).toBeTruthy()
     expect(holder.dirty).toBe(true)
     expect(screen.getByText('未保存日报草稿')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: '今日重点' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
+    expect(screen.getByRole('heading', { name: '今日重点' })).toBeTruthy()
+    expect(screen.getByText('迁移报告页')).toBeTruthy()
+    expect(screen.queryByLabelText('Markdown 草稿')).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '编辑' }))
+    expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', '## 今日重点\n- 迁移报告页')
+  })
+
+  it('预览时禁用 Markdown 远程与危险协议图片，保留安全本地相对路径', async () => {
+    installEditing()
+    const { props } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    const editor = await screen.findByLabelText('Markdown 草稿')
+    const content = [
+      '![追踪像素](https://evil.example/pixel.png)',
+      '![明文外链](http://evil.example/http.png)',
+      '![协议相对](//evil.example/proto.png)',
+      '![混写协议](  HTTPS://evil.example/mixed.png)',
+      '![内联SVG](data:image/svg+xml,<svg></svg>)',
+      '![脚本图片](javascript:alert(1))',
+      '![本地图示](/assets/chart.png)',
+    ].join('\n\n')
+    await userEvent.clear(editor)
+    await userEvent.click(editor)
+    await userEvent.paste(content)
+
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
+
+    const imgs = document.querySelectorAll('img')
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0].getAttribute('src')).toBe('/assets/chart.png')
+    expect(screen.getByText(/已禁用远程图片：追踪像素/)).toBeTruthy()
+    expect(screen.getByText(/已禁用远程图片：明文外链/)).toBeTruthy()
+    expect(screen.getByText(/已禁用远程图片：协议相对/)).toBeTruthy()
+    expect(screen.getByText(/已禁用远程图片：混写协议/)).toBeTruthy()
+    expect(screen.getByText(/已禁用远程图片：内联SVG/)).toBeTruthy()
+    expect(screen.getByText(/已禁用远程图片：脚本图片/)).toBeTruthy()
   })
 
   it('空内容保存被拒绝且不发请求', async () => {
@@ -162,6 +202,7 @@ describe('草稿编辑与保存', () => {
     render(<Reports {...second.props} />)
     const restored = await screen.findByLabelText('Markdown 草稿')
     expect(restored).toHaveProperty('value', '## 未保存草稿\n- 不能丢失')
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
     expect(await screen.findByRole('heading', { name: '未保存草稿' })).toBeTruthy()
     expect(second.holder.dirty).toBe(true)
   })

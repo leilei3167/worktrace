@@ -102,6 +102,7 @@ describe('历史日历与已保存报告', () => {
         '## 本周总结\n- 迁移完成',
       ),
     )
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
     expect(screen.getByRole('heading', { name: '本周总结' })).toBeTruthy()
     expect(screen.getByText('2027-01-08 周报 · 手动生成')).toBeTruthy()
     expect(await fake.callsTo('/api/reports/13', 'GET')).toBeTruthy()
@@ -109,6 +110,33 @@ describe('历史日历与已保存报告', () => {
     expect(
       screen.getByRole('button', { name: '打开 2027-01-08 周报（手动生成）' }).getAttribute('aria-current'),
     ).toBe('true')
+  })
+
+  it('历史侧栏支持收起与展开，且保留月份和编辑内容', async () => {
+    installHistory()
+    const { props } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    await screen.findByRole('heading', { name: '历史日报 / 周报日历' })
+    await userEvent.click(screen.getByRole('button', { name: '上个月' }))
+    expect(await screen.findByText('2026 年 12 月')).toBeTruthy()
+
+    const editor = screen.getByLabelText('Markdown 草稿')
+    await userEvent.type(editor, '## 专心写作')
+
+    const collapseBtn = screen.getByRole('button', { name: '收起历史' })
+    expect(collapseBtn.getAttribute('aria-expanded')).toBe('true')
+    await userEvent.click(collapseBtn)
+
+    expect(screen.queryByRole('heading', { name: '历史日报 / 周报日历' })).toBeNull()
+    expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', '## 专心写作')
+
+    const expandBtn = screen.getByRole('button', { name: '展开历史' })
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false')
+    await userEvent.click(expandBtn)
+
+    expect(await screen.findByText('2026 年 12 月')).toBeTruthy()
+    expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', '## 专心写作')
   })
 
   it('当天列表展示来源、时间与摘要，点击可打开', async () => {

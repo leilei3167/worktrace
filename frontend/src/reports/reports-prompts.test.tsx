@@ -22,6 +22,12 @@ function installPrompts(overrides: Parameters<typeof installFakeWorkTrace>[0] = 
   })
 }
 
+async function openPromptDialog() {
+  const trigger = await screen.findByRole('button', { name: '自定义提示词' })
+  await userEvent.click(trigger)
+  return screen.findByRole('dialog', { name: '自定义提示词' })
+}
+
 describe('提示词编辑与每日记忆', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -31,11 +37,12 @@ describe('提示词编辑与每日记忆', () => {
     vi.unstubAllGlobals()
   })
 
-  it('提示词按日报/周报分标签展示服务端默认值', async () => {
+  it('提示词抽屉按日报/周报分标签展示服务端默认值', async () => {
     installPrompts()
     const { props } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     const dailyTextarea = (await screen.findByLabelText('日报提示词')) as HTMLTextAreaElement
     await waitFor(() => expect(dailyTextarea.value).toBe('默认日报提示词'))
     expect(screen.getByRole('button', { name: '保存日报提示词' })).toBeTruthy()
@@ -54,6 +61,7 @@ describe('提示词编辑与每日记忆', () => {
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     const textarea = (await screen.findByLabelText('日报提示词')) as HTMLTextAreaElement
     await waitFor(() => expect(textarea.value).toBe('默认日报提示词'))
 
@@ -75,6 +83,7 @@ describe('提示词编辑与每日记忆', () => {
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     const textarea = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(textarea).toHaveProperty('value', '默认日报提示词'))
     await userEvent.clear(textarea)
@@ -98,6 +107,7 @@ describe('提示词编辑与每日记忆', () => {
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     await screen.findByLabelText('日报提示词')
     await userEvent.click(screen.getByRole('button', { name: '周报提示词' }))
     const textarea = screen.getByLabelText('周报提示词')
@@ -117,6 +127,7 @@ describe('提示词编辑与每日记忆', () => {
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     const textarea = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(textarea).toHaveProperty('value', '默认日报提示词'))
     await userEvent.type(textarea, '补充要求')
@@ -128,11 +139,34 @@ describe('提示词编辑与每日记忆', () => {
     expect(textarea).toHaveProperty('value', '默认日报提示词补充要求')
   })
 
+  it('提示词抽屉支持 Esc 与关闭按钮关闭，且保留未保存内容', async () => {
+    installPrompts()
+    const { props, holder } = pageProps({ date: '2027-01-05' })
+    render(<Reports {...props} />)
+
+    await openPromptDialog()
+    const textarea = await screen.findByLabelText('日报提示词')
+    await waitFor(() => expect(textarea).toHaveProperty('value', '默认日报提示词'))
+    await userEvent.type(textarea, ' 保留草稿')
+    expect(holder.dirty).toBe(true)
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(holder.dirty).toBe(true)
+
+    await openPromptDialog()
+    expect(screen.getByLabelText('日报提示词')).toHaveProperty('value', '默认日报提示词 保留草稿')
+    await userEvent.click(screen.getByRole('button', { name: '关闭提示词' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(holder.dirty).toBe(true)
+  })
+
   it('未保存的提示词在离开页面后保留', async () => {
     installPrompts()
     const first = pageProps({ date: '2027-01-05' })
     const view = render(<Reports {...first.props} />)
 
+    await openPromptDialog()
     const textarea = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(textarea).toHaveProperty('value', '默认日报提示词'))
     await userEvent.type(textarea, ' 注意量化')
@@ -141,6 +175,7 @@ describe('提示词编辑与每日记忆', () => {
 
     const second = pageProps({ date: '2027-01-05' })
     render(<Reports {...second.props} />)
+    await openPromptDialog()
     const restored = await screen.findByLabelText('日报提示词')
     expect(restored).toHaveProperty('value', '默认日报提示词 注意量化')
     expect(second.holder.dirty).toBe(true)
@@ -151,10 +186,13 @@ describe('提示词编辑与每日记忆', () => {
     const { props } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await openPromptDialog()
     const textarea = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(textarea).toHaveProperty('value', '默认日报提示词'))
     await userEvent.clear(textarea)
     await userEvent.type(textarea, '只写关键产出')
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     vi.spyOn(window, 'confirm').mockReturnValue(true)
 
     await userEvent.click(screen.getByRole('button', { name: '生成周报' }))

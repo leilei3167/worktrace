@@ -28,10 +28,13 @@ describe('工作区联动与边界', () => {
     const { props, holder } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    await userEvent.click(await screen.findByRole('button', { name: '自定义提示词' }))
     const prompt = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(prompt).toHaveProperty('value', '默认日报提示词'))
     await userEvent.type(prompt, ' 补充')
     expect(holder.dirty).toBe(true)
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 
     await userEvent.click(screen.getByRole('button', { name: '打开 2027-01-05 日报（手动生成）' }))
 
@@ -39,7 +42,8 @@ describe('工作区联动与边界', () => {
       expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', '## 已保存日报'),
     )
     expect(confirm).not.toHaveBeenCalled()
-    expect(screen.getByLabelText('日报提示词')).toHaveProperty('value', '默认日报提示词 补充')
+    await userEvent.click(screen.getByRole('button', { name: '自定义提示词' }))
+    expect(await screen.findByLabelText('日报提示词')).toHaveProperty('value', '默认日报提示词 补充')
     expect(holder.dirty).toBe(true)
     expect(fake.callsTo('/api/reports/71', 'GET')).toHaveLength(1)
   })
@@ -124,9 +128,10 @@ describe('工作区联动与边界', () => {
     const { props } = pageProps({ date: '2027-01-05' })
     render(<Reports {...props} />)
 
+    expect(await screen.findByLabelText('Markdown 草稿')).toHaveProperty('value', '## 只有正文草稿')
+    await userEvent.click(screen.getByRole('button', { name: '自定义提示词' }))
     const textarea = await screen.findByLabelText('日报提示词')
     await waitFor(() => expect(textarea).toHaveProperty('value', '服务端日报提示词'))
-    expect(screen.getByLabelText('Markdown 草稿')).toHaveProperty('value', '## 只有正文草稿')
   })
 
   it('恢复草稿时把壳层日期对齐到草稿所在日期', async () => {
@@ -164,7 +169,8 @@ describe('工作区联动与边界', () => {
     expect(screen.getByLabelText('报告日期')).toHaveProperty('value', '2027-01-08')
     expect(screen.getByLabelText('生成风格')).toHaveProperty('value', 'detailed')
     expect(screen.getByText('2027-01-08 周报 · AI 自动生成')).toBeTruthy()
-    expect(screen.getByLabelText('周报提示词')).toHaveProperty('value', '周报草稿')
     expect(screen.getByText('2027 年 1 月')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '自定义提示词' }))
+    expect(await screen.findByLabelText('周报提示词')).toHaveProperty('value', '周报草稿')
   })
 })

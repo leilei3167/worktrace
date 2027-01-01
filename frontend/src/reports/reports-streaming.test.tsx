@@ -56,8 +56,9 @@ describe('报告流式生成', () => {
       save_prompt: false,
     })
 
-    expect(screen.getByRole('heading', { name: '今日进展' })).toBeTruthy()
     expect(await screen.findByText('2027-01-05 日报 · 手动生成')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '预览' }))
+    expect(screen.getByRole('heading', { name: '今日进展' })).toBeTruthy()
     expect(holder.messages).toContain('日报生成成功并已自动保存')
     await waitFor(() => expect(screen.queryByText('正在汇总本地工作轨迹、AI 对话与飞书记录...')).toBeNull())
     await waitFor(() =>
