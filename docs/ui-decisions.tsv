@@ -5,3 +5,4 @@ ts	phase	decision	why	evidence	result
 2027-01-01T11:57:22Z	integration	把旧页面静态标记断言迁移为组件和浏览器操作	原生页面已退出，真实接口返回 key_outputs_json，未配置模型也要允许编辑报告	frontend/e2e/console.spec.ts	check.ps1 passed: 190 Vitest, 240 pytest, 16 Playwright
 2027-01-01T12:14:36Z	review	统一日历与输入框切换，保存前校验报告日期	独立评审复现旧日期报告被新正文覆盖	frontend/e2e/console.spec.ts	取消、确认及新建通过
 2027-01-01T12:14:36Z	review	恢复更新入口、引导焦点与本地日期，验证 EXE 静态资源	独立审计发现更新入口和焦点管理缺失，之前只检查首页状态码	scripts/smoke_exe.py	check.ps1 passed: 191 Vitest, 241 pytest, 20 Playwright
+2027-01-01T12:16:51Z	package	独立构建并检验压缩包完整性，保留现有安装	打包后验证静态脚本与样式可访问	58d57de	smoke_exe passed; stdio 11 tools; root 200; MCP 307; ZIP CRC OK
