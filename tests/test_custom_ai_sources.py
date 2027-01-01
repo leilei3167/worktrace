@@ -440,24 +440,4 @@ def test_web_api_ai_sources_tools_preview_and_config_roundtrip(tmp_path: Path) -
         assert "auto_discover" in data
 
 
-@pytest.mark.contract
-def test_web_ui_custom_ai_sources_and_legacy_ids_preserved() -> None:
-    root = Path(__file__).resolve().parent.parent
-    html = (root / "worktrace" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    js = (root / "worktrace" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-
-    for dom_id in (
-        "cfg-ai-custom-paths",
-        "cfg-ai-auto-discover",
-        "cfg-custom-ai-sources-list",
-        "btn-add-ai-source",
-        "ai-source-editor",
-        "btn-ai-src-test",
-        "btn-ai-src-save",
-        "ai-tool-filter",
-    ):
-        assert f'id="{dom_id}"' in html, f"Missing DOM id={dom_id}"
-
-    assert "/api/ai-sources/tools" in js
-    assert "/api/ai-sources/test" in js
-    assert "custom_sources" in js
+# Source editing and filtering are tested in settings.test.tsx and library/ai.test.tsx.

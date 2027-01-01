@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -150,6 +151,16 @@ def _http_post_mcp_initialize(url: str, timeout: float = 5.0) -> int:
         return exc.code
 
 
+def verify_console(html: str, fetch) -> None:
+    assets = re.findall(r'(?:src|href)="(/static/ui/assets/[\w.-]+)"', html)
+    if not {'.css', '.js'}.issubset({Path(path).suffix for path in assets}):
+        raise AssertionError('Console is missing a script or stylesheet')
+    for path in assets:
+        code, content = fetch(path)
+        if code != 200 or not content.strip() or content.lstrip().startswith('<'):
+            raise AssertionError(f'Invalid console asset: {path}')
+
+
 def _smoke_tray_http(
     exe_path: Path,
     data_dir: Path,
@@ -197,10 +208,11 @@ def _smoke_tray_http(
                     f"/api/status version mismatch: expected {norm_expected!r}, got {payload['version']!r}"
                 )
 
-        root_code, _ = _http_get(f"http://127.0.0.1:{port}/", timeout=5.0)
+        root_code, html = _http_get(f"http://127.0.0.1:{port}/", timeout=5.0)
         if root_code != 200:
             raise AssertionError(f"GET / returned HTTP {root_code}")
 
+        verify_console(html, lambda path: _http_get(f"http://127.0.0.1:{port}{path}"))
         mcp_code = _http_post_mcp_initialize(f"http://127.0.0.1:{port}/mcp", timeout=5.0)
         if mcp_code in (404, 500, 502, 503):
             raise AssertionError(f"POST /mcp returned unexpected HTTP {mcp_code}")

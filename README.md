@@ -41,15 +41,17 @@ irm https://raw.githubusercontent.com/leilei3167/worktrace/master/scripts/instal
 
 ### 方式二：源码运行（开发者）
 
-前提：Windows 10/11，已安装 Python 3.12+。
+前提：Windows 10/11，已安装 Python 3.12+ 和 Node.js 24+。
 
 ```powershell
 git clone https://github.com/leilei3167/worktrace.git
 cd worktrace
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\scripts\build_ui.ps1
 ```
 
+- **前端控制台**：源码在 `frontend/`。构建脚本安装依赖并将产物写入 `worktrace\web\static\ui\`。运行 `.venv\Scripts\python.exe scripts\preview_ui.py` 后打开 `http://127.0.0.1:18798/` 查看隔离样例。开发与验收步骤见 [前端工作流](docs/ui-workflow.md)。
 - **托盘无黑框模式（推荐日常使用）**：双击 `start_tray.vbs` 或运行 `.venv\Scripts\pythonw.exe -m worktrace.main --tray`
 - **控制台调试模式**：双击 `start.bat` 或运行 `.venv\Scripts\python.exe -m worktrace.main --headless --open-browser`
 
@@ -218,6 +220,8 @@ url = "http://127.0.0.1:18765/mcp"
 ---
 
 ## 自行打包 Windows 可执行文件
+
+需要 Python 3.12+ 和 Node.js 24+。`build_exe.ps1` 会先调用 `scripts\build_ui.ps1` 重新构建 React 控制台，再运行 PyInstaller 打包。
 
 ```powershell
 .\build_exe.ps1

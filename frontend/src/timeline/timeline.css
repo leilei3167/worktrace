@@ -1,0 +1,530 @@
+/* 工作时间轴局部样式：全部限定在 .wt-timeline 下，颜色与圆角沿用父层变量 */
+
+.wt-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.wt-timeline .panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.wt-timeline .muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* 工具栏 */
+.wt-timeline .wt-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.wt-timeline .wt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wt-timeline .wt-field-label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.wt-timeline .wt-field-grow {
+  flex: 1 1 200px;
+}
+
+.wt-timeline .wt-field-date {
+  flex: 0 0 auto;
+}
+
+.wt-timeline .wt-field-category {
+  flex: 0 0 auto;
+}
+
+.wt-timeline .wt-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.wt-timeline button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.wt-timeline button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.wt-timeline input,
+.wt-timeline select,
+.wt-timeline textarea {
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.wt-timeline :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.wt-timeline .wt-danger {
+  background: var(--danger);
+  border: 1px solid var(--danger);
+  color: var(--panel);
+}
+
+.wt-timeline .wt-icon-btn {
+  padding: 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+}
+
+.wt-timeline .wt-icon-btn:hover {
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+/* 面板头 */
+.wt-timeline .wt-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.wt-timeline .wt-panel-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.wt-timeline .wt-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-timeline .wt-refreshing {
+  margin: 0;
+  padding: 8px 16px 0;
+}
+
+.wt-timeline .wt-panel-body {
+  padding: 16px;
+}
+
+/* 空态、失败、加载 */
+.wt-timeline .wt-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 24px 8px;
+}
+
+.wt-timeline .wt-state p {
+  margin: 0;
+}
+
+.wt-timeline .wt-state-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.wt-timeline .wt-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.wt-timeline .wt-skeleton span {
+  display: block;
+  height: 56px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+
+.wt-timeline .wt-section-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+/* 时间轴列表 */
+.wt-timeline .wt-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.wt-timeline .wt-node {
+  position: relative;
+  display: flex;
+  gap: 12px;
+  padding-left: 20px;
+}
+
+.wt-timeline .wt-node::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 12px;
+  bottom: -16px;
+  width: 1px;
+  background: var(--line);
+}
+
+.wt-timeline .wt-node:last-child::before {
+  bottom: 0;
+}
+
+.wt-timeline .wt-marker {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--panel);
+}
+
+.wt-timeline .wt-node-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wt-timeline .wt-node-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.wt-timeline .wt-time {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  color: var(--ink);
+}
+
+.wt-timeline .wt-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.wt-timeline .wt-pill-manual {
+  background: var(--soft);
+  color: var(--accent);
+}
+
+.wt-timeline .wt-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--panel);
+}
+
+.wt-timeline .wt-card-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+}
+
+.wt-timeline .wt-card-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.wt-timeline .wt-card-summary {
+  font-size: 14px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.wt-timeline .wt-card-outputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.wt-timeline .wt-output-pill {
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.wt-timeline .wt-output-more {
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--muted);
+}
+
+/* 浮层 */
+.wt-timeline .wt-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+}
+
+.wt-timeline .wt-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--veil);
+}
+
+.wt-timeline .wt-dialog {
+  position: relative;
+  margin-left: auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  border-radius: 14px 0 0 14px;
+}
+
+.wt-timeline .wt-drawer {
+  width: min(560px, 92vw);
+}
+
+.wt-timeline .wt-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.wt-timeline .wt-drawer-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wt-timeline .wt-drawer-title,
+.wt-timeline .wt-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.wt-timeline .wt-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+}
+
+.wt-timeline .wt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wt-timeline .wt-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.wt-timeline .wt-output-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wt-timeline .wt-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wt-timeline .wt-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
+.wt-timeline .wt-evidence-heading {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.wt-timeline .wt-meta-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wt-timeline .wt-meta-row {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.wt-timeline .wt-meta-row dd {
+  margin: 0;
+}
+
+.wt-timeline .wt-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-timeline .wt-drawer-foot,
+.wt-timeline .wt-dialog-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.wt-timeline .wt-drawer-foot-right,
+.wt-timeline .wt-dialog-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.wt-timeline .wt-inline-error-text {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.wt-timeline .wt-inline-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* 确认框与手动记录表单 */
+.wt-timeline .wt-confirm,
+.wt-timeline .wt-manual {
+  margin: auto;
+  width: min(440px, 92vw);
+  border-radius: 14px;
+  padding: 16px;
+  gap: 12px;
+}
+
+.wt-timeline .wt-manual {
+  width: min(560px, 92vw);
+  padding: 0;
+}
+
+.wt-timeline .wt-manual form {
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+  min-height: 0;
+}
+
+.wt-timeline .wt-manual-body {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.wt-timeline .wt-field-row {
+  display: flex;
+  gap: 12px;
+}
+
+.wt-timeline .wt-field-row .wt-field {
+  flex: 1;
+}
+
+.wt-timeline .wt-confirm-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--muted);
+}
+
+.wt-timeline .wt-hint {
+  flex: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wt-timeline * {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -9,7 +9,18 @@ from scripts.smoke_exe import (
     get_expected_mcp_tools,
     parse_tools_from_mcp_stdout,
     verify_bundle_dir,
+    verify_console,
 )
+
+
+@pytest.mark.unit
+def test_packaged_console_requires_working_script_and_stylesheet():
+    html = '<script src="/static/ui/assets/app.js"></script><link href="/static/ui/assets/main.css">'
+    with pytest.raises(AssertionError):
+        verify_console(html, lambda path: (200, 'body{}') if path.endswith('.css') else (404, ''))
+    with pytest.raises(AssertionError):
+        verify_console('<html></html>', lambda path: (200, 'ok'))
+    verify_console(html, lambda path: (200, 'body{}' if path.endswith('.css') else 'main()'))
 
 
 @pytest.mark.unit

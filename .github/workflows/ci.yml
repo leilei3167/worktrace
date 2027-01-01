@@ -27,10 +27,12 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install ruff
         run: |
@@ -46,8 +48,15 @@ jobs:
       - name: Run ruff lint
         run: ruff check worktrace tests scripts
 
-      - name: Check frontend JavaScript syntax
-        run: node --check worktrace/web/static/app.js
+      - name: Build React console
+        run: .\scripts\build_ui.ps1
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm.cmd test
+
+      - name: Run UI guard
+        run: python scripts/ui_guard.py
 
   test:
     runs-on: windows-latest
@@ -64,25 +73,39 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Build React console
+        run: .\scripts\build_ui.ps1
+
       - name: Run pytest with coverage
         run: |
-          pytest -v --tb=short --cov=worktrace --cov-report=term | Tee-Object -FilePath coverage_summary.txt
+          pytest -v --tb=short --cov=worktrace --cov-report=term `
+            | Tee-Object -FilePath coverage_summary.txt
           $pytestExit = $LASTEXITCODE
           "## Coverage Summary" >> $env:GITHUB_STEP_SUMMARY
           '```text' >> $env:GITHUB_STEP_SUMMARY
           Get-Content coverage_summary.txt -Tail 40 >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
           if ($pytestExit -ne 0) { exit $pytestExit }
+
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install chromium
+
+      - name: Run frontend e2e tests
+        working-directory: frontend
+        run: npm.cmd run e2e
 
   package-smoke:
     runs-on: windows-latest
@@ -100,14 +123,25 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
       - name: Create virtual environment and install dependencies
         run: |
           python -m venv .venv
           .venv\Scripts\python.exe -m pip install --upgrade pip
           .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
 
+      - name: Build React console
+        run: .\scripts\build_ui.ps1
+
       - name: Build Windows portable bundle
-        run: .\build_exe.ps1
+        run: .\build_exe.ps1 -SkipUiBuild
 
       - name: Smoke test WorkTrace.exe
-        run: .venv\Scripts\python.exe scripts/smoke_exe.py --exe .\dist\WorkTrace\WorkTrace.exe --port 18999
+        run: .venv\Scripts\python.exe scripts/smoke_exe.py `
+            --exe .\dist\WorkTrace\WorkTrace.exe --port 18999

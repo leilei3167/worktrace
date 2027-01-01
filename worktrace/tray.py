@@ -9,11 +9,14 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import pystray
 import uvicorn
 from PIL import Image, ImageDraw
+
+if TYPE_CHECKING:
+    from pystray._base import Icon
 
 from worktrace.collectors.win32_utils import (
     get_auto_start_enabled,
@@ -102,7 +105,7 @@ class WorkTraceTrayApp:
 
         self._server: Optional[uvicorn.Server] = None
         self._server_thread: Optional[threading.Thread] = None
-        self._icon: Optional[pystray.Icon] = None
+        self._icon: Optional[Icon] = None
         self._stop_lock = threading.Lock()
         self._stopped = False
 

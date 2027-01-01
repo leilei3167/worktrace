@@ -484,22 +484,4 @@ def test_aggregator_and_api_expose_clipped_totals_and_live_duration(
         assert past_live["state"] == "idle"
 
 
-@pytest.mark.contract
-def test_dashboard_live_counter_assets_and_behavior_markers() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    static_dir = repo_root / "worktrace" / "web" / "static"
-    html = (static_dir / "index.html").read_text(encoding="utf-8")
-    css = (static_dir / "styles.css").read_text(encoding="utf-8")
-    js = (static_dir / "app.js").read_text(encoding="utf-8")
-
-    # Compact status badge next to active metric
-    assert 'id="m-active-badge"' in html
-    assert "live-status-badge" in css
-
-    # Ticking counter formatter, status labels, sleep-jump cap, 30s re-sync, visibilitychange
-    assert "formatDurationHms" in js
-    assert "活跃中" in js
-    assert "AFK中" in js
-    assert "已暂停" in js
-    assert "visibilitychange" in js
-    assert "/api/summary" in js
+# Browser timing and visibility changes are exercised by frontend/e2e/console.spec.ts.
