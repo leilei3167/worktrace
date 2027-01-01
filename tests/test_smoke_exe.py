@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.smoke_exe import (
+    _smoke_mcp_stdio,
     get_expected_mcp_tools,
     parse_tools_from_mcp_stdout,
     verify_bundle_dir,
@@ -93,6 +94,35 @@ def test_parse_tools_from_mcp_stdout_raises_on_missing_or_malformed() -> None:
         parse_tools_from_mcp_stdout('{"jsonrpc":"2.0","id":1,"result":{}}\n')
     with pytest.raises(ValueError):
         parse_tools_from_mcp_stdout("not-json-at-all\n")
+
+
+def test_stdio_smoke_waits_for_handshake_before_sending_more(tmp_path: Path):
+    import asyncio
+    import sys
+    from unittest.mock import patch
+
+    server = tmp_path / 'server.py'
+    server.write_text('''import json, sys, threading
+assert json.loads(input())['method'] == 'initialize'
+received = threading.Event()
+def read_next():
+    input()
+    received.set()
+threading.Thread(target=read_next, daemon=True).start()
+if received.wait(0.2):
+    sys.exit(2)
+print(json.dumps({'jsonrpc':'2.0', 'id':1, 'result':{}}), flush=True)
+assert received.wait(3)
+assert json.loads(input())['method'] == 'tools/list'
+print(json.dumps({'jsonrpc':'2.0', 'id':2, 'result':{'tools':[{'name':'demo'}]}}), flush=True)
+''', encoding='utf-8')
+    launch = asyncio.create_subprocess_exec
+
+    async def run_fixture(*args, **kwargs):
+        return await launch(sys.executable, str(server), **kwargs)
+
+    with patch('asyncio.create_subprocess_exec', run_fixture):
+        _smoke_mcp_stdio(Path(sys.executable), tmp_path, {'demo'}, timeout=5)
 
 
 @pytest.mark.unit

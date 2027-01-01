@@ -102,19 +102,43 @@ def _smoke_mcp_stdio(exe_path: Path, data_dir: Path, expected_tools: set[str], t
     )
     env = os.environ.copy()
     env["WORKTRACE_DATA_DIR"] = str(data_dir)
-    proc = subprocess.run(
-        [str(exe_path), "--mcp-stdio"],
-        input=reqs,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=timeout,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"--mcp-stdio exited {proc.returncode}: stderr={proc.stderr!r}")
-    actual_tools = parse_tools_from_mcp_stdout(proc.stdout)
+    async def exchange() -> str:
+        proc = await asyncio.create_subprocess_exec(
+            str(exe_path), "--mcp-stdio", env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+
+        async def response(request_id: int) -> str:
+            assert proc.stdout is not None
+            while line := await proc.stdout.readline():
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise AssertionError("Non-JSON output from --mcp-stdio") from exc
+                if msg.get("id") == request_id:
+                    if "result" not in msg:
+                        raise AssertionError(f"MCP request {request_id} failed")
+                    return line.decode("utf-8")
+            raise AssertionError(f"MCP closed before response {request_id}")
+
+        try:
+            async with asyncio.timeout(timeout):
+                initialize, remaining = reqs.split("\n", 1)
+                proc.stdin.write((initialize + "\n").encode())
+                await response(1)
+                proc.stdin.write(remaining.encode())
+                tools = await response(2)
+                proc.stdin.close()
+                if await proc.wait() != 0:
+                    raise AssertionError(f"--mcp-stdio exited {proc.returncode}")
+                return tools
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    actual_tools = parse_tools_from_mcp_stdout(asyncio.run(exchange()))
     if actual_tools != expected_tools:
         missing = sorted(expected_tools - actual_tools)
         extra = sorted(actual_tools - expected_tools)

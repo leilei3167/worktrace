@@ -95,22 +95,13 @@ jobs:
           '```' >> $env:GITHUB_STEP_SUMMARY
           if ($pytestExit -ne 0) { exit $pytestExit }
 
-      - name: Resolve Playwright version
-        id: playwright-version
-        run: |
-          $ver = (python -c "import json; pkgs = json.load(open('frontend/package-lock.json', encoding='utf-8')).get('packages', {}); print(pkgs.get('node_modules/playwright-core', {}).get('version') or pkgs.get('node_modules/@playwright/test', {}).get('version') or '')").Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
-
       - name: Cache Playwright Chromium
-        id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version || hashFiles('frontend/package-lock.json') }}
+          key: playwright-win-${{ hashFiles('frontend/package-lock.json') }}
 
-      - name: Install Playwright Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+      - name: Ensure Playwright Chromium is installed
         working-directory: frontend
         run: npx.cmd playwright install chromium
 
