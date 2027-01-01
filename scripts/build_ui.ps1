@@ -20,10 +20,6 @@ if ($SkipInstall -and -not (Test-Path (Join-Path $FrontendDir "node_modules"))) 
     exit 1
 }
 
-if (Test-Path $UiOutDir) {
-    Remove-Item -Path $UiOutDir -Recurse -Force
-}
-
 function Invoke-Npm {
     param([string[]]$NpmArgs)
     # npm writes warnings to stderr; Windows PowerShell 5.1 turns that into a
@@ -36,8 +32,12 @@ function Invoke-Npm {
 Push-Location $FrontendDir
 try {
     if (-not $SkipInstall) {
-        Write-Host "正在安装前端依赖 (npm ci) ..."
-        $exitCode = Invoke-Npm -NpmArgs @("ci")
+        # Windows editors can hold tsc.exe open. Only clean-install in CI or a new checkout.
+        $installArgs = @("ci")
+        if (-not $env:CI -and (Test-Path "node_modules")) {
+            $installArgs = @("install", "--no-save")
+        }
+        $exitCode = Invoke-Npm -NpmArgs $installArgs
         if ($exitCode -ne 0) {
             exit $exitCode
         }

@@ -47,6 +47,12 @@ jobs:
             .venv\Scripts\python.exe scripts/bump_version.py --check
           }
 
+      - name: Install browser for console checks
+        working-directory: frontend
+        run: |
+          npm.cmd ci
+          npx.cmd playwright install chromium
+
       - name: Run full verification suite
         run: .\scripts\check.ps1
 
