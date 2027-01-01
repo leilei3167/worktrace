@@ -29,7 +29,8 @@ if (-not $SkipTests) {
 }
 
 Write-Host "[2/5] Building staging executable..."
-& (Join-Path $RepoRoot "build_exe.ps1") -DistDir $StageDist -WorkDir $StageWork
+# check.ps1 already built and tested this UI. With -SkipTests, build it from source.
+& (Join-Path $RepoRoot "build_exe.ps1") -DistDir $StageDist -WorkDir $StageWork -SkipUiBuild:(-not $SkipTests) -SkipArchive
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

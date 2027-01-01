@@ -2,7 +2,8 @@
     [string]$Version = "",
     [string]$DistDir = "dist",
     [string]$WorkDir = "build",
-    [switch]$SkipUiBuild
+    [switch]$SkipUiBuild,
+    [switch]$SkipArchive
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,6 +85,11 @@ if ($ExeFiles -notcontains "WorkTrace.exe" -or $ExeFiles.Count -ne 1) {
 Copy-Item (Join-Path $ScriptDir "README.md") (Join-Path $DistBundleDir "README.md") -Force
 if (Test-Path (Join-Path $ScriptDir "LICENSE")) {
     Copy-Item (Join-Path $ScriptDir "LICENSE") (Join-Path $DistBundleDir "LICENSE") -Force
+}
+
+if ($SkipArchive) {
+    Write-Host "Staging bundle ready: $DistBundleDir"
+    return
 }
 
 $ZipName = "WorkTrace-v$Version-windows-x64.zip"

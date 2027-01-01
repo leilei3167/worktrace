@@ -991,6 +991,26 @@ class UpdateService:
             thread.start()
             return {"ok": True, "state": "downloading", "target_version": self._target_version}
 
+    def _write_download(self, response: httpx.Response, path: Path, offset: int, total: int) -> None:
+        downloaded = offset
+        with self._lock:
+            self._total_bytes = total
+            self._downloaded_bytes = offset
+            self._progress_pct = min(99.0, offset / total * 100) if total else 0.0
+        with path.open("ab" if offset else "wb") as output:
+            if output.tell() != offset:
+                raise _DiscardPartError("更新包缓存长度变化，请重试")
+            for chunk in response.iter_bytes():
+                downloaded += len(chunk)
+                if total and downloaded > total:
+                    raise _DiscardPartError("下载数据超出声明大小，已清理缓存")
+                output.write(chunk)
+                with self._lock:
+                    self._downloaded_bytes = downloaded
+                    self._progress_pct = min(99.0, downloaded / total * 100) if total else 0.0
+        if total and downloaded < total:
+            raise _ResumableDownloadError("下载中断，请重试")
+
     def _download_and_stage(self) -> None:
         with self._lock:
             tag = self._target_version or self._latest_version or "latest"
@@ -1111,7 +1131,6 @@ class UpdateService:
                                     meta=resume_meta,
                                 )
                                 total_bytes = cr.total
-                                expected_response_bytes = cr.end - cr.start + 1
                                 updated_meta = _ResumeMetadata(
                                     asset_url=asset_url,
                                     asset_name=asset_name,
@@ -1121,41 +1140,7 @@ class UpdateService:
                                     last_modified=resp_last_mod or resume_meta.last_modified,
                                 )
                                 _save_resume_metadata(meta_path, updated_meta)
-                                with self._lock:
-                                    self._total_bytes = total_bytes
-                                    self._downloaded_bytes = resume_offset
-                                    self._progress_pct = min(
-                                        99.0, resume_offset / total_bytes * 100.0
-                                    )
-
-                                received_this_response = 0
-                                downloaded = resume_offset
-                                with open(part_path, "r+b") as fh:
-                                    fh.seek(resume_offset)
-                                    fh.truncate(resume_offset)
-                                    for chunk in resp.iter_bytes():
-                                        if not chunk:
-                                            continue
-                                        received_this_response += len(chunk)
-                                        if received_this_response > expected_response_bytes:
-                                            raise _DiscardPartError(
-                                                "断点续传响应字节超出预期范围，已清理缓存"
-                                            )
-                                        fh.write(chunk)
-                                        downloaded = resume_offset + received_this_response
-                                        with self._lock:
-                                            self._downloaded_bytes = downloaded
-                                            self._progress_pct = min(
-                                                99.0, downloaded / total_bytes * 100.0
-                                            )
-
-                                if (
-                                    received_this_response < expected_response_bytes
-                                    or downloaded < total_bytes
-                                ):
-                                    raise _ResumableDownloadError(
-                                        "下载中断，已保留已完成部分，可重试续传"
-                                    )
+                                self._write_download(resp, part_path, resume_offset, total_bytes)
                                 break
 
                             if status == 200:
@@ -1185,37 +1170,7 @@ class UpdateService:
                                 else:
                                     _cleanup_files(meta_path, meta_tmp_path)
 
-                                with self._lock:
-                                    self._total_bytes = total_bytes
-                                    self._downloaded_bytes = 0
-                                    self._progress_pct = 0.0
-
-                                downloaded = 0
-                                with open(part_path, "wb") as fh:
-                                    for chunk in resp.iter_bytes():
-                                        if not chunk:
-                                            continue
-                                        if total_bytes > 0 and downloaded + len(chunk) > total_bytes:
-                                            raise _DiscardPartError(
-                                                "下载数据超出声明大小，已清理缓存"
-                                            )
-                                        fh.write(chunk)
-                                        downloaded += len(chunk)
-                                        pct = (
-                                            (downloaded / total_bytes * 100.0)
-                                            if total_bytes > 0
-                                            else 0.0
-                                        )
-                                        with self._lock:
-                                            self._downloaded_bytes = downloaded
-                                            self._progress_pct = (
-                                                min(99.0, pct) if total_bytes > 0 else 0.0
-                                            )
-
-                                if total_bytes > 0 and downloaded < total_bytes:
-                                    raise _ResumableDownloadError(
-                                        "下载中断，已保留已完成部分，可重试续传"
-                                    )
+                                self._write_download(resp, part_path, 0, total_bytes)
                                 break
 
                             if status in (429, 500, 502, 503, 504):
