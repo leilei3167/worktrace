@@ -1,7 +1,8 @@
 ﻿param(
     [string]$Version = "",
     [string]$DistDir = "dist",
-    [string]$WorkDir = "build"
+    [string]$WorkDir = "build",
+    [switch]$SkipUiBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,6 +36,19 @@ $ErrorActionPreference = $prevErrAction
 if (-not $hasPyInstaller) {
     Write-Host "正在安装 PyInstaller 到 .venv ..."
     & $VenvPython -m pip install pyinstaller
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+}
+
+$UiIndexPath = Join-Path $ScriptDir "worktrace\web\static\ui\index.html"
+if ($SkipUiBuild) {
+    if (-not (Test-Path $UiIndexPath)) {
+        throw "未找到前端构建产物 $UiIndexPath，不能使用 -SkipUiBuild。"
+    }
+} else {
+    Write-Host "正在构建 React 控制台 ..."
+    & (Join-Path $ScriptDir "scripts\build_ui.ps1")
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

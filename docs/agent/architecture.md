@@ -28,10 +28,16 @@ worktrace/services/     (aggregator.py, llm_summarizer.py, updater.py)
 - **Persisted watermarks:** Adaptive LLM trigger state and scheduling watermarks live in `app_state` so restarts resume cleanly.
 - **Doc & contract parity:** `mcp_server.py` tool names must match `llms.txt` and `README.md`; `pyproject.toml` version must match `worktrace/__init__.py` (`tests/test_contracts.py`).
 
+## Web Console Build
+
+- React + Vite source lives in `frontend/src/`; `frontend/package.json` defines `test` (vitest), `build` (tsc + vite), and `e2e` (Playwright, self-starts the preview server, Chromium by default).
+- `scripts/build_ui.ps1` runs `npm ci` + `npm run build` in `frontend/` and writes `worktrace/web/static/ui/index.html` plus hashed `assets/`. Built output is gitignored; rebuild instead of committing it.
+- `scripts/check.ps1`, `build_exe.ps1`, and `.github/workflows/*.yml` all build the console before tests, packaging, or release. `scripts/ui_guard.py` checks the frontend source and built output.
+- `worktrace/web/app.py` serves the built console from `worktrace/web/static/ui/`; the legacy `worktrace/web/static/app.js` console is replaced by the React build.
+
 ## Progressive Split Policy for Large Files
 
 Avoid big-bang rewrites. When a TODO requires non-trivial edits inside a large file, split only the domain slice you are touching along a clean seam:
 
-- `worktrace/web/static/app.js` (~3,100 lines): gradually extract cohesive browser-native ES modules under `worktrace/web/static/js/` without introducing a build bundler.
 - `worktrace/storage/db.py` (~2,500 lines): split table domains into focused helper/mixin modules when adding new storage domains while keeping `WorkTraceDB`'s public interface intact.
 - `worktrace/services/llm_summarizer.py` (~1,700 lines): extract prompt builders, response parsers, or trigger scoring as pure functions for direct unit testing.
