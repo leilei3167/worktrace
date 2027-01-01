@@ -66,6 +66,25 @@ test('报告无需模型也能编辑保存，提示词按日报和周报分开',
   expect((await saved).ok()).toBeTruthy()
 })
 
+test('整篇 Markdown 围栏按报告预览，保留两级编号和编辑原文', async ({ page }, info) => {
+  await page.getByText('写报告').click()
+  const editor = page.getByLabel('Markdown 草稿')
+  const source = ['```markdown', '# 工作日报', '## 工作内容', '1. 调整预览样式',
+    '   1. ' + '验证长文本换行'.repeat(30), '   2. 检查列表', '2. 保存报告', '```'].join('\n')
+  await editor.fill(source)
+  await page.getByRole('button', { name: '预览', exact: true }).click()
+  const preview = page.getByRole('article')
+  await page.screenshot({path: info.outputPath('markdown.png')})
+  await expect(preview.getByRole('heading', {level: 1, name:'工作日报'})).toBeVisible()
+  await expect(preview.locator('ol ol > li')).toHaveCount(2)
+  for (const list of await preview.locator('ol').all()) {
+    await expect(list).toHaveCSS('list-style-type', 'decimal')
+  }
+  expect(await preview.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(editor).toHaveValue(source)
+})
+
 test('活跃时长逐秒更新，暂停后停止计时', async ({ page }) => {
   let state = 'active'
   await page.route('**/api/dashboard**', async (route) => {
