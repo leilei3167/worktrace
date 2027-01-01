@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
+import { FocusScope } from '@radix-ui/react-focus-scope'
 import { openOnboarding } from '../onboardingStore'
 import {
   RESTART_RELOAD_DELAY_MS,
@@ -154,7 +155,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
       }>('/api/autostart/repair')
       if (res.status) setAutostart(res.status)
       if (res.ok && res.repaired) {
-        change((d) => void (d.server.auto_start = true))
+        change((d) => { d.server.auto_start = true })
         notify('已修复 Windows 开机自启路径')
       } else {
         notify(`修复未完成: ${res.status?.message || res.error || '未知原因'}`)
@@ -361,7 +362,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
           <Toggle
             label="Windows 开机自动启动 WorkTrace（写入当前用户启动项）"
             checked={cfg.server.auto_start}
-            onChange={(v) => change((d) => void (d.server.auto_start = v))}
+            onChange={(v) => change((d) => { d.server.auto_start = v })}
           />
           <Badge tone={autostartMeta.tone}>{autostartMeta.text}</Badge>
           {autostart?.can_auto_repair ? (
@@ -398,7 +399,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
         <Toggle
           label="自动检查 GitHub Release 新版本"
           checked={cfg.update.enabled}
-          onChange={(v) => change((d) => void (d.update.enabled = v))}
+          onChange={(v) => change((d) => { d.update.enabled = v })}
         />
         <Grid cols={2}>
           <NumberField
@@ -408,7 +409,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
             value={cfg.update.check_interval_hours}
             fallback={6}
             placeholder="6"
-            onCommit={(v) => change((d) => void (d.update.check_interval_hours = v))}
+            onCommit={(v) => change((d) => { d.update.check_interval_hours = v })}
           />
           <Field label="可选 GitHub 下载加速前缀（留空直连）">
             <input
@@ -416,7 +417,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
               value={cfg.update.download_proxy_prefix}
               placeholder="例如 https://mirror.example.com/"
               onChange={(e) =>
-                change((d) => void (d.update.download_proxy_prefix = e.target.value.trim()))
+                change((d) => { d.update.download_proxy_prefix = e.target.value.trim() })
               }
             />
           </Field>
@@ -424,13 +425,8 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
       </Panel>
 
       {modalOpen ? (
-        <div
-          className="wt-s-overlay"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeUpdateModal()
-          }}
-        >
-          <div
+        <div className="wt-s-overlay">
+          <FocusScope trapped loop
             className="wt-s-dialog"
             role="dialog"
             aria-modal="true"
@@ -450,7 +446,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
               </button>
             </div>
 
-            {!canSelfUpdate ? (
+            {!canSelfUpdate && (
               <div className="wt-s-sub">
                 <div className="wt-s-sub-title">当前为源码运行模式</div>
                 <Note>
@@ -458,7 +454,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
                   手动下载或通过 Git 更新代码。
                 </Note>
               </div>
-            ) : null}
+            )}
 
             {busyTasks.length ? (
               <div className="wt-s-sub">
@@ -508,7 +504,7 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
                 {startLabel}
               </button>
             </div>
-          </div>
+          </FocusScope>
         </div>
       ) : null}
     </div>

@@ -101,12 +101,11 @@ export default function Reports(props: PageProps) {
     setCalMonth(monthOf(date))
   }, [date])
 
-  // 恢复草稿时把壳层日期拉回草稿所在日期，避免编辑日期与草稿错位
+  const restoreDate = useRef(restoredDraft?.selectedDate)
   useEffect(() => {
-    if (restoredDraft?.selectedDate && restoredDraft.selectedDate !== date) {
-      setDate(restoredDraft.selectedDate)
-    }
-  }, [restoredDraft, date, setDate])
+    if (restoreDate.current && restoreDate.current !== date) setDate(restoreDate.current)
+    restoreDate.current = undefined
+  }, [date, setDate])
 
   useEffect(() => {
     let alive = true
@@ -253,16 +252,20 @@ export default function Reports(props: PageProps) {
     setBaseline('')
   }, [])
 
+  const selection = useRef(0)
   const openSavedReport = useCallback(
-    async (id: number) => {
+    async (id: number, confirmed = false) => {
+      if (saving || streaming) return
       if (
-        markdownDirty &&
+        !confirmed && markdownDirty &&
         !window.confirm('当前草稿有未保存修改，打开已保存报告将丢弃这些修改。是否继续？')
       ) {
         return
       }
       try {
+        const current = ++selection.current
         const report = await fetchSavedReport(id)
+        if (current !== selection.current) return
         if (!report) {
           toast('未找到该报告记录')
           return
@@ -272,11 +275,15 @@ export default function Reports(props: PageProps) {
         toast(`读取报告失败: ${errorMessage(err)}`)
       }
     },
-    [applyReport, markdownDirty, toast],
+    [applyReport, markdownDirty, toast, saving, streaming],
   )
 
   const selectCalendarDate = useCallback(
     async (nextDate: string) => {
+      if (saving || streaming) return
+      if (markdownDirty && !window.confirm('切换报告日期将丢弃未保存的正文，是否继续？')) return
+      const current = ++selection.current
+      clearActiveReport()
       setSelectedDate(nextDate)
       setDate(nextDate)
       const month = monthOf(nextDate)
@@ -288,10 +295,8 @@ export default function Reports(props: PageProps) {
         days = await loadCalendar(month)
       }
       const items = days[nextDate] ?? []
-      if (items.length > 0) {
-        await openSavedReport(items[0].id)
-      } else if (!markdownDirty) {
-        clearActiveReport()
+      if (current === selection.current && items.length > 0) {
+        await openSavedReport(items[0].id, true)
       }
     },
     [
@@ -301,6 +306,8 @@ export default function Reports(props: PageProps) {
       loadCalendar,
       markdownDirty,
       openSavedReport,
+      saving,
+      streaming,
       setDate,
     ],
   )
@@ -327,7 +334,7 @@ export default function Reports(props: PageProps) {
     }
     setSaving(true)
     try {
-      if (activeId !== null) {
+      if (activeId !== null && activeMeta?.report_date === selectedDate) {
         const result = await updateSavedReport(activeId, { markdown })
         if (result?.report) setActiveMeta(result.report)
       } else {
@@ -366,7 +373,7 @@ export default function Reports(props: PageProps) {
     } finally {
       setSaving(false)
     }
-  }, [activeId, markdown, reportType, selectedDate, style, toast])
+  }, [activeId, activeMeta, markdown, reportType, selectedDate, style, toast])
 
   const copyMarkdown = useCallback(async () => {
     try {
@@ -581,12 +588,7 @@ export default function Reports(props: PageProps) {
         weekStart={scope.start}
         weekEnd={scope.end}
         weekRefs={weekRefs}
-        onDateChange={(next) => {
-          const normalized = next || todayIso()
-          setSelectedDate(normalized)
-          setDate(normalized)
-          setCalMonth(monthOf(normalized))
-        }}
+        onDateChange={(next) => void selectCalendarDate(next || todayIso())}
         onStyleChange={setStyle}
         onToggleHistory={() => setHistoryOpen((open) => !open)}
         onOpenPrompts={() => setPromptOpen(true)}
@@ -645,7 +647,7 @@ export default function Reports(props: PageProps) {
             badgeText={badgeText}
             badgeAuto={badgeAuto}
             streaming={streaming}
-            onMarkdownChange={setMarkdown}
+            onMarkdownChange={(value) => { selection.current++; setMarkdown(value) }}
           />
         </div>
       </div>

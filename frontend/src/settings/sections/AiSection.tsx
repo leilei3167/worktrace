@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { apiPost } from '../api'
+import { dayKey } from '../../Overview'
 import type { AppConfig, LlmTestResult, StatusInfo } from '../types'
 import { Field, Grid, Note, NumberField, Panel, SubSection, Toggle } from '../ui'
 
@@ -68,9 +69,10 @@ export function AiSection({
   }
 
   async function generateTodayCards() {
+    if (!window.confirm('重新生成会替换今天的自动卡片，保留手动记录。确定继续？')) return
     setGenerating(true)
     try {
-      const date = new Date().toISOString().slice(0, 10)
+      const date = dayKey()
       const res = await apiPost<{ ok?: boolean; cards_created?: number; message?: string }>(
         '/api/llm/generate-cards',
         { date, mode: 'regenerate' },

@@ -51,7 +51,7 @@ python -m venv .venv
 .\scripts\build_ui.ps1
 ```
 
-- **前端控制台**：源码在 `frontend/`（React + Vite），`.\scripts\build_ui.ps1` 执行 `npm ci` 与 `npm run build`，产物输出到 `worktrace\web\static\ui\`。开发时可在 `frontend/` 目录运行 `npm run dev` 启动带热更新的开发服务。
+- **前端控制台**：源码在 `frontend/`。构建脚本安装依赖并将产物写入 `worktrace\web\static\ui\`。运行 `.venv\Scripts\python.exe scripts\preview_ui.py` 后打开 `http://127.0.0.1:18798/` 查看隔离样例。开发与验收步骤见 [前端工作流](docs/ui-workflow.md)。
 - **托盘无黑框模式（推荐日常使用）**：双击 `start_tray.vbs` 或运行 `.venv\Scripts\pythonw.exe -m worktrace.main --tray`
 - **控制台调试模式**：双击 `start.bat` 或运行 `.venv\Scripts\python.exe -m worktrace.main --headless --open-browser`
 

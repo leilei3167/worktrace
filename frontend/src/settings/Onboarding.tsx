@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiGet, apiPost, apiPut } from './api'
+import { FocusScope } from '@radix-ui/react-focus-scope'
 import { subscribeOnboarding } from './onboardingStore'
 import {
   cloneConfig,
@@ -23,7 +24,7 @@ const AUTOSTART_LABELS: Record<string, { text: string; tone: 'on' | 'off' | 'war
 
 const STEP_LABELS = ['1. 配置 LLM', '2. 接入 MCP', '3. 工作区与自启']
 
-export function Onboarding() {
+export function Onboarding({onSaved}: {onSaved?:()=>void}) {
   const [ob, setOb] = useState<OnboardingState | null>(null)
   const [open, setOpen] = useState(false)
   const [step, setStep] = useState(1)
@@ -118,6 +119,7 @@ export function Onboarding() {
     }
     const res = await apiPut<{ config: AppConfig }>('/api/config', cfg)
     setConfig(res.config ?? cfg)
+    onSaved?.()
   }
 
   async function testLlm() {
@@ -214,6 +216,7 @@ export function Onboarding() {
         cfg.server.auto_start = autoStart
         const saved = await apiPut<{ config: AppConfig }>('/api/config', cfg)
         setConfig(saved.config ?? cfg)
+        onSaved?.()
       }
       const res = await apiPost<OnboardingState>('/api/onboarding', {
         completed: true,
@@ -260,6 +263,7 @@ export function Onboarding() {
       {doneMessage ? (
         <div className="wt-s-banner" role="status">
           {doneMessage}
+          <button type="button" className="ghost" onClick={()=>setDoneMessage('')}>关闭</button>
         </div>
       ) : null}
 
@@ -270,7 +274,7 @@ export function Onboarding() {
             if (e.target === e.currentTarget) void skipOnboarding()
           }}
         >
-          <div
+          <FocusScope trapped loop
             className="wt-s-dialog"
             role="dialog"
             aria-modal="true"
@@ -451,7 +455,7 @@ export function Onboarding() {
                 </button>
               )}
             </div>
-          </div>
+          </FocusScope>
         </div>
       ) : null}
     </div>

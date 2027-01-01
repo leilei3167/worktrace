@@ -18,8 +18,11 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'general', label: '常规与更新' },
 ]
 
-export default function Settings(props: PageProps) {
+export default function Settings(props: PageProps & { query?: string }) {
   const [tab, setTab] = useState<TabId>('ai')
+  useEffect(() => {
+    if (props.query === 'general') setTab('general')
+  }, [props.query])
   const [draft, setDraft] = useState<AppConfig | null>(null)
   const [saved, setSaved] = useState<AppConfig | null>(null)
   const [status, setStatus] = useState<StatusInfo | null>(null)
