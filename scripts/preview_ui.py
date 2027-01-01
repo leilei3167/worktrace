@@ -498,12 +498,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="worktrace-preview-") as tmp_dir:
         app = build_preview_app(Path(tmp_dir), onboarding=args.onboarding)
-        print(f"WorkTrace 验收预览：http://{DEFAULT_HOST}:{args.port}/", flush=True)
-        print(f"隔离数据目录：{tmp_dir}", flush=True)
         try:
+            print(f"WorkTrace preview: http://{DEFAULT_HOST}:{args.port}/", flush=True)
             uvicorn.run(app, host=DEFAULT_HOST, port=args.port, log_level="warning")
         except KeyboardInterrupt:
-            print("预览已停止。", flush=True)
+            print("Preview stopped.", flush=True)
         finally:
             app.state.db.close()
     return 0

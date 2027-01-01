@@ -89,6 +89,21 @@ def test_main_serves_the_built_app_on_the_requested_port(
     assert not (Path(tempfile.gettempdir()) / "wt-never-used").exists()
 
 
+def test_preview_cli_with_windows_redirected_stdout(preview, monkeypatch, tmp_path):
+    import io
+    from contextlib import redirect_stdout
+
+    def interrupt(app, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setenv("WORKTRACE_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(preview.uvicorn, "run", interrupt)
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    with redirect_stdout(stream):
+        assert preview.main([]) == 0
+    assert b"http://127.0.0.1:18798/" in stream.buffer.getvalue()
+
+
 def test_main_cleans_up_temp_data_dir_when_interrupted(
     preview: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
