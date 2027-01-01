@@ -422,7 +422,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(16, 24, 20, 0.45);
+  background: var(--veil);
 }
 
 .wt-settings .wt-s-dialog {

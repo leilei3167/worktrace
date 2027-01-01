@@ -133,6 +133,13 @@ def test_preview_isolated_from_real_data_dir_and_never_collects(
     assert not (tmp_path / "localappdata").exists()
 
 
+def test_preview_blocks_host_access(preview, tmp_path):
+    with preview_client(preview, tmp_path / 'preview') as (_, client):
+        assert client.post('/api/ai-sources/test', json=None).status_code == 403
+        assert client.get('/api/git/defaults').json()['detected_repos'] == []
+        assert client.put('/api/config', json={}).status_code == 403
+
+
 def test_preview_skips_onboarding_wizard_by_default(
     preview: Any, tmp_path: Path
 ) -> None:
@@ -158,12 +165,11 @@ def test_preview_can_keep_onboarding_wizard_with_flag(
 def test_preview_serves_console_shell(preview: Any, tmp_path: Path) -> None:
     with preview_client(preview, tmp_path / "preview_shell") as (_app, client):
         index = client.get("/")
-        app_js = client.get("/static/app.js")
+        assert '/static/ui/assets/' in index.text
 
     assert index.status_code == 200
     assert "工作总览" in index.text
-    assert app_js.status_code == 200
-    assert "loadDashboard" in app_js.text
+    assert 'type="module"' in index.text
 
 
 def test_preview_overview_shows_workday_duration_and_multiple_apps(

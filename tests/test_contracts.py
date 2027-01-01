@@ -55,7 +55,7 @@ def test_mcp_tools_documented_in_llms_and_readme(
 @pytest.mark.contract
 def test_index_html_local_static_assets_exist() -> None:
     static_dir = REPO_ROOT / "worktrace" / "web" / "static"
-    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    html = (static_dir / "ui" / "index.html").read_text(encoding="utf-8")
     refs = re.findall(r'(?:href|src)="(/static/[^"?#]+)', html)
     assert refs, "Expected at least one /static/ asset reference in index.html"
     missing = [ref for ref in refs if not (static_dir / ref.removeprefix("/static/")).is_file()]
@@ -67,9 +67,14 @@ def test_frontend_js_syntax_valid() -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not installed")
-    app_js = REPO_ROOT / "worktrace" / "web" / "static" / "app.js"
-    proc = subprocess.run([node, "--check", str(app_js)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"node --check failed:\n{proc.stderr}\n{proc.stdout}"
+    assets = REPO_ROOT / "worktrace" / "web" / "static" / "ui" / "assets"
+    scripts = list(assets.glob("*.js"))
+    assert scripts
+    for script in scripts:
+        proc = subprocess.run(
+            [node, "--input-type=module", "--check"], input=script.read_bytes(), capture_output=True
+        )
+        assert proc.returncode == 0, f"{script.name}: {proc.stderr.decode()}"
 
 
 @pytest.mark.contract

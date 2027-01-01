@@ -57,8 +57,8 @@ function setupRoutes(initialOb: OnboardingState, cfg = makeConfig()) {
     'POST /api/mcp/auto-setup': () => ({
       ok: true,
       transport: 'http',
-      configured: [{ client: 'agy', status: 'updated', path: '/home/.gemini/mcp.json' }],
-      skipped: [{ client: 'codex', path: '/home/.codex/config.toml', reason: 'not_detected' }],
+      configured: [{ client: 'agy', status: 'updated', path: '/demo/.gemini/mcp.json' }],
+      skipped: [{ client: 'codex', path: '/demo/.codex/config.toml', reason: 'not_detected' }],
       errors: [],
     }),
     'GET /api/ai-sources/tools': () => ({ tools: [], discovered: [] }),

@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react'
 import { Dialog } from 'radix-ui'
 import { ArrowRight, ChevronLeft, ChevronRight, Clock3, Coffee, GitCommitHorizontal, MessagesSquare, Bot, X, RefreshCw, FilePenLine } from 'lucide-react'
 import type { PageProps } from './shared'
+import { categoryLabel, normalizeKeyOutputs } from './timeline/cardModel'
 
-type Card = { id:number; title:string; start_time:string; end_time:string; summary:string; project:string; category:string; key_outputs:string[]; generated_by:string }
+type Card = { id:number; title:string; start_time:string; end_time:string; summary:string; project:string; category:string; key_outputs?:string[]; key_outputs_json?:string; generated_by:string }
 type Collector = {name:string;running:boolean;enabled:boolean;last_error:string;captures_count?:number;last_capture_method?:string;last_trigger_reason?:string;last_skip_reason?:string}
 type Dashboard = {
   date:string; work_cards:Card[]; status:{collectors:Record<string,Collector>}
@@ -42,16 +43,17 @@ function Metrics({summary:s}:{summary:Dashboard['summary']}) {
 }
 function Entry({card:c}:{card:Card}) {
   const time = c.start_time.slice(0,5)
+  const outputs = normalizeKeyOutputs(c.key_outputs ?? c.key_outputs_json)
   return <Dialog.Root>
     <Dialog.Trigger className="entry ghost"><time>{time}</time><span className="pin"/><span className="min-w-0">
       <span className="entryTitle">{c.title}</span><span className="entrySummary">{c.summary}</span>
-      <span className="tags">{c.project && <b>{c.project}</b>}{c.category} {c.generated_by==='manual' && ' · 手动记录'}</span>
+      <span className="tags">{c.project && <b>{c.project}</b>}{categoryLabel(c.category)} {c.generated_by==='manual' && ' · 手动记录'}</span>
     </span><ChevronRight/></Dialog.Trigger>
     <Dialog.Portal><Dialog.Overlay className="veil"/><Dialog.Content className="detailSheet">
       <Dialog.Close aria-label="关闭" className="ghost float-right"><X/></Dialog.Close>
       <p className="muted">{time} {c.end_time && `至 ${c.end_time.slice(0,5)}`} · {c.project}</p>
       <Dialog.Title>{c.title}</Dialog.Title><Dialog.Description className="whitespace-pre-wrap">{c.summary}</Dialog.Description>
-      {!!c.key_outputs?.length && <><h3>关键产出</h3><ul className="list-disc pl-5">{c.key_outputs.map((x,i)=><li key={i}>{x}</li>)}</ul></>}
+      {!!outputs.length && <><h3>关键产出</h3><ul className="list-disc pl-5">{outputs.map((x,i)=><li key={i}>{x}</li>)}</ul></>}
     </Dialog.Content></Dialog.Portal>
   </Dialog.Root>
 }

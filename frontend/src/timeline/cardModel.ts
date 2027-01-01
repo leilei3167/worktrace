@@ -4,6 +4,7 @@ export const CATEGORY_LABELS: Record<string, string> = {
   coding: '研发/编码',
   communication: '沟通协作',
   docs: '文档',
+  writing: '文档撰写',
   meeting: '会议',
   ops: '运维/发布',
   other: '其他',

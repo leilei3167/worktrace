@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import uvicorn  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
 
 from worktrace.storage.db import WorkTraceDB  # noqa: E402
 from worktrace.web.app import create_app  # noqa: E402
@@ -472,6 +473,20 @@ def build_preview_app(data_dir: str | Path, *, onboarding: bool = False) -> Any:
     os.environ["WORKTRACE_DATA_DIR"] = str(resolved)
 
     app = create_app(data_dir=resolved, start_collectors=False)
+    @app.middleware('http')
+    async def isolate_preview(request, call_next):
+        path = request.url.path
+        if path == '/api/git/defaults':
+            return JSONResponse(dict(detected_author='', detected_email='', suggested_dirs=[], detected_repos=[]))
+        if path.startswith('/mcp') or (request.method != 'GET' and not (
+            path in {'/api/control/pause', '/api/control/resume', '/api/onboarding'}
+            or path.split('/')[1:3] in (['api', 'work-cards'], ['api', 'reports'])
+        )):
+            return JSONResponse({'detail': '隔离预览不允许操作主机或调用外部服务'}, status_code=403)
+        response = await call_next(request)
+        response.headers['X-WorkTrace-Preview'] = 'isolated'
+        return response
+
     app.state.preview_date = seed_demo_workday(app.state.db)
     if not onboarding:
         app.state.db.set_state("onboarding_completed", "1")

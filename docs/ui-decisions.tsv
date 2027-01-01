@@ -1,2 +1,5 @@
 ts	phase	decision	why	evidence	result
 2027-01-01T11:22:54Z	baseline	在独立分支迁移控制台	保留可运行的旧版供对照，检查日志写到仓库外	d838c94	check.ps1 passed
+2027-01-01T11:34:26Z	phase0	构建前端并验证模拟数据	编辑器会锁住 tsc.exe，已有依赖时使用 npm install --no-save，CI 仍使用 npm ci	scripts/build_ui.ps1	build passed
+2027-01-01T11:34:26Z	overview	读取 im_activities.total	旧版把分组统计当数组，漏计飞书与邮件	frontend/src/Overview.test.tsx	test passed
+2027-01-01T11:57:22Z	integration	把旧页面静态标记断言迁移为组件和浏览器操作	原生页面已退出，真实接口返回 key_outputs_json，未配置模型也要允许编辑报告	frontend/e2e/console.spec.ts	check.ps1 passed: 190 Vitest, 240 pytest, 16 Playwright

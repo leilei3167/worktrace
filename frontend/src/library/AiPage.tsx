@@ -90,6 +90,18 @@ export default function AiPage({ query, refresh, notify }: AiPageProps) {
     }
   }, [tool, startDate, endDate, appliedQuery, refresh, nonce])
 
+  const [tools, setTools] = useState(AI_TOOLS)
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch('/api/ai-sources/tools', {signal: controller.signal})
+      .then(response => response.json())
+      .then(({tools}: {tools?: {id:string; name:string}[]}) => {
+        if (tools?.length) setTools([AI_TOOLS[0], ...tools.map(t => ({value:t.id, label:t.name}))])
+      })
+      .catch(() => setTools(AI_TOOLS))
+    return () => controller.abort()
+  }, [refresh])
+
   const submit = () => {
     setAppliedQuery(queryText.trim())
     setNonce((n) => n + 1)
@@ -106,7 +118,7 @@ export default function AiPage({ query, refresh, notify }: AiPageProps) {
               value={tool}
               onChange={(event) => setTool(event.target.value)}
             >
-              {AI_TOOLS.map((item) => (
+              {tools.map((item) => (
                 <option key={item.value} value={item.value}>
                   {item.label}
                 </option>

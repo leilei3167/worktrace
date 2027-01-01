@@ -256,6 +256,7 @@ def _run_inline_apply_threads(*, target=None, args=(), name=None, daemon=None):
     mock_thread = MagicMock()
     if name == "WorkTraceExitWatchdog":
         return mock_thread
+    assert callable(target)
     mock_thread.start.side_effect = lambda: target(*args)
     return mock_thread
 
@@ -316,27 +317,4 @@ def test_graceful_apply_worker_passes_safe_cwd_and_creationflags(tmp_path: Path)
     assert captured["cmd"][0].lower().endswith("powershell.exe")
 
 
-def test_app_js_wait_for_server_restart_hardened() -> None:
-    app_js = Path(__file__).resolve().parent.parent / "worktrace" / "web" / "static" / "app.js"
-    text = app_js.read_text(encoding="utf-8")
-
-    start = text.index("async function waitForServerRestart(")
-    end = text.index("async function startSafeUpdate(", start)
-    snippet = text[start:end]
-    assert "maxWaitMs = 90000" in snippet
-    assert "AbortController" in snippet
-    assert 'updState === "error"' in snippet
-    assert "已回滚至" in snippet
-    assert "finally {" in snippet
-
-    # Validate JS syntax if node is available.
-    try:
-        proc = subprocess.run(
-            ["node", "--check", str(app_js)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except FileNotFoundError:
-        return
-    assert proc.returncode == 0, f"app.js syntax error: {proc.stderr}"
+# Browser restart timing and rollback are covered by settings/serverRestart.test.ts.

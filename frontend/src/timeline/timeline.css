@@ -95,7 +95,7 @@
 .wt-timeline .wt-danger {
   background: var(--danger);
   border: 1px solid var(--danger);
-  color: #fff;
+  color: var(--panel);
 }
 
 .wt-timeline .wt-icon-btn {
@@ -326,7 +326,7 @@
 .wt-timeline .wt-scrim {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.32);
+  background: var(--veil);
 }
 
 .wt-timeline .wt-dialog {
@@ -337,7 +337,7 @@
   max-height: 100%;
   background: var(--panel);
   color: var(--ink);
-  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
+  box-shadow: var(--shadow);
   border-radius: 14px 0 0 14px;
 }
 

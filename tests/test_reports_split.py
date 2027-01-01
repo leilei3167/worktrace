@@ -25,7 +25,7 @@ def _make_llm_cfg(**overrides) -> AppConfig:
         model="mock-model",
     )
     params.update(overrides)
-    return AppConfig(llm=LLMConfig(**params))
+    return AppConfig(llm=LLMConfig.model_validate(params))
 
 
 def test_weekly_report_prompt_config_roundtrip(tmp_path: Path) -> None:
@@ -277,30 +277,23 @@ def test_rest_api_and_mcp_split_report_prompts(tmp_path: Path) -> None:
     cfg_state = {"cfg": _make_llm_cfg(report_prompt="MCP日报", weekly_report_prompt="MCP周报")}
     mcp_srv = create_mcp_server(db=db, config=cfg_state["cfg"], config_provider=lambda: cfg_state["cfg"])
 
+    async def prompt(kind: str) -> str:
+        from mcp.types import CallToolResult, TextContent
+
+        result = await mcp_srv.call_tool("generate_report_context", {"report_type": kind, "date": "2026-12-25"})
+        assert isinstance(result, CallToolResult)
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        return json.loads(content.text)["user_report_prompt"]
+
     async def _run() -> None:
-        r_d = await mcp_srv.call_tool("generate_report_context", {"report_type": "daily", "date": "2026-12-25"})
-        assert json.loads(r_d.content[0].text)["user_report_prompt"] == "MCP日报"
-
-        r_w = await mcp_srv.call_tool("generate_report_context", {"report_type": "weekly", "date": "2026-12-25"})
-        assert json.loads(r_w.content[0].text)["user_report_prompt"] == "MCP周报"
-
+        assert await prompt("daily") == "MCP日报"
+        assert await prompt("weekly") == "MCP周报"
         cfg_state["cfg"] = _make_llm_cfg(report_prompt="MCP通用", weekly_report_prompt="")
-        r_w_fb = await mcp_srv.call_tool("generate_report_context", {"report_type": "weekly", "date": "2026-12-25"})
-        assert json.loads(r_w_fb.content[0].text)["user_report_prompt"] == "MCP通用"
+        assert await prompt("weekly") == "MCP通用"
 
     asyncio.run(_run())
     db.close()
 
 
-def test_report_ui_separates_daily_weekly_actions_and_prompts() -> None:
-    root = Path(__file__).resolve().parent.parent
-    html = (root / "worktrace" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-
-    assert 'id="btn-rep-generate-daily"' in html
-    assert 'id="btn-rep-generate-weekly"' in html
-    assert "使用 LLM 生成日报 / 周报" not in html
-    assert 'id="rep-scope-bar"' in html
-    assert 'id="rep-prompt-tabs"' in html
-    assert 'data-prompt-type="daily"' in html
-    assert 'data-prompt-type="weekly"' in html
-    assert 'id="cfg-llm-weekly-report-prompt"' in html
+# Daily and weekly controls are exercised by frontend/e2e/console.spec.ts.

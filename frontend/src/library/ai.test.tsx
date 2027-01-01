@@ -81,6 +81,14 @@ afterEach(() => {
 })
 
 describe('AI 对话页', () => {
+  it('可选择自定义工具筛选对话', async () => {
+    const { calls } = stubFetch(url => url.includes('/api/ai-sources/tools')
+      ? { body: { tools: [{ id:'custom', name:'自定义终端' }] } }
+      : { body: sessionsBody })
+    render(<Library {...props()} />)
+    await userEvent.selectOptions(screen.getByLabelText('AI 工具'), await screen.findByText('自定义终端'))
+    await waitFor(() => expect(calls.at(-1)).toContain('tool=custom'))
+  })
   it('加载 AI 会话列表并显示工具、工作区与轮数', async () => {
     const { calls } = stubFetch((url) => {
       if (url.includes('/api/ai-sessions')) return { body: sessionsBody }

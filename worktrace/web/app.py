@@ -314,13 +314,15 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        index = STATIC_DIR / "ui" / "index.html"
+        if not index.is_file():
+            raise HTTPException(status_code=503, detail="请先运行 scripts/build_ui.ps1 构建控制台")
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
     def _build_live_context(is_today: bool) -> dict[str, Any]:
-        idle_fn = getattr(win32_utils, "get_idle_seconds", None)
         locked_fn = getattr(win32_utils, "is_workstation_locked", None)
         try:
-            idle_sec = float(idle_fn() or 0.0) if callable(idle_fn) else 0.0
+            idle_sec = float(win32_utils.get_idle_seconds() or 0.0)
         except Exception:
             idle_sec = 0.0
         try:
@@ -657,8 +659,9 @@ def create_app(
 
         ai_collector = manager.collectors.get("ai_agents")
         discovered: list[dict[str, Any]] = []
-        if ai_collector is not None and hasattr(ai_collector, "get_discovered_sources"):
-            discovered = ai_collector.get_discovered_sources()
+        discover = getattr(ai_collector, "get_discovered_sources", None)
+        if discover is not None:
+            discovered = discover()
             for item in discovered:
                 tid = str(item.get("id") or "").strip()
                 if tid and tid not in by_id:
@@ -896,8 +899,9 @@ def create_app(
         updated = manager.update_config(new_cfg)
         app.state.config = updated
         ai_collector = manager.collectors.get("ai_agents")
-        if ai_collector is not None and hasattr(ai_collector, "invalidate_autodiscover_cache"):
-            ai_collector.invalidate_autodiscover_cache()
+        invalidate = getattr(ai_collector, "invalidate_autodiscover_cache", None)
+        if invalidate is not None:
+            invalidate()
         autostart_result: dict[str, Any] = {
             "changed": prev_autostart != bool(updated.server.auto_start),
             "enabled": bool(updated.server.auto_start),

@@ -72,13 +72,17 @@ def test_web_ui_and_static_assets(tmp_path: Path) -> None:
         assert "WorkTrace" in resp_index.text
         assert "工作总览" in resp_index.text
 
-        resp_js = client.get("/static/app.js")
-        assert resp_js.status_code == 200
-        assert "loadDashboard" in resp_js.text
+        import re
 
-        resp_css = client.get("/static/styles.css")
-        assert resp_css.status_code == 200
-        assert "--bg:" in resp_css.text
+        assets = re.findall(r'(?:src|href)="(/static/ui/assets/[^"?]+)"', resp_index.text)
+        assert {Path(asset).suffix for asset in assets} >= {'.js', '.css'}
+        for asset in assets:
+            response = client.get(asset)
+            assert response.status_code == 200
+            assert response.content
+            assert 'javascript' in response.headers['content-type'] if asset.endswith('.js') else (
+                'text/css' in response.headers['content-type']
+            )
 
 
 def test_rest_queries_and_report_and_memory(tmp_path: Path) -> None:

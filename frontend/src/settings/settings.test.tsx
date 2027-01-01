@@ -545,8 +545,8 @@ describe('Settings MCP access', () => {
     server.routes['POST /api/mcp/auto-setup'] = () => ({
       ok: true,
       transport: 'http',
-      configured: [{ client: 'agy', status: 'updated', path: '/home/.gemini/mcp.json', backup_path: '/home/.gemini/mcp.json.bak' }],
-      skipped: [{ client: 'codex', path: '/home/.codex/config.toml', reason: 'not_detected' }],
+      configured: [{ client: 'agy', status: 'updated', path: '/demo/.gemini/mcp.json', backup_path: '/demo/.gemini/mcp.json.bak' }],
+      skipped: [{ client: 'codex', path: '/demo/.codex/config.toml', reason: 'not_detected' }],
       errors: [],
     })
     const props = makeProps()
@@ -562,7 +562,7 @@ describe('Settings MCP access', () => {
       dry_run: false,
     })
     await waitFor(() => expect(screen.getByText(/agy: updated/)).toBeTruthy())
-    expect(screen.getByText(/已备份至 \/home\/.gemini\/mcp.json.bak/)).toBeTruthy()
+    expect(screen.getByText(/已备份至 \/demo\/.gemini\/mcp.json.bak/)).toBeTruthy()
     expect(screen.getByText(/codex: 未检测到本地目录，已跳过/)).toBeTruthy()
     await waitFor(() => expect(props.notify).toHaveBeenCalledWith('已自动配置 1 个 AI 客户端'))
   })

@@ -1,5 +1,4 @@
-/* 轨迹库三页（原始记录 / AI 对话 / 飞书与邮件）局部样式。
-   颜色与基础控件来自父级 theme.css 与全局 button/input/select/panel 规则。 */
+@scope (.wt-lib) {
 
 .wt-lib {
   display: flex;
@@ -119,6 +118,7 @@
 
 .wt-row {
   display: flex;
+  align-items: stretch;
   flex-direction: column;
   gap: 4px;
   width: 100%;
@@ -249,7 +249,7 @@
 .wt-drawer-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 20, 0.28);
+  background: var(--veil);
   display: flex;
   justify-content: flex-end;
   z-index: 40;
@@ -260,7 +260,7 @@
   height: 100%;
   background: var(--panel);
   border-left: 1px solid var(--line);
-  box-shadow: -8px 0 24px rgba(15, 23, 20, 0.16);
+  box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
 }
@@ -371,4 +371,5 @@
 
 .wt-danger {
   color: var(--danger);
+}
 }
