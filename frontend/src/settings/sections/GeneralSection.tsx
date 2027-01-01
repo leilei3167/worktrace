@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import { openOnboarding } from '../onboardingStore'
+import {
+  RESTART_RELOAD_DELAY_MS,
+  reloadPage,
+  sleep,
+  waitForServerRestart as pollServerRestart,
+} from '../serverRestart'
 import { formatVersion, type AutostartStatus, type UpdateStatus } from '../types'
 import { Badge, Field, Grid, Note, NumberField, Panel, SubSection, Toggle } from '../ui'
 import type { SectionProps } from './AiSection'
@@ -24,10 +30,6 @@ interface ProgressState {
 
 const HIDDEN_PROGRESS: ProgressState = { visible: false, pct: 0, stage: '' }
 const GITHUB_RELEASES_URL = 'https://github.com/leilei3167/worktrace/releases'
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
 
 function updateStatusText(info: UpdateStatus | null): string {
   if (!info) return '当前版本: --'
@@ -86,11 +88,13 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
   const [reconnecting, setReconnecting] = useState(false)
   const [progress, setProgress] = useState<ProgressState>(HIDDEN_PROGRESS)
   const mountedRef = useRef(true)
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (reloadTimerRef.current !== null) clearTimeout(reloadTimerRef.current)
     }
   }, [])
 
@@ -203,83 +207,37 @@ export function GeneralSection({ cfg, change, notify }: SectionProps) {
       stage: `正在等待后台任务完成、保存数据库并重启至 ${labelVer}...`,
       indeterminate: true,
     })
-    const targetNorm = String(targetVersion || '').replace(/^v/i, '')
-    const startedAt = Date.now()
-    const maxWaitMs = 90000
-    let sawDisconnect = false
-
-    while (Date.now() - startedAt < maxWaitMs) {
-      await sleep(1500)
-      try {
-        const res = await fetch('/api/status', { cache: 'no-store' })
-        if (res.ok) {
-          const data = (await res.json()) as {
-            version?: string
-            update?: { state?: string; last_error?: string }
-          }
-          const curNorm = String(data?.version || '').replace(/^v/i, '')
-          const updState = String(data?.update?.state || '')
-          if (targetNorm && curNorm === targetNorm) {
-            setReconnecting(false)
-            setUpdateBusy(false)
-            notify(`已成功更新至 ${formatVersion(targetVersion || data?.version)}`)
-            setModalOpen(false)
-            setProgress(HIDDEN_PROGRESS)
-            return
-          }
-          if (updState === 'error') {
-            let errMsg = String(data?.update?.last_error || '')
-            if (!errMsg) {
-              const detail = await apiGet<UpdateStatus>('/api/update/status').catch(() => null)
-              errMsg = String(detail?.last_error || '')
-            }
-            setReconnecting(false)
-            setUpdateBusy(false)
-            setProgress({
-              visible: true,
-              pct: 100,
-              stage: `更新失败：${errMsg || '请查看 logs/updater.log'}`,
-              isError: true,
-            })
-            notify(`更新失败：${errMsg || '请查看日志'}`)
-            return
-          }
-          if (
-            sawDisconnect &&
-            targetNorm &&
-            curNorm &&
-            curNorm !== targetNorm &&
-            !['quiescing', 'applying', 'ready_to_install'].includes(updState)
-          ) {
-            setReconnecting(false)
-            setUpdateBusy(false)
-            setProgress({
-              visible: true,
-              pct: 100,
-              stage: `更新未生效，服务已回滚至 ${formatVersion(curNorm)}，请查看 logs/updater.log。`,
-              isError: true,
-            })
-            notify(`更新未生效，已回滚至 ${formatVersion(curNorm)}`)
-            return
-          }
-          if (sawDisconnect && !targetNorm) {
-            setReconnecting(false)
-            setUpdateBusy(false)
-            notify(`已成功更新至 ${formatVersion(data?.version)}`)
-            setModalOpen(false)
-            setProgress(HIDDEN_PROGRESS)
-            return
-          }
-        } else {
-          sawDisconnect = true
-        }
-      } catch {
-        sawDisconnect = true
-      }
-    }
-
+    const outcome = await pollServerRestart(targetVersion)
     setReconnecting(false)
     setUpdateBusy(false)
+
+    if (outcome.kind === 'success') {
+      notify(`已成功更新至 ${formatVersion(outcome.version || targetVersion)}`)
+      setModalOpen(false)
+      setProgress(HIDDEN_PROGRESS)
+      reloadTimerRef.current = setTimeout(reloadPage, RESTART_RELOAD_DELAY_MS)
+      return
+    }
+    if (outcome.kind === 'error') {
+      setProgress({
+        visible: true,
+        pct: 100,
+        stage: `更新失败：${outcome.message || '请查看 logs/updater.log'}`,
+        isError: true,
+      })
+      notify(`更新失败：${outcome.message || '请查看日志'}`)
+      return
+    }
+    if (outcome.kind === 'rollback') {
+      setProgress({
+        visible: true,
+        pct: 100,
+        stage: `更新未生效，服务已回滚至 ${formatVersion(outcome.version)}，请查看 logs/updater.log。`,
+        isError: true,
+      })
+      notify(`更新未生效，已回滚至 ${formatVersion(outcome.version)}`)
+      return
+    }
     setProgress({
       visible: true,
       pct: 100,

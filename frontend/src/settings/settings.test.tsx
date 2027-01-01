@@ -3,6 +3,12 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Settings from './index'
 import type { PageProps } from '../shared'
+
+const pageReload = vi.hoisted(() => vi.fn())
+vi.mock('./serverRestart', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./serverRestart')>()
+  return { ...actual, reloadPage: pageReload }
+})
 import {
   callsTo,
   installFakeServer,
@@ -65,6 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pageReload.mockClear()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -737,6 +744,7 @@ describe('Settings general, autostart and updates', () => {
       server.routes['POST /api/update/apply'] = () => ({ ok: true, target_version: '0.4.0' })
       server.routes['GET /api/status'] = () =>
         makeStatus({ version: '0.4.0', update: { state: 'idle', has_update: false } })
+      const reload = pageReload
       const props = makeProps()
       await renderSettings(props)
       await user.click(screen.getByRole('tab', { name: '常规与更新' }))
@@ -753,8 +761,99 @@ describe('Settings general, autostart and updates', () => {
       expect(callsTo(server, 'POST', '/api/update/download')).toHaveLength(1)
       expect(callsTo(server, 'POST', '/api/update/apply')).toHaveLength(1)
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(1), { timeout: 2000 })
     },
     10000,
+  )
+
+  it(
+    'reports a rollback when the restarted server still serves the old version',
+    async () => {
+      const { server } = baseRoutes()
+      let statusCalls = 0
+      server.routes['GET /api/update/status'] = () => {
+        statusCalls += 1
+        if (statusCalls <= 3) {
+          return {
+            ...makeUpdateStatus(),
+            state: 'update_available',
+            latest_version: '0.4.0',
+            has_update: true,
+          }
+        }
+        return {
+          ...makeUpdateStatus(),
+          state: 'ready_to_install',
+          latest_version: '0.4.0',
+          has_update: true,
+          progress_pct: 100,
+        }
+      }
+      server.routes['POST /api/update/download'] = () => ({ ok: true })
+      server.routes['POST /api/update/apply'] = () => ({ ok: true, target_version: '0.4.0' })
+      server.routes['GET /api/status'] = () =>
+        makeStatus({ version: '0.3.0', update: { state: 'idle', has_update: false } })
+      const originalFetch = globalThis.fetch
+      let applied = false
+      let failedOnce = false
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = (init?.method || 'GET').toUpperCase()
+        if (url === '/api/update/apply' && method === 'POST') applied = true
+        if (url === '/api/status' && applied && !failedOnce) {
+          failedOnce = true
+          return { ok: false, status: 503, json: async () => ({}) } as Response
+        }
+        return originalFetch(input, init)
+      })
+      const props = makeProps()
+      await renderSettings(props)
+      await user.click(screen.getByRole('tab', { name: '常规与更新' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: '查看并更新' })).toBeTruthy())
+      await user.click(screen.getByRole('button', { name: '查看并更新' }))
+      await screen.findByRole('dialog')
+      await user.click(screen.getByRole('button', { name: '确认并安全更新' }))
+
+      await waitFor(
+        () => expect(props.notify).toHaveBeenCalledWith('更新未生效，已回滚至 v0.3.0'),
+        { timeout: 6000 },
+      )
+      expect(screen.getByText(/已回滚至 v0\.3\.0/)).toBeTruthy()
+      expect(failedOnce).toBe(true)
+    },
+    12000,
+  )
+
+  it(
+    'reports the updater error detail when the restarted server reports a failed update',
+    async () => {
+      const { server } = baseRoutes()
+      server.routes['POST /api/update/download'] = () => ({ ok: true })
+      server.routes['POST /api/update/apply'] = () => ({ ok: true, target_version: '0.4.0' })
+      server.routes['GET /api/status'] = () =>
+        makeStatus({ version: '0.3.0', update: { state: 'error', last_error: '' } })
+      server.routes['GET /api/update/status'] = () =>
+        makeUpdateStatus({
+          state: 'ready_to_install',
+          latest_version: '0.4.0',
+          has_update: true,
+          last_error: 'replace failed',
+        })
+      const props = makeProps()
+      await renderSettings(props)
+      await user.click(screen.getByRole('tab', { name: '常规与更新' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: '查看并更新' })).toBeTruthy())
+      await user.click(screen.getByRole('button', { name: '查看并更新' }))
+      await screen.findByRole('dialog')
+      await user.click(screen.getByRole('button', { name: '立即重启并完成更新' }))
+
+      await waitFor(
+        () => expect(props.notify).toHaveBeenCalledWith('更新失败：replace failed'),
+        { timeout: 6000 },
+      )
+      expect(screen.getByText(/更新失败：replace failed/)).toBeTruthy()
+    },
+    12000,
   )
 
   it(
