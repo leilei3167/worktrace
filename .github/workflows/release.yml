@@ -32,45 +32,190 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Verify tag and static guards
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            python scripts/bump_version.py --check --tag "${{ github.ref_name }}"
+          } else {
+            python scripts/bump_version.py --check
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python scripts/secret_guard.py --no-local-user
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python scripts/ui_guard.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          $ver = (python -c "import json; pkgs = json.load(open('frontend/package-lock.json', encoding='utf-8')).get('packages', {}); print(pkgs.get('node_modules/playwright-core', {}).get('version') or pkgs.get('node_modules/@playwright/test', {}).get('version') or '')").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version || hashFiles('frontend/package-lock.json') }}
+
       - name: Create virtual environment and install dependencies
         run: |
           python -m venv .venv
-          .venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
 
-      - name: Verify tag matches package version
-        run: |
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            .venv\Scripts\python.exe scripts/bump_version.py --check `
-              --tag "${{ github.ref_name }}"
-          } else {
-            .venv\Scripts\python.exe scripts/bump_version.py --check
-          }
+      - name: Run ruff lint
+        run: .venv\Scripts\python.exe -m ruff check worktrace tests scripts
 
-      - name: Install browser for console checks
+      - name: Install frontend dependencies
         working-directory: frontend
-        run: |
-          npm.cmd ci
-          npx.cmd playwright install chromium
+        run: npm.cmd ci
 
-      - name: Run full verification suite
-        run: .\scripts\check.ps1
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        working-directory: frontend
+        run: npx.cmd playwright install chromium
 
-      - name: Build Windows portable release
+      - name: Build React console
+        run: .\scripts\build_ui.ps1 -SkipInstall
+
+      - name: Run tests, packaging, and smoke checks in parallel
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          PYTHONUTF8: "1"
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ($tag -match '^v(.+)$') {
-            .\build_exe.ps1 -Version $Matches[1] -SkipUiBuild
-          } else {
-            .\build_exe.ps1 -SkipUiBuild
+          $ErrorActionPreference = "Stop"
+          $repoRoot = $PWD.Path
+          $baseTemp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $logDir = Join-Path $baseTemp ("worktrace-release-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+          $env:WORKTRACE_RELEASE_VERSION = ""
+          if ($env:RELEASE_REF -like "refs/tags/v*" -and $env:RELEASE_REF_NAME -match '^v(.+)$') {
+            $env:WORKTRACE_RELEASE_VERSION = $Matches[1]
           }
 
-      - name: Smoke test WorkTrace.exe
-        run: .venv\Scripts\python.exe scripts/smoke_exe.py `
-            --exe .\dist\WorkTrace\WorkTrace.exe --port 18999
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $tracks = @(
+            @{
+              Name = "pytest"
+              Lines = @(
+                '$ErrorActionPreference = "Stop"'
+                '$PSNativeCommandUseErrorActionPreference = $false'
+                '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)'
+                '& ".\.venv\Scripts\python.exe" -m pytest -v --tb=short'
+                'exit $LASTEXITCODE'
+              )
+            },
+            @{
+              Name = "frontend-unit-and-e2e"
+              Lines = @(
+                '$ErrorActionPreference = "Continue"'
+                '$PSNativeCommandUseErrorActionPreference = $false'
+                '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)'
+                'Set-Location "frontend" -ErrorAction Stop'
+                '& npm.cmd test'
+                'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+                '& npm.cmd run e2e'
+                'exit $LASTEXITCODE'
+              )
+            },
+            @{
+              Name = "package-and-smoke"
+              Lines = @(
+                '$ErrorActionPreference = "Stop"'
+                '$PSNativeCommandUseErrorActionPreference = $false'
+                '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)'
+                'if ($env:WORKTRACE_RELEASE_VERSION) {'
+                '  & ".\build_exe.ps1" -Version $env:WORKTRACE_RELEASE_VERSION -SkipUiBuild'
+                '} else {'
+                '  & ".\build_exe.ps1" -SkipUiBuild'
+                '}'
+                'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+                '& ".\.venv\Scripts\python.exe" scripts/smoke_exe.py --exe .\dist\WorkTrace\WorkTrace.exe --port 18999'
+                'exit $LASTEXITCODE'
+              )
+            }
+          )
+
+          $runs = @()
+          try {
+            foreach ($track in $tracks) {
+              $scriptPath = Join-Path $logDir "$($track.Name).ps1"
+              $outLog = Join-Path $logDir "$($track.Name).stdout.log"
+              $errLog = Join-Path $logDir "$($track.Name).stderr.log"
+              [System.IO.File]::WriteAllText($scriptPath, ($track.Lines -join "`r`n") + "`r`n", $utf8NoBom)
+
+              $proc = Start-Process -FilePath "pwsh" `
+                -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptPath) `
+                -WorkingDirectory $repoRoot `
+                -NoNewWindow `
+                -PassThru `
+                -RedirectStandardOutput $outLog `
+                -RedirectStandardError $errLog
+              $null = $proc.Handle
+
+              $runs += [pscustomobject]@{
+                Name = $track.Name
+                Process = $proc
+                OutLog = $outLog
+                ErrLog = $errLog
+                ExitCode = 1
+                Seconds = 0.0
+              }
+            }
+
+            foreach ($run in $runs) {
+              $run.Process.WaitForExit()
+              $run.Seconds = ($run.Process.ExitTime - $run.Process.StartTime).TotalSeconds
+              $run.ExitCode = if ($null -eq $run.Process.ExitCode) { 1 } else { [int]$run.Process.ExitCode }
+            }
+
+            $failed = @()
+            foreach ($run in $runs) {
+              $header = "{0} (exit={1}, {2:N1}s)" -f $run.Name, $run.ExitCode, $run.Seconds
+              if ($run.ExitCode -eq 0) {
+                Write-Host "::group::$header"
+              } else {
+                $failed += $run.Name
+                Write-Host "::error::$header"
+              }
+              if (Test-Path $run.OutLog) {
+                Get-Content -Path $run.OutLog -Encoding utf8 | Out-Host
+              }
+              if (Test-Path $run.ErrLog) {
+                $errContent = Get-Content -Path $run.ErrLog -Encoding utf8
+                if ($errContent) {
+                  Write-Host "--- stderr ($($run.Name)) ---"
+                  $errContent | Out-Host
+                }
+              }
+              if ($run.ExitCode -eq 0) {
+                Write-Host "::endgroup::"
+              }
+            }
+
+            if ($failed.Count -gt 0) {
+              Write-Host ("::error::Parallel release checks failed: " + ($failed -join ", "))
+              exit 1
+            }
+          } finally {
+            foreach ($run in $runs) {
+              if ($run.Process -and -not $run.Process.HasExited) {
+                try { $run.Process.Kill($true) } catch { }
+              }
+            }
+            if (Test-Path $logDir) {
+              Remove-Item -Path $logDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: success() && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

@@ -35,9 +35,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install ruff
-        run: |
-          python -m pip install --upgrade pip
-          pip install ruff
+        run: python -m pip install ruff
 
       - name: Check version consistency
         run: python scripts/bump_version.py --check
@@ -81,9 +79,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]"
 
       - name: Build React console
         run: .\scripts\build_ui.ps1
@@ -99,9 +95,24 @@ jobs:
           '```' >> $env:GITHUB_STEP_SUMMARY
           if ($pytestExit -ne 0) { exit $pytestExit }
 
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          $ver = (python -c "import json; pkgs = json.load(open('frontend/package-lock.json', encoding='utf-8')).get('packages', {}); print(pkgs.get('node_modules/playwright-core', {}).get('version') or pkgs.get('node_modules/@playwright/test', {}).get('version') or '')").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version || hashFiles('frontend/package-lock.json') }}
+
       - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: frontend
-        run: npx playwright install chromium
+        run: npx.cmd playwright install chromium
 
       - name: Run frontend e2e tests
         working-directory: frontend
@@ -109,7 +120,6 @@ jobs:
 
   package-smoke:
     runs-on: windows-latest
-    needs: [quality-and-guard, test]
     defaults:
       run:
         shell: pwsh
@@ -133,8 +143,8 @@ jobs:
       - name: Create virtual environment and install dependencies
         run: |
           python -m venv .venv
-          .venv\Scripts\python.exe -m pip install --upgrade pip
-          .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m pip install -e . pyinstaller
 
       - name: Build React console
         run: .\scripts\build_ui.ps1
