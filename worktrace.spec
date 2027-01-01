@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for WorkTrace (single-exe shared-runtime bundle)."""
 
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_data_files
 
 datas = [
@@ -46,6 +48,9 @@ a = Analysis(
     excludes=[],
     noarchive=False,
 )
+
+# RapidOCR uses still images, never OpenCV's optional video decoder.
+a.binaries = [entry for entry in a.binaries if not Path(entry[0]).match('cv2/opencv_videoio_ffmpeg*.dll')]
 
 pyz = PYZ(a.pure)
 

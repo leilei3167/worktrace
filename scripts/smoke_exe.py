@@ -22,6 +22,9 @@ def verify_bundle_dir(exe_path: Path) -> None:
     """Assert the bundle directory contains only the single WorkTrace.exe executable."""
     if not exe_path.is_file() or exe_path.name != "WorkTrace.exe":
         raise AssertionError(f"Expected WorkTrace.exe at {exe_path}")
+    plugins = (exe_path.parent / "_internal" / "cv2").glob("opencv_videoio_ffmpeg*.dll")
+    for plugin in plugins:
+        raise AssertionError(f"Unexpected video plugin: {plugin.name}")
     exe_files = sorted(p.name for p in exe_path.parent.glob("*.exe") if p.is_file())
     if "WorkTrace-mcp.exe" in exe_files:
         raise AssertionError(f"Legacy WorkTrace-mcp.exe found in {exe_path.parent}: {exe_files}")
@@ -39,7 +42,10 @@ def parse_tools_from_mcp_stdout(stdout: str) -> set[str]:
         line = raw_line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Invalid JSON in --mcp-stdio response") from exc
         if isinstance(msg, dict) and msg.get("id") == 2:
             result = msg.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("tools"), list):

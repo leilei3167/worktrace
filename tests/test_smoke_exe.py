@@ -31,6 +31,17 @@ def test_verify_bundle_dir_accepts_single_worktrace_exe(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_bundle_excludes_unused_video_plugin(tmp_path: Path) -> None:
+    exe = tmp_path / "WorkTrace.exe"
+    exe.write_bytes(b"MZ")
+    plugin = tmp_path / "_internal" / "cv2" / "opencv_videoio_ffmpeg510_64.dll"
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
+    with pytest.raises(AssertionError, match="opencv_videoio"):
+        verify_bundle_dir(exe)
+
+
+@pytest.mark.unit
 def test_verify_bundle_dir_rejects_missing_exe(tmp_path: Path) -> None:
     with pytest.raises(AssertionError, match="WorkTrace.exe"):
         verify_bundle_dir(tmp_path / "WorkTrace.exe")
