@@ -1,0 +1,2 @@
+ts	phase	decision	why	evidence	result
+2027-01-01T11:22:54Z	baseline	在独立分支迁移控制台	保留可运行的旧版供对照，检查日志写到仓库外	d838c94	check.ps1 passed
