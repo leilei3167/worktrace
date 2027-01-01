@@ -16,64 +16,94 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+          cache: pip
+      - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Create virtual environment and install dependencies
+      - name: Verify version and static guards
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python scripts/bump_version.py --check --tag $env:GITHUB_REF_NAME
+          } else {
+            python scripts/bump_version.py --check
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/secret_guard.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/ui_guard.py
+
+      - name: Install Python dependencies and lint
         run: |
           python -m venv .venv
-          .venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .venv\Scripts\python.exe -m pip install -e ".[dev]" pyinstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .venv\Scripts\python.exe -m ruff check worktrace tests scripts
 
-      - name: Verify tag matches package version
-        run: |
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            .venv\Scripts\python.exe scripts/bump_version.py --check `
-              --tag "${{ github.ref_name }}"
-          } else {
-            .venv\Scripts\python.exe scripts/bump_version.py --check
-          }
+      - name: Build React console once
+        run: .\scripts\build_ui.ps1
 
-      - name: Install browser for console checks
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: playwright-win-${{ hashFiles('frontend/package-lock.json') }}
+
+      - name: Ensure Playwright Chromium is installed
         working-directory: frontend
-        run: |
-          npm.cmd ci
-          npx.cmd playwright install chromium
+        run: npx.cmd playwright install chromium
 
-      - name: Run full verification suite
-        run: .\scripts\check.ps1
-
-      - name: Build Windows portable release
+      - name: Run tests and packaging in parallel
+        env:
+          PYTHONUTF8: "1"
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ($tag -match '^v(.+)$') {
-            .\build_exe.ps1 -Version $Matches[1] -SkipUiBuild
-          } else {
-            .\build_exe.ps1 -SkipUiBuild
+          $jobs = @(
+            Start-Job -Name pytest -WorkingDirectory $PWD -ScriptBlock {
+              .\.venv\Scripts\python.exe -m pytest -v --tb=short
+              if ($LASTEXITCODE) { throw "pytest failed" }
+            }
+            Start-Job -Name frontend -WorkingDirectory $PWD -ScriptBlock {
+              Set-Location frontend -ErrorAction Stop
+              npm.cmd test
+              if ($LASTEXITCODE) { throw "Vitest failed" }
+              npm.cmd run e2e
+              if ($LASTEXITCODE) { throw "Playwright failed" }
+            }
+            Start-Job -Name package -WorkingDirectory $PWD -ScriptBlock {
+              $ErrorActionPreference = 'Stop'
+              .\build_exe.ps1 -SkipUiBuild
+              if ($LASTEXITCODE) { throw "Build failed" }
+            }
+          )
+          $jobs | Wait-Job | Out-Null
+          foreach ($job in $jobs) {
+            Write-Host "::group::$($job.Name) $($job.State)"
+            Receive-Job $job -ErrorAction Continue
+            Write-Host '::endgroup::'
+          }
+          $failed = $jobs | Where-Object State -ne Completed
+          if ($jobs.Count -ne 3 -or $failed) {
+            throw 'Release checks failed'
           }
 
-      - name: Smoke test WorkTrace.exe
-        run: .venv\Scripts\python.exe scripts/smoke_exe.py `
+      - name: Smoke test packaged application
+        run: |
+          .\.venv\Scripts\python.exe scripts/smoke_exe.py `
             --exe .\dist\WorkTrace\WorkTrace.exe --port 18999
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: success() && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/WorkTrace-v*.zip
+            dist/WorkTrace-${{ github.ref_name }}-windows-x64.zip
             dist/SHA256SUMS.txt

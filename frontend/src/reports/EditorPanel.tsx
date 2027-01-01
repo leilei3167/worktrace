@@ -39,9 +39,44 @@ const reportUrlTransform: UrlTransform = (url, key, node) => {
   return defaultUrlTransform(url)
 }
 
+function isClosingFence(line: string, fenceChar: string, fenceLen: number): boolean {
+  const match = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)
+  return Boolean(match && match[1][0] === fenceChar && match[1].length >= fenceLen)
+}
+
+function stripIndent(line: string, indent: number): string {
+  let removed = 0
+  while (removed < indent && line[removed] === ' ') removed += 1
+  return removed === 0 ? line : line.slice(removed)
+}
+
+function unwrapMarkdownFence(raw: string): string {
+  const lines = raw.split(/\r\n|\r|\n/)
+  const start = lines.findIndex((line) => line.trim() !== '')
+  if (start === -1) return raw
+
+  const openMatch = lines[start].match(/^( {0,3})(`{3,}|~{3,})[ \t]*([^\s]+)[ \t]*$/)
+  const lang = openMatch?.[3].toLowerCase()
+  if (!openMatch || (lang !== 'markdown' && lang !== 'md')) return raw
+
+  let end = lines.length - 1
+  while (end > start && lines[end].trim() === '') end -= 1
+  const fenceChar = openMatch[2][0]
+  const fenceLen = openMatch[2].length
+  if (end <= start + 1 || !isClosingFence(lines[end], fenceChar, fenceLen)) return raw
+
+  // 若中间已出现可闭合外层围栏的行，说明存在多个块或围栏外正文，保留原文。
+  const innerLines = lines.slice(start + 1, end)
+  if (innerLines.some((line) => isClosingFence(line, fenceChar, fenceLen))) return raw
+
+  const indent = openMatch[1].length
+  return innerLines.map((line) => stripIndent(line, indent)).join('\n')
+}
+
 export function EditorPanel(props: EditorPanelProps) {
   const [mode, setMode] = useState<EditorMode>('edit')
   const hasContent = props.markdown.trim() !== ''
+  const previewMarkdown = mode === 'preview' ? unwrapMarkdownFence(props.markdown) : props.markdown
 
   return (
     <div className="panel rep-workspace">
@@ -99,7 +134,7 @@ export function EditorPanel(props: EditorPanelProps) {
                 },
               }}
             >
-              {props.markdown}
+              {previewMarkdown}
             </ReactMarkdown>
           )}
           {!hasContent && !props.streaming && <p className="muted">暂无内容</p>}

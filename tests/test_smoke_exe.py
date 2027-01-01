@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.smoke_exe import (
+    _smoke_mcp_stdio,
     get_expected_mcp_tools,
     parse_tools_from_mcp_stdout,
     verify_bundle_dir,
@@ -28,6 +29,17 @@ def test_verify_bundle_dir_accepts_single_worktrace_exe(tmp_path: Path) -> None:
     exe = tmp_path / "WorkTrace.exe"
     exe.write_bytes(b"MZ")
     verify_bundle_dir(exe)
+
+
+@pytest.mark.unit
+def test_bundle_excludes_unused_video_plugin(tmp_path: Path) -> None:
+    exe = tmp_path / "WorkTrace.exe"
+    exe.write_bytes(b"MZ")
+    plugin = tmp_path / "_internal" / "cv2" / "opencv_videoio_ffmpeg510_64.dll"
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
+    with pytest.raises(AssertionError, match="opencv_videoio"):
+        verify_bundle_dir(exe)
 
 
 @pytest.mark.unit
@@ -82,6 +94,35 @@ def test_parse_tools_from_mcp_stdout_raises_on_missing_or_malformed() -> None:
         parse_tools_from_mcp_stdout('{"jsonrpc":"2.0","id":1,"result":{}}\n')
     with pytest.raises(ValueError):
         parse_tools_from_mcp_stdout("not-json-at-all\n")
+
+
+def test_stdio_smoke_waits_for_handshake_before_sending_more(tmp_path: Path):
+    import asyncio
+    import sys
+    from unittest.mock import patch
+
+    server = tmp_path / 'server.py'
+    server.write_text('''import json, sys, threading
+assert json.loads(input())['method'] == 'initialize'
+received = threading.Event()
+def read_next():
+    input()
+    received.set()
+threading.Thread(target=read_next, daemon=True).start()
+if received.wait(0.2):
+    sys.exit(2)
+print(json.dumps({'jsonrpc':'2.0', 'id':1, 'result':{}}), flush=True)
+assert received.wait(3)
+assert json.loads(input())['method'] == 'tools/list'
+print(json.dumps({'jsonrpc':'2.0', 'id':2, 'result':{'tools':[{'name':'demo'}]}}), flush=True)
+''', encoding='utf-8')
+    launch = asyncio.create_subprocess_exec
+
+    async def run_fixture(*args, **kwargs):
+        return await launch(sys.executable, str(server), **kwargs)
+
+    with patch('asyncio.create_subprocess_exec', run_fixture):
+        _smoke_mcp_stdio(Path(sys.executable), tmp_path, {'demo'}, timeout=5)
 
 
 @pytest.mark.unit
