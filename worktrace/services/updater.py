@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ import time
 import urllib.parse
 import zipfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -28,6 +30,168 @@ _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 _TAG_LOCATION_RE = re.compile(r"/releases/tag/([^/?#]+)")
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[*]?(.+?)\s*$")
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", re.IGNORECASE)
+_RESUME_META_VERSION = 1
+
+
+class _ResumableDownloadError(RuntimeError):
+    """Transient download failure where validated partial data may be kept."""
+
+
+class _DiscardPartError(RuntimeError):
+    """Integrity, protocol, or non-resumable failure requiring partial cleanup."""
+
+
+@dataclass(frozen=True)
+class _ResumeMetadata:
+    asset_url: str
+    asset_name: str
+    expected_sha256: str
+    total_bytes: int = 0
+    etag: str = ""
+    last_modified: str = ""
+
+
+@dataclass(frozen=True)
+class _ContentRange:
+    start: int
+    end: int
+    total: int
+
+
+def _parse_content_range(header_value: Optional[str]) -> Optional[_ContentRange]:
+    if not header_value:
+        return None
+    m = _CONTENT_RANGE_RE.match(header_value)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = int(m.group(3))
+    if total <= 0 or start < 0 or end < start or end >= total:
+        return None
+    return _ContentRange(start=start, end=end, total=total)
+
+
+def _select_if_range(meta: _ResumeMetadata) -> Optional[str]:
+    etag = meta.etag.strip()
+    # RFC 9110 forbids weak entity tags in If-Range.
+    if etag and not etag.startswith(("W/", "w/")):
+        return etag
+    last_modified = meta.last_modified.strip()
+    if last_modified:
+        return last_modified
+    return None
+
+
+def _validate_partial_response(
+    *,
+    content_range_header: Optional[str],
+    content_length_header: Optional[str],
+    content_encoding_header: Optional[str],
+    resp_etag: str,
+    resp_last_modified: str,
+    expected_offset: int,
+    meta: _ResumeMetadata,
+) -> _ContentRange:
+    encoding = (content_encoding_header or "").strip().lower()
+    if encoding and encoding != "identity":
+        raise _DiscardPartError("断点续传响应包含不支持的内容编码，已清理缓存")
+    cr = _parse_content_range(content_range_header)
+    if cr is None:
+        raise _DiscardPartError("断点续传响应缺少有效的 Content-Range，已清理缓存")
+    if cr.start != expected_offset or cr.end != cr.total - 1:
+        raise _DiscardPartError("断点续传 Content-Range 范围不匹配，已清理缓存")
+    if meta.total_bytes > 0 and cr.total != meta.total_bytes:
+        raise _DiscardPartError("断点续传远端文件大小变化，已清理缓存")
+    if content_length_header is not None:
+        raw_cl = content_length_header.strip()
+        if not raw_cl.isdigit() or int(raw_cl) != (cr.end - cr.start + 1):
+            raise _DiscardPartError("断点续传 Content-Length 与 Content-Range 不一致，已清理缓存")
+    if meta.etag and resp_etag and resp_etag != meta.etag:
+        raise _DiscardPartError("远端更新包 ETag 已变化，已清理缓存")
+    if (
+        not meta.etag
+        and meta.last_modified
+        and resp_last_modified
+        and resp_last_modified != meta.last_modified
+    ):
+        raise _DiscardPartError("远端更新包 Last-Modified 已变化，已清理缓存")
+    return cr
+
+
+def _load_resume_metadata(meta_path: Path) -> Optional[_ResumeMetadata]:
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != _RESUME_META_VERSION:
+        return None
+    asset_url = raw.get("asset_url")
+    asset_name = raw.get("asset_name")
+    expected_sha256 = raw.get("expected_sha256")
+    total_bytes = raw.get("total_bytes", 0)
+    etag = raw.get("etag", "")
+    last_modified = raw.get("last_modified", "")
+    if (
+        not isinstance(asset_url, str)
+        or not asset_url
+        or not isinstance(asset_name, str)
+        or not asset_name
+        or not isinstance(expected_sha256, str)
+        or len(expected_sha256) != 64
+        or isinstance(total_bytes, bool)
+        or not isinstance(total_bytes, int)
+        or total_bytes < 0
+        or not isinstance(etag, str)
+        or not isinstance(last_modified, str)
+    ):
+        return None
+    return _ResumeMetadata(
+        asset_url=asset_url,
+        asset_name=asset_name,
+        expected_sha256=expected_sha256.lower(),
+        total_bytes=total_bytes,
+        etag=etag,
+        last_modified=last_modified,
+    )
+
+
+def _save_resume_metadata(meta_path: Path, meta: _ResumeMetadata) -> None:
+    payload = {
+        "version": _RESUME_META_VERSION,
+        "asset_url": meta.asset_url,
+        "asset_name": meta.asset_name,
+        "expected_sha256": meta.expected_sha256.lower(),
+        "total_bytes": meta.total_bytes,
+        "etag": meta.etag,
+        "last_modified": meta.last_modified,
+    }
+    tmp_path = meta_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(meta_path)
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _cleanup_files(*paths: Path) -> None:
+    for p in paths:
+        try:
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        except OSError:
+            pass
 
 # Note: Do NOT combine DETACHED_PROCESS (0x00000008) with CREATE_NO_WINDOW or powershell.exe.
 # On Windows they are mutually exclusive; from a windowless (console=False) parent process,
@@ -839,9 +1003,11 @@ class UpdateService:
         staging_root.mkdir(parents=True, exist_ok=True)
         zip_path = staging_root / asset_name
         part_path = staging_root / (asset_name + ".part")
+        meta_path = staging_root / (asset_name + ".part.meta.json")
+        meta_tmp_path = meta_path.with_suffix(".tmp")
 
         headers = {"User-Agent": f"WorkTrace/{self.current_version}"}
-        hasher = hashlib.sha256()
+        can_preserve_part = bool(checksum_url)
 
         try:
             with httpx.Client(
@@ -850,43 +1016,224 @@ class UpdateService:
                 trust_env=True,
                 headers=headers,
             ) as client:
-                with client.stream("GET", asset_url) as resp:
-                    if resp.status_code != 200:
-                        raise RuntimeError(f"下载失败: HTTP {resp.status_code}")
-                    content_len = resp.headers.get("content-length")
-                    total_bytes = int(content_len) if content_len and content_len.isdigit() else 0
+                expected_sha256: Optional[str] = None
+                if checksum_url:
+                    cs_resp = client.get(checksum_url)
+                    if cs_resp.status_code in (429, 500, 502, 503, 504):
+                        raise _ResumableDownloadError(
+                            f"获取 SHA256 校验文件失败: HTTP {cs_resp.status_code}"
+                        )
+                    if cs_resp.status_code != 200:
+                        raise _DiscardPartError("SHA256 校验失败，已中止更新")
+                    expected_sha256 = parse_sha256sums(cs_resp.text, asset_name)
+                    if not expected_sha256:
+                        raise _DiscardPartError("SHA256 校验失败，已中止更新")
+
+                resume_meta: Optional[_ResumeMetadata] = None
+                resume_offset = 0
+                already_complete = False
+
+                if expected_sha256:
+                    loaded = _load_resume_metadata(meta_path)
+                    if (
+                        loaded is not None
+                        and loaded.asset_url == asset_url
+                        and loaded.asset_name == asset_name
+                        and loaded.expected_sha256 == expected_sha256
+                        and part_path.is_file()
+                        and not part_path.is_symlink()
+                    ):
+                        existing_size = part_path.stat().st_size
+                        if existing_size == 0 or (
+                            loaded.total_bytes > 0 and existing_size > loaded.total_bytes
+                        ):
+                            _cleanup_files(part_path, meta_path, meta_tmp_path)
+                        elif loaded.total_bytes > 0 and existing_size == loaded.total_bytes:
+                            resume_meta = loaded
+                            resume_offset = existing_size
+                            already_complete = True
+                        else:
+                            resume_meta = loaded
+                            resume_offset = existing_size
+                    else:
+                        _cleanup_files(part_path, meta_path, meta_tmp_path)
+                else:
+                    can_preserve_part = False
+                    _cleanup_files(part_path, meta_path, meta_tmp_path)
+
+                if already_complete and resume_meta is not None:
                     with self._lock:
-                        self._total_bytes = total_bytes
-
-                    downloaded = 0
-                    with open(part_path, "wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            hasher.update(chunk)
-                            downloaded += len(chunk)
-                            pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                        self._downloaded_bytes = resume_offset
+                        self._total_bytes = resume_meta.total_bytes
+                        self._progress_pct = 99.0
+                else:
+                    for _attempt in range(2):
+                        req_headers: dict[str, str] = {"Accept-Encoding": "identity"}
+                        if resume_offset > 0 and resume_meta is not None:
+                            req_headers["Range"] = f"bytes={resume_offset}-"
+                            if_range = _select_if_range(resume_meta)
+                            if if_range:
+                                req_headers["If-Range"] = if_range
                             with self._lock:
-                                self._downloaded_bytes = downloaded
-                                self._progress_pct = min(99.0, pct) if total_bytes > 0 else 0.0
+                                self._downloaded_bytes = resume_offset
+                                self._total_bytes = resume_meta.total_bytes
+                                self._progress_pct = (
+                                    min(99.0, resume_offset / resume_meta.total_bytes * 100.0)
+                                    if resume_meta.total_bytes > 0
+                                    else 0.0
+                                )
 
-                if part_path.exists():
-                    part_path.replace(zip_path)
+                        with client.stream("GET", asset_url, headers=req_headers) as resp:
+                            status = resp.status_code
 
-                actual_sha256 = hasher.hexdigest().lower()
+                            if status == 416 and resume_offset > 0:
+                                _cleanup_files(part_path, meta_path, meta_tmp_path, zip_path)
+                                resume_offset = 0
+                                resume_meta = None
+                                with self._lock:
+                                    self._downloaded_bytes = 0
+                                    self._total_bytes = 0
+                                    self._progress_pct = 0.0
+                                continue
+
+                            if status == 206:
+                                if resume_offset <= 0 or resume_meta is None:
+                                    raise _DiscardPartError("收到非预期的 HTTP 206 响应，已清理缓存")
+                                resp_etag = (resp.headers.get("etag") or "").strip()
+                                resp_last_mod = (resp.headers.get("last-modified") or "").strip()
+                                cr = _validate_partial_response(
+                                    content_range_header=resp.headers.get("content-range"),
+                                    content_length_header=resp.headers.get("content-length"),
+                                    content_encoding_header=resp.headers.get("content-encoding"),
+                                    resp_etag=resp_etag,
+                                    resp_last_modified=resp_last_mod,
+                                    expected_offset=resume_offset,
+                                    meta=resume_meta,
+                                )
+                                total_bytes = cr.total
+                                expected_response_bytes = cr.end - cr.start + 1
+                                updated_meta = _ResumeMetadata(
+                                    asset_url=asset_url,
+                                    asset_name=asset_name,
+                                    expected_sha256=expected_sha256 or "",
+                                    total_bytes=total_bytes,
+                                    etag=resp_etag or resume_meta.etag,
+                                    last_modified=resp_last_mod or resume_meta.last_modified,
+                                )
+                                _save_resume_metadata(meta_path, updated_meta)
+                                with self._lock:
+                                    self._total_bytes = total_bytes
+                                    self._downloaded_bytes = resume_offset
+                                    self._progress_pct = min(
+                                        99.0, resume_offset / total_bytes * 100.0
+                                    )
+
+                                received_this_response = 0
+                                downloaded = resume_offset
+                                with open(part_path, "r+b") as fh:
+                                    fh.seek(resume_offset)
+                                    fh.truncate(resume_offset)
+                                    for chunk in resp.iter_bytes():
+                                        if not chunk:
+                                            continue
+                                        received_this_response += len(chunk)
+                                        if received_this_response > expected_response_bytes:
+                                            raise _DiscardPartError(
+                                                "断点续传响应字节超出预期范围，已清理缓存"
+                                            )
+                                        fh.write(chunk)
+                                        downloaded = resume_offset + received_this_response
+                                        with self._lock:
+                                            self._downloaded_bytes = downloaded
+                                            self._progress_pct = min(
+                                                99.0, downloaded / total_bytes * 100.0
+                                            )
+
+                                if (
+                                    received_this_response < expected_response_bytes
+                                    or downloaded < total_bytes
+                                ):
+                                    raise _ResumableDownloadError(
+                                        "下载中断，已保留已完成部分，可重试续传"
+                                    )
+                                break
+
+                            if status == 200:
+                                raw_cl = resp.headers.get("content-length")
+                                if raw_cl is not None:
+                                    stripped_cl = raw_cl.strip()
+                                    if not stripped_cl.isdigit():
+                                        raise _DiscardPartError("服务器返回无效的 Content-Length")
+                                    total_bytes = int(stripped_cl)
+                                else:
+                                    total_bytes = 0
+
+                                resp_etag = (resp.headers.get("etag") or "").strip()
+                                resp_last_mod = (resp.headers.get("last-modified") or "").strip()
+                                if expected_sha256:
+                                    _save_resume_metadata(
+                                        meta_path,
+                                        _ResumeMetadata(
+                                            asset_url=asset_url,
+                                            asset_name=asset_name,
+                                            expected_sha256=expected_sha256,
+                                            total_bytes=total_bytes,
+                                            etag=resp_etag,
+                                            last_modified=resp_last_mod,
+                                        ),
+                                    )
+                                else:
+                                    _cleanup_files(meta_path, meta_tmp_path)
+
+                                with self._lock:
+                                    self._total_bytes = total_bytes
+                                    self._downloaded_bytes = 0
+                                    self._progress_pct = 0.0
+
+                                downloaded = 0
+                                with open(part_path, "wb") as fh:
+                                    for chunk in resp.iter_bytes():
+                                        if not chunk:
+                                            continue
+                                        if total_bytes > 0 and downloaded + len(chunk) > total_bytes:
+                                            raise _DiscardPartError(
+                                                "下载数据超出声明大小，已清理缓存"
+                                            )
+                                        fh.write(chunk)
+                                        downloaded += len(chunk)
+                                        pct = (
+                                            (downloaded / total_bytes * 100.0)
+                                            if total_bytes > 0
+                                            else 0.0
+                                        )
+                                        with self._lock:
+                                            self._downloaded_bytes = downloaded
+                                            self._progress_pct = (
+                                                min(99.0, pct) if total_bytes > 0 else 0.0
+                                            )
+
+                                if total_bytes > 0 and downloaded < total_bytes:
+                                    raise _ResumableDownloadError(
+                                        "下载中断，已保留已完成部分，可重试续传"
+                                    )
+                                break
+
+                            if status in (429, 500, 502, 503, 504):
+                                raise _ResumableDownloadError(f"下载失败: HTTP {status}")
+                            raise _DiscardPartError(f"下载失败: HTTP {status}")
 
                 with self._lock:
                     self._state = "verifying"
                     self._progress_pct = 99.0
 
-                if checksum_url:
-                    cs_resp = client.get(checksum_url)
-                    if cs_resp.status_code != 200:
-                        raise RuntimeError("SHA256 校验失败，已中止更新")
-                    expected = parse_sha256sums(cs_resp.text, asset_name)
-                    if not expected or expected.lower() != actual_sha256:
-                        raise RuntimeError("SHA256 校验失败，已中止更新")
+                if expected_sha256:
+                    actual_sha256 = _sha256_file(part_path)
+                    if actual_sha256 != expected_sha256:
+                        raise _DiscardPartError("SHA256 校验失败，已中止更新")
+
+                if part_path.exists():
+                    part_path.replace(zip_path)
+                _cleanup_files(meta_path, meta_tmp_path)
 
             extracted_app_dir = safe_extract_zip(zip_path, staging_root / "extracted")
             with self._lock:
@@ -895,14 +1242,25 @@ class UpdateService:
                 self._staged_app_dir = str(extracted_app_dir)
                 self._progress_pct = 100.0
                 self._last_error = ""
+        except (_ResumableDownloadError, httpx.TransportError, httpx.StreamError) as exc:
+            logger.warning("Update download interrupted: %s", exc)
+            keep_partial = (
+                can_preserve_part
+                and part_path.is_file()
+                and not part_path.is_symlink()
+                and part_path.stat().st_size > 0
+                and meta_path.is_file()
+            )
+            if keep_partial:
+                _cleanup_files(meta_tmp_path, zip_path)
+            else:
+                _cleanup_files(part_path, meta_path, meta_tmp_path, zip_path)
+            with self._lock:
+                self._state = "error"
+                self._last_error = str(exc)
         except Exception as exc:
             logger.warning("Update download/stage failed: %s", exc)
-            for p in (part_path, zip_path):
-                try:
-                    if p.exists():
-                        p.unlink()
-                except OSError:
-                    pass
+            _cleanup_files(part_path, meta_path, meta_tmp_path, zip_path)
             with self._lock:
                 self._state = "error"
                 self._last_error = str(exc)
