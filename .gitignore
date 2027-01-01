@@ -15,3 +15,7 @@ config.json
 .pytest_cache/
 .coverage
 coverage_summary.txt
+node_modules/
+frontend/test-results/
+frontend/playwright-report/
+worktrace/web/static/ui/
