@@ -30,6 +30,7 @@ mod schema;
 mod search;
 mod service;
 mod storage;
+mod timeline;
 mod window_gate;
 
 #[derive(Parser)]
@@ -157,6 +158,7 @@ async fn main() -> io::Result<()> {
         ))
         .merge(library::routes(db.clone()))
         .merge(detail::routes(db.clone()))
+        .merge(timeline::routes(db.clone()))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
