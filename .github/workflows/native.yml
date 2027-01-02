@@ -71,6 +71,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_mcp_library --exe native/target/release/WorkTrace.exe
       - name: Test isolated settings and legacy onboarding persistence
         run: python -X utf8 -m scripts.smoke_native_settings --exe native/target/release/WorkTrace.exe
+      - name: Compare configured and historical AI tool catalogs
+        run: python -X utf8 -m scripts.smoke_native_ai_source_list --exe native/target/release/WorkTrace.exe
       - name: Compare raw activity timeline and browser filters
         run: python -X utf8 -m scripts.smoke_native_timeline --exe native/target/release/WorkTrace.exe --browser
       - name: Compare compact timeline over both MCP transports

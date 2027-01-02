@@ -14,6 +14,7 @@ use clap::{ArgGroup, Parser};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+mod ai_sources;
 mod capture;
 mod codex_import;
 mod config;
@@ -268,6 +269,7 @@ async fn main() -> io::Result<()> {
         .merge(report_http::routes(db.clone(), write_routes.clone()))
         .merge(data_maintenance::routes(write_routes.clone()))
         .merge(library::routes(db.clone()))
+        .merge(ai_sources::routes(db.clone()))
         .merge(memory::routes(db.clone(), write_routes.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))

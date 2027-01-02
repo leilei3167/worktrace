@@ -38,17 +38,21 @@ fn defaults() -> &'static Value {
     })
 }
 
+pub(crate) fn read_effective_settings(directory: &std::path::Path) -> io::Result<Value> {
+    let mut settings = settings_file::read_directory(directory)?;
+    if !normalize(&mut settings, &defaults()["config"]) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(settings)
+}
+
 async fn get_settings(State(state): State<Settings>) -> Response {
     let result = tokio::task::spawn_blocking(move || {
         let _update = state
             .updates
             .lock()
             .map_err(|_| io::Error::other("lock failed"))?;
-        let mut settings = settings_file::read_directory(&state.data_dir)?;
-        if !normalize(&mut settings, &defaults()["config"]) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok::<_, io::Error>(settings)
+        read_effective_settings(&state.data_dir)
     })
     .await;
 
