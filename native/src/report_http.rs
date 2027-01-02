@@ -308,6 +308,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rusqlite::Connection;
@@ -319,13 +320,15 @@ mod tests {
 
     impl HistoryCopy {
         fn new() -> Self {
+            static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "worktrace-report-http-{}-{nonce}",
-                std::process::id()
+                "worktrace-report-http-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
             ));
             fs::create_dir(&path).unwrap();
             let fixture = Self(path.canonicalize().unwrap());

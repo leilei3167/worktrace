@@ -21,6 +21,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用互相独立的历史副本走完整会话，并与 R01 的历史日报对照。其余工具和提示词尚未接入。
 
+`--init-copy --data-dir <已存在的空目录>` 可创建与旧版兼容的空 SQLite 数据库和隔离写入标记，不运行 Python 或服务器。它不接受已有内容的目录，也不会迁移或覆盖任何旧库。
+
 `scripts.smoke_native_window` 用临时合成库检查 Windows 采集的启停边界。实验参数 `--capture-process` 只接受明确放行的可执行文件名。它要求隔离写入标记，尊重旧配置的窗口开关和进程拒采列表，不读取标题、按键或剪贴板。冒烟核对标记、并发写入拒绝、暂停和恢复。真正的前台应用切换仍需在隔离 Windows 会话验收。
 
 手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。目前 `/api/report` 仅提供手工编辑所需的能力状态，不返回生成内容；模型生成仍未接入。

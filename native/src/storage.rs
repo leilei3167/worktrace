@@ -1,8 +1,22 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
+
+const COPY_MARKER: &str = ".worktrace-native-copy";
+const MARKER_CONTENT: &[u8] = b"worktrace-native-isolated-copy-v1\n";
+
+pub fn initialize_copy(directory: &Path) -> io::Result<()> {
+    if directory.read_dir()?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "--init-copy requires an empty directory",
+        ));
+    }
+    crate::schema::create_new_database(&directory.join("worktrace.db"))?;
+    File::create_new(directory.join(COPY_MARKER))?.write_all(MARKER_CONTENT)
+}
 
 #[derive(Clone)]
 pub struct ReadDb(PathBuf);
@@ -32,12 +46,11 @@ impl ReadDb {
     }
 
     pub fn acquire_write_lease(&self) -> io::Result<WriteLease> {
-        const CONTENT: &[u8] = b"worktrace-native-isolated-copy-v1\n";
         let directory = self
             .0
             .parent()
             .expect("ReadDb always has a parent directory");
-        let marker = directory.join(".worktrace-native-copy");
+        let marker = directory.join(COPY_MARKER);
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -59,9 +72,9 @@ impl ReadDb {
         }
         let mut content = Vec::new();
         (&mut file)
-            .take(CONTENT.len() as u64 + 1)
+            .take(MARKER_CONTENT.len() as u64 + 1)
             .read_to_end(&mut content)?;
-        if content != CONTENT {
+        if content != MARKER_CONTENT {
             return Err(io::Error::other("Invalid isolated write marker"));
         }
         Ok(WriteLease {
