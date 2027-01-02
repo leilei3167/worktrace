@@ -1,10 +1,17 @@
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
 #[derive(Clone)]
 pub struct ReadDb(PathBuf);
+
+pub struct WriteLease {
+    database_path: PathBuf,
+    _database: File,
+    _marker: File,
+}
 
 impl ReadDb {
     pub fn in_directory(data_dir: &Path) -> io::Result<Self> {
@@ -22,5 +29,84 @@ impl ReadDb {
             &self.0,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
+    }
+
+    pub fn acquire_write_lease(&self) -> io::Result<WriteLease> {
+        const CONTENT: &[u8] = b"worktrace-native-isolated-copy-v1\n";
+        let directory = self
+            .0
+            .parent()
+            .expect("ReadDb always has a parent directory");
+        let marker = directory.join(".worktrace-native-copy");
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let mut file = options.open(&marker).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(error.kind(), "Writing requires an isolated write marker")
+            } else {
+                io::Error::new(error.kind(), "Cannot acquire the isolated write marker")
+            }
+        })?;
+        if marker.canonicalize()?.parent() != Some(directory) {
+            return Err(io::Error::other(
+                "The isolated write marker must be inside --data-dir",
+            ));
+        }
+        let mut content = Vec::new();
+        (&mut file)
+            .take(CONTENT.len() as u64 + 1)
+            .read_to_end(&mut content)?;
+        if content != CONTENT {
+            return Err(io::Error::other("Invalid isolated write marker"));
+        }
+        Ok(WriteLease {
+            database_path: self.0.clone(),
+            _database: hold_unlinked_database(&self.0)?,
+            _marker: file,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn hold_unlinked_database(path: &Path) -> io::Result<File> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { info.assume_init() }.nNumberOfLinks != 1 {
+        return Err(io::Error::other("Cannot write a hard-linked database"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn hold_unlinked_database(_path: &Path) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+impl WriteLease {
+    pub fn connect(&self) -> rusqlite::Result<Connection> {
+        let connection = Connection::open_with_flags(
+            &self.database_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(500))?;
+        Ok(connection)
     }
 }

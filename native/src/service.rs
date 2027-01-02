@@ -1,19 +1,51 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use std::time::Duration;
+
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Local, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::capture::WindowCapture;
 use crate::dashboard;
 use crate::history::{self, ReportFilter};
 use crate::search::{self, SearchFilter};
 use crate::storage::ReadDb;
 
 type ApiError = (StatusCode, &'static str);
+
+#[derive(Clone)]
+struct ServiceState {
+    db: ReadDb,
+    capture: Option<WindowCapture>,
+}
+
+impl ServiceState {
+    async fn collection_status(&self) -> Value {
+        match &self.capture {
+            Some(capture) => capture.status().await,
+            None => json!({"collectors": {}, "privacy_paused": null}),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct PauseRequest {
+    minutes: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    version: &'static str,
+    runtime: &'static str,
+    mode: &'static str,
+    #[serde(flatten)]
+    collection: Value,
+}
 
 #[derive(Deserialize)]
 struct DashboardQuery {
@@ -27,17 +59,61 @@ struct DashboardResponse {
     status: Value,
 }
 
-pub fn routes(db: ReadDb) -> Router {
+pub fn routes(db: ReadDb, capture: Option<WindowCapture>) -> Router {
     Router::new()
+        .route("/api/status", get(status))
+        .route("/api/control/pause", post(pause))
+        .route("/api/control/resume", post(resume))
         .route("/api/reports", get(reports))
         .route("/api/reports/{report_id}", get(report_detail))
         .route("/api/search", get(search_records))
         .route("/api/dashboard", get(dashboard_for_day))
-        .with_state(db)
+        .with_state(ServiceState { db, capture })
+}
+
+async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
+    Json(StatusResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        runtime: "rust",
+        mode: if state.capture.is_some() {
+            "window_capture"
+        } else {
+            "read_only"
+        },
+        collection: state.collection_status().await,
+    })
+}
+
+async fn pause(State(state): State<ServiceState>, request: Option<Json<PauseRequest>>) -> Response {
+    let Some(capture) = state.capture else {
+        return error((StatusCode::CONFLICT, "Window capture is not enabled"));
+    };
+    let minutes = request
+        .and_then(|request| request.0.minutes)
+        .unwrap_or(30.0);
+    if !(0.1..=1440.0).contains(&minutes) {
+        return error((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "minutes must be between 0.1 and 1440",
+        ));
+    }
+    Json(
+        capture
+            .set_pause(Some(Duration::from_secs_f64(minutes * 60.0)))
+            .await,
+    )
+    .into_response()
+}
+
+async fn resume(State(state): State<ServiceState>) -> Response {
+    match state.capture {
+        Some(capture) => Json(capture.set_pause(None).await).into_response(),
+        None => error((StatusCode::CONFLICT, "Window capture is not enabled")),
+    }
 }
 
 async fn dashboard_for_day(
-    State(db): State<ReadDb>,
+    State(state): State<ServiceState>,
     Query(query): Query<DashboardQuery>,
 ) -> Response {
     let now = Local::now();
@@ -57,39 +133,53 @@ async fn dashboard_for_day(
         }
     };
     let offset = *now.offset();
-    match read(db, move |conn| dashboard::dashboard(conn, day, offset)).await {
+    match read(state.db.clone(), move |conn| {
+        dashboard::dashboard(conn, day, offset)
+    })
+    .await
+    {
         Ok(dashboard) => Json(DashboardResponse {
             dashboard,
-            status: json!({"collectors": {}, "privacy_paused": null}),
+            status: state.collection_status().await,
         })
         .into_response(),
         Err(reason) => error(reason),
     }
 }
 
-async fn reports(State(db): State<ReadDb>, Query(filter): Query<ReportFilter>) -> Response {
+async fn reports(
+    State(state): State<ServiceState>,
+    Query(filter): Query<ReportFilter>,
+) -> Response {
     if let Err(reason) = validate_limit(filter.limit) {
         return error(reason);
     }
-    match read(db, move |conn| history::saved_reports(conn, &filter, 100)).await {
+    match read(state.db, move |conn| {
+        history::saved_reports(conn, &filter, 100)
+    })
+    .await
+    {
         Ok(reports) => Json(json!({"count": reports.len(), "reports": reports})).into_response(),
         Err(reason) => error(reason),
     }
 }
 
-async fn report_detail(State(db): State<ReadDb>, Path(id): Path<i64>) -> Response {
-    match read(db, move |conn| history::saved_report(conn, id)).await {
+async fn report_detail(State(state): State<ServiceState>, Path(id): Path<i64>) -> Response {
+    match read(state.db, move |conn| history::saved_report(conn, id)).await {
         Ok(Some(report)) => Json(json!({"ok": true, "report": report})).into_response(),
         Ok(None) => error((StatusCode::NOT_FOUND, "Saved report not found")),
         Err(reason) => error(reason),
     }
 }
 
-async fn search_records(State(db): State<ReadDb>, Query(filter): Query<SearchFilter>) -> Response {
+async fn search_records(
+    State(state): State<ServiceState>,
+    Query(filter): Query<SearchFilter>,
+) -> Response {
     if let Err(reason) = validate_limit(filter.limit) {
         return error(reason);
     }
-    match read(db, move |conn| {
+    match read(state.db, move |conn| {
         search::search(conn, &filter, 50).map(|results| (filter.q, results))
     })
     .await

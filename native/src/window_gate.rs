@@ -79,6 +79,12 @@ impl WindowGate {
     }
 }
 
+pub fn parse_allowed_process(name: &str) -> Result<String, String> {
+    process_key(name)
+        .filter(|key| key.ends_with(".exe"))
+        .ok_or_else(|| "Specify a Windows executable name without a path".to_owned())
+}
+
 fn process_key(name: &str) -> Option<String> {
     (!name.is_empty()
         && name == name.trim()
