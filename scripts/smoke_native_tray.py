@@ -5,6 +5,7 @@ import asyncio
 import ctypes
 import json
 import os
+import socket
 from ctypes import wintypes
 from pathlib import Path
 from subprocess import CREATE_NO_WINDOW
@@ -35,6 +36,18 @@ def own_window(pid: int) -> tuple[ctypes.WinDLL, int]:
         if user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)) and owner.value == pid:
             return user32, hwnd
     raise RuntimeError("Could not find the candidate's isolated tray window")
+
+
+def verify_console(url: str) -> None:
+    with httpx.Client(base_url=url, trust_env=False, headers={"Connection": "close"}) as client:
+        status = client.get("/api/status").raise_for_status().json()
+        assert (status["runtime"], status["mode"], status["report_edits"]) == ("rust", "read_only", False)
+        assert client.post("/api/reports", json={}).status_code == 409
+        assert client.get("/api/status", headers={"Host": "external.example.invalid"}).status_code == 403
+        assert client.get("/api/status", headers={"Origin": "https://external.example.invalid"}).status_code == 403
+        assert "/static/ui/assets/" in client.get("/").raise_for_status().text
+        timeline = client.get("/api/timeline", params={"date": FIXTURE_DATE}).raise_for_status().json()
+        assert timeline["date"] == FIXTURE_DATE and timeline["items"]
 
 
 async def smoke(exe: Path) -> None:
@@ -77,29 +90,16 @@ async def smoke(exe: Path) -> None:
                 url = urlsplit(f"http://{ready['listening']}")
                 assert url.hostname == "127.0.0.1" and url.port and ready["mode"] == "tray"
                 own_window(candidate.pid)
-                async with httpx.AsyncClient(base_url=url.geturl(), trust_env=False) as client:
-                    status = (await client.get("/api/status")).raise_for_status().json()
-                    assert (status["runtime"], status["mode"], status["report_edits"]) == ("rust", "read_only", False)
-                    assert (await client.post("/api/reports", json={})).status_code == 409
-                    assert (await client.get("/api/status", headers={"Host": "external.example.invalid"})).status_code == 403
-                    assert (await client.get("/api/status", headers={"Origin": "https://external.example.invalid"})).status_code == 403
-                    assert "/static/ui/assets/" in (await client.get("/")).raise_for_status().text
-                    timeline = (await client.get("/api/timeline", params={"date": FIXTURE_DATE})).raise_for_status().json()
-                    assert timeline["date"] == FIXTURE_DATE and timeline["items"]
+                await asyncio.to_thread(verify_console, url.geturl())
 
                 user32, hwnd = own_window(candidate.pid)
                 if not user32.PostMessageW(hwnd, WM_COMMAND, EXIT_COMMAND, 0):
                     raise ctypes.WinError(ctypes.get_last_error())
                 assert await candidate.wait() == 0
-                try:
-                    connection = await asyncio.open_connection(url.hostname, url.port)
-                except OSError:
-                    pass
-                else:
-                    _, writer = connection
-                    writer.close()
-                    await writer.wait_closed()
-                    raise RuntimeError("The isolated HTTP listener remained open after tray exit")
+                with socket.socket() as connection:
+                    connection.settimeout(1)
+                    if connection.connect_ex((url.hostname, url.port)) == 0:
+                        raise RuntimeError("The isolated HTTP listener remained open after tray exit")
         finally:
             if candidate.returncode is None:
                 candidate.kill()
