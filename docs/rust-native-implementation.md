@@ -77,6 +77,12 @@ Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜�
 
 窗口标题目前仅通过测试替身核验闸门和存储：没有启用标题的生产入口，不读取真实焦点或标题。替身必须在标题读取前后证明窗口和焦点身份一致、会话未锁定、未发生暂停且明确不是密码控件；否则整条样本不写入。标题先匹配拒采规则，再脱敏后写入事件和全文索引，失败时一同回滚。现有 `--capture-process` 仍只采集进程名。
 
+#### Windows 密码属性验证边界
+
+合成测试只接受明确且受支持的 `VT_BOOL`：`VARIANT_TRUE`（`-1`）表示密码控件，`VARIANT_FALSE`（`0`）表示非密码。属性不受支持、查询失败、类型不符或布尔值非法均为未知，不能授权读取标题。
+
+真实验证须先证明测试子进程绑定到新建的非交互窗口站与私有桌面，且不回退到宿主桌面。随后只对该进程创建并保持不激活的空白普通、密码 Edit 控件，在线程不拥有窗口的 COM 多线程单元（MTA）上用 `ElementFromHandle` 和 `GetCurrentPropertyValueEx(IsPassword, TRUE)` 读取属性；不查当前焦点，不读控件文本，不切换桌面。当前宿主以仅创建新窗口站的方式试验时返回 Win32 183（已有同名站），因此在创建控件及初始化 UI Automation 之前退出，未读取宿主前台或焦点。未保留可运行的实机夹具或新增依赖；当前结果不足以启用生产标题采集。后续需在受控 Windows 会话证明隔离后再验证。
+
 ### 隔离升级演练
 
 `--init-update-lab <新建临时实验根> --baseline-zip <旧Rust包> --expected-sha256 <摘要> --data-copy <停写SQLite副本目录>` 只为演练创建旧槽位和探针库。`--switch-update-lab <实验根> --candidate-zip <可信新Rust包> --expected-sha256 <摘要> --expected-version <版本>` 重新验证后只启动本次测试进程，回环只读探针通过才提交切换。`--recover-update-lab <实验根>` 撤回中断且未提交的切换，不启动程序。演练不写 Windows 自启，不接管已安装程序，也不对真实用户数据库执行迁移。

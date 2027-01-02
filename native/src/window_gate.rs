@@ -32,6 +32,21 @@ pub(crate) enum PasswordState {
 }
 
 #[cfg(test)]
+const VT_BOOL_TAG: u16 = 11;
+
+#[cfg(test)]
+impl PasswordState {
+    // The synthetic snapshot carries only scalar data from an explicitly supported property.
+    const fn from_explicit_property(property: Option<(u16, i16)>) -> Self {
+        match property {
+            Some((VT_BOOL_TAG, -1)) => Self::Password,
+            Some((VT_BOOL_TAG, 0)) => Self::VerifiedSafe,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct FocusState {
     pub owner: WindowOwner,
@@ -210,7 +225,7 @@ mod tests {
     use chrono::{DateTime, FixedOffset};
     use rusqlite::Connection;
 
-    use super::{FocusState, PasswordState, TitleSource, WindowGate, WindowOwner};
+    use super::{FocusState, PasswordState, TitleSource, VT_BOOL_TAG, WindowGate, WindowOwner};
     use crate::platform::ForegroundProcess;
     use crate::privacy::{PrivacyConfig, PrivacyGuard};
 
@@ -292,7 +307,7 @@ mod tests {
     const VERIFIED: FocusState = FocusState {
         owner: OWNER,
         focus: Some(22),
-        password: PasswordState::VerifiedSafe,
+        password: PasswordState::from_explicit_property(Some((VT_BOOL_TAG, 0))),
         unlocked: true,
         paused: false,
         pause_epoch: 0,
@@ -392,7 +407,15 @@ mod tests {
         .unwrap();
         let mut gate = title_gate(privacy);
         let mut db = database();
-        for password in [PasswordState::Unknown, PasswordState::Password] {
+        for (property, expected) in [
+            (None, PasswordState::Unknown),
+            (Some((13, 0)), PasswordState::Unknown), // Reserved unsupported value is not a BOOL.
+            (Some((3, 0)), PasswordState::Unknown),
+            (Some((VT_BOOL_TAG, 1)), PasswordState::Unknown),
+            (Some((VT_BOOL_TAG, -1)), PasswordState::Password),
+        ] {
+            let password = PasswordState::from_explicit_property(property);
+            assert_eq!(password, expected);
             let mut source = probe(
                 [FocusState {
                     password,
