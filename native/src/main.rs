@@ -412,7 +412,7 @@ async fn main() -> io::Result<()> {
         .merge(service::routes(
             db.clone(),
             collection.clone(),
-            args.write_copy,
+            write_routes.clone(),
         ))
         .merge(report_http::routes(db.clone(), write_routes.clone()))
         .merge(data_maintenance::routes(write_routes.clone()))

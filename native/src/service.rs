@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, State, rejection::JsonRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::time::Duration;
@@ -9,12 +9,14 @@ use chrono::{Local, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::collection::Collection;
 use crate::dashboard;
 use crate::history::{self, ReportFilter};
+use crate::memory::write_daily_memory;
 use crate::search::{self, SearchFilter};
-use crate::storage::ReadDb;
+use crate::storage::{ReadDb, WriteLease};
 
 type ApiError = (StatusCode, &'static str);
 
@@ -22,12 +24,17 @@ type ApiError = (StatusCode, &'static str);
 struct ServiceState {
     db: ReadDb,
     collection: Collection,
-    report_edits: bool,
+    write: Option<Arc<WriteLease>>,
 }
 
 #[derive(Default, Deserialize)]
 struct PauseRequest {
     minutes: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    targets: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -52,11 +59,12 @@ struct DashboardResponse {
     status: Value,
 }
 
-pub(crate) fn routes(db: ReadDb, collection: Collection, report_edits: bool) -> Router {
+pub(crate) fn routes(db: ReadDb, collection: Collection, write: Option<Arc<WriteLease>>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/control/pause", post(pause))
         .route("/api/control/resume", post(resume))
+        .route("/api/control/sync", post(sync))
         .route("/api/reports", get(reports))
         .route("/api/reports/{report_id}", get(report_detail))
         .route("/api/search", get(search_records))
@@ -64,27 +72,76 @@ pub(crate) fn routes(db: ReadDb, collection: Collection, report_edits: bool) -> 
         .with_state(ServiceState {
             db,
             collection,
-            report_edits,
+            write,
         })
 }
 
 async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
+    let report_edits = state.write.is_some();
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         runtime: "rust",
         mode: match (
             state.collection.window.is_some(),
             state.collection.git.is_some(),
-            state.report_edits,
+            report_edits,
         ) {
             (true, _, _) => "window_capture",
             (false, true, _) => "git_capture",
             (false, false, true) => "write_copy",
             (false, false, false) => "read_only",
         },
-        report_edits: state.report_edits,
+        report_edits,
         collection: state.collection.status().await,
     })
+}
+
+async fn sync(
+    State(state): State<ServiceState>,
+    body: Result<Option<Json<SyncRequest>>, JsonRejection>,
+) -> Response {
+    let Some(lease) = state.write else {
+        return error((StatusCode::CONFLICT, "An isolated write copy is required"));
+    };
+    let Ok(body) = body else {
+        return error((StatusCode::UNPROCESSABLE_ENTITY, "Invalid sync request"));
+    };
+    let requested = body.and_then(|Json(request)| request.targets);
+    let git_requested = requested.as_ref().is_none_or(|targets| {
+        targets
+            .iter()
+            .any(|target| matches!(target.as_str(), "all" | "git_commits"))
+    });
+    let mut targets = Vec::new();
+    let mut results = serde_json::Map::new();
+    if let Some(git) = state.collection.git.filter(|_| git_requested) {
+        targets.push("git_commits");
+        let entry = match git.sync_now().await {
+            Ok(Some(inserted)) => {
+                json!({"ok": true, "repos_scanned": 1, "commits_inserted": inserted})
+            }
+            Ok(None) => {
+                json!({"ok": true, "paused": true, "repos_scanned": 0, "commits_inserted": 0})
+            }
+            Err(_) => json!({"ok": false, "error": "The isolated Git collector could not sync"}),
+        };
+        results.insert("git_commits".into(), entry);
+    }
+    let now = Local::now().fixed_offset();
+    match tokio::task::spawn_blocking(move || {
+        write_daily_memory(&state.db, &lease, now.date_naive(), now)
+    })
+    .await
+    {
+        Ok(Ok(memory)) => {
+            Json(json!({"ok": true, "targets": targets, "results": results, "memory_path": memory}))
+                .into_response()
+        }
+        _ => error((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not refresh daily memory after syncing",
+        )),
+    }
 }
 
 async fn pause(State(state): State<ServiceState>, request: Option<Json<PauseRequest>>) -> Response {

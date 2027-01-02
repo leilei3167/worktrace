@@ -73,6 +73,8 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 
 后台采集需要显式 `--headless --port 0 --data-dir <隔离副本> --write-copy --watch-git <本地仓库根目录>`。它沿用作者过滤和脱敏要求，只定期读取指定仓库，重启不会重复插入已知提交。Git 与窗口共用暂停状态；读取期间发生过暂停的批次不写库，即使恢复后才完成。采集期间不允许改写设置，也不与候选版自动日报同时启用。`scripts.smoke_native_git_watch` 使用临时仓库验证实际写入、重复启动和暂停状态。工作区文件监听是独立功能。
 
+`POST /api/control/sync` 只在可写隔离副本运行。目前可立即同步已启用的 Git 采集，并刷新当天的 Markdown 日记忆。未配置的来源不会被启动；暂停时 Git 跳过读取，后台轮询与手动同步共用一个工作进程和去重规则。`scripts.smoke_native_sync` 验证写入许可、暂停、重复同步及索引回读。
+
 ### 只读托盘
 
 Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜单提供打开本地控制台和退出，不自动打开浏览器，不启用采集、写入、自启或升级。`scripts.smoke_native_tray` 需在可用的 Explorer 桌面上运行，验证图标注册、回环监听、候选菜单退出和副本不变。旧版冻结程序的 `--tray`/`--headless` 会修复当前用户的自启项，即使测试数据目录已隔离，也只应在隔离 Windows 账户或持续集成环境执行旧版托盘打包冒烟。
