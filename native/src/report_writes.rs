@@ -39,7 +39,7 @@ pub fn create_saved_report(
     draft: ReportDraft<'_>,
     created_at: &str,
 ) -> Result<SavedReport> {
-    create_report(conn, draft, "", "", created_at)
+    create_report(conn, draft, "", "", created_at, || true)
 }
 
 pub fn create_generated_report(
@@ -49,7 +49,18 @@ pub fn create_generated_report(
     prompt_used: &str,
     created_at: &str,
 ) -> Result<SavedReport> {
-    create_report(conn, draft, model, prompt_used, created_at)
+    create_report(conn, draft, model, prompt_used, created_at, || true)
+}
+
+pub fn create_streamed_report(
+    conn: &mut Connection,
+    draft: ReportDraft<'_>,
+    model: &str,
+    prompt_used: &str,
+    created_at: &str,
+    still_connected: impl FnOnce() -> bool,
+) -> Result<SavedReport> {
+    create_report(conn, draft, model, prompt_used, created_at, still_connected)
 }
 
 fn create_report(
@@ -58,6 +69,7 @@ fn create_report(
     model: &str,
     prompt_used: &str,
     created_at: &str,
+    still_connected: impl FnOnce() -> bool,
 ) -> Result<SavedReport> {
     let date = draft.kind.report_date(draft.start_date, draft.end_date);
     let tx = conn.transaction()?;
@@ -73,6 +85,12 @@ fn create_report(
     )?;
     let report = saved_report(&tx, tx.last_insert_rowid())?.ok_or(Error::QueryReturnedNoRows)?;
     index_report(&tx, &report)?;
+    if !still_connected() {
+        return Err(Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
     tx.commit()?;
     Ok(report)
 }
@@ -224,6 +242,21 @@ mod tests {
                 "end_date": "2025-03-09", "source": "manual", "style": "detailed", "model": "",
             })
         );
+    }
+
+    #[test]
+    fn disconnected_report_stream_rolls_back_the_saved_report_and_index() {
+        let mut conn = legacy_schema();
+        let saved =
+            create_streamed_report(&mut conn, weekly_draft(), "synthetic", "", FIRST, || false);
+        assert!(saved.is_err());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM saved_reports", [], |row| row.get(0))
+            .unwrap();
+        let indexed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM search_index", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((rows, indexed), (0, 0));
     }
 
     #[test]

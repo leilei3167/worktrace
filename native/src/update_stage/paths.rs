@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const DRIVE_FIXED: u32 = 3;
 
-pub(super) fn stage_parent(stage: &Path) -> io::Result<Vec<File>> {
+pub(crate) fn stage_parent(stage: &Path) -> io::Result<Vec<File>> {
     local_path(stage)?;
     let leaf = stage
         .file_name()
@@ -88,9 +88,23 @@ pub(super) fn open_zip(path: &Path) -> io::Result<(Vec<File>, File)> {
             "The ZIP resolves inside installed WorkTrace directories",
         ));
     }
+    let file = open_regular(path, FILE_SHARE_READ).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            reject(
+                "archive_path",
+                "The ZIP must be a regular file without links",
+            )
+        } else {
+            error
+        }
+    })?;
+    Ok((directories, file))
+}
+
+pub(crate) fn open_regular(path: &Path, share_mode: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share_mode)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let info = information(&file)?;
@@ -98,11 +112,33 @@ pub(super) fn open_zip(path: &Path) -> io::Result<(Vec<File>, File)> {
         || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
     {
         return Err(reject(
-            "archive_path",
-            "The ZIP must be a regular file without links",
+            "unsafe_file",
+            "Expected a regular file without links",
         ));
     }
-    Ok((directories, file))
+    Ok(file)
+}
+
+pub(crate) fn lock_temp_directory(path: &Path) -> io::Result<Vec<File>> {
+    let temp = env::temp_dir();
+    local_path(path)?;
+    local_path(&temp)?;
+    if !within(path, &temp) || within(&temp, path) || protected(path) {
+        return Err(reject(
+            "lab_path",
+            "The lab and test data must be below Windows TEMP",
+        ));
+    }
+    let chain = lock_ancestors(path)?;
+    let actual = final_directory(chain.last())?;
+    let temp_actual = final_directory(lock_ancestors(&temp)?.last())?;
+    if !within(&actual, &temp_actual) || within(&temp_actual, &actual) || protected(&actual) {
+        return Err(reject(
+            "lab_path",
+            "The lab and test data must resolve below Windows TEMP",
+        ));
+    }
+    Ok(chain)
 }
 
 fn local_path(path: &Path) -> io::Result<()> {
@@ -186,7 +222,7 @@ fn lock_ancestors(path: &Path) -> io::Result<Vec<File>> {
     directories.into_iter().map(lock_directory).collect()
 }
 
-pub(super) fn lock_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_directory(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ)

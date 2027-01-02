@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::report_writes::{self, ReportDraft, ReportKind};
 use crate::storage::{ReadDb, WriteLease};
+use crate::{config::LegacyConfig, report_context::ReportPeriod};
 
 #[derive(Default, Deserialize)]
 pub(crate) struct ReportDates {
@@ -26,6 +27,14 @@ impl ReportDates {
     pub(crate) fn has_explicit_range(&self) -> bool {
         nonempty(&self.start_date).is_some() && nonempty(&self.end_date).is_some()
     }
+}
+
+#[derive(Deserialize)]
+struct ReportPreview {
+    report_type: Option<String>,
+    style: Option<String>,
+    #[serde(flatten)]
+    dates: ReportDates,
 }
 
 #[derive(Deserialize)]
@@ -67,12 +76,19 @@ struct CalendarEntry {
 }
 
 pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
+    let availability = Extension(crate::model_report::ReportAccess(write.is_some()));
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
-        .route("/api/report", get(report_capabilities))
+        .route("/api/report", get(report_preview).layer(availability))
         .route(
             "/api/report/generate-llm",
             post(crate::model_report::generate)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+                .route_layer(gate.clone()),
+        )
+        .route(
+            "/api/report/generate-llm-stream",
+            post(crate::model_report::stream::generate)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
                 .route_layer(gate.clone()),
         )
@@ -88,8 +104,57 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
         )
 }
 
-async fn report_capabilities() -> Json<serde_json::Value> {
-    Json(json!({"llm_configured": false, "generation_available": false}))
+async fn report_preview(
+    State(db): State<ReadDb>,
+    Extension(access): Extension<crate::model_report::ReportAccess>,
+    Query(query): Query<ReportPreview>,
+) -> Response {
+    let now = Local::now().fixed_offset();
+    let weekly =
+        nonempty(&query.report_type).is_some_and(|kind| kind.eq_ignore_ascii_case("weekly"));
+    let kind = if weekly {
+        ReportKind::Weekly
+    } else {
+        ReportKind::Daily
+    };
+    let Some((first, last)) = report_range(&query.dates, kind, now.date_naive()) else {
+        return failure(StatusCode::UNPROCESSABLE_ENTITY, "Invalid report dates");
+    };
+    if first > last {
+        return failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Report start must not follow report end",
+        );
+    }
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let templates =
+                LegacyConfig::from_directory(db.data_directory())?.report_templates()?;
+            let daily_prompt = templates.report_prompt.clone();
+            let weekly_prompt = templates.weekly_report_prompt.clone();
+            let period = ReportPeriod {
+                weekly,
+                detailed: query.style.as_deref() == Some("detailed"),
+                first,
+                last,
+            };
+            let mut preview = period.generate(&db.connect()?, templates, now)?;
+            preview["report_prompt"] = json!(daily_prompt);
+            preview["weekly_report_prompt"] = json!(weekly_prompt);
+            let available = crate::model_report::generation_available(&db, access);
+            preview["llm_configured"] = json!(available);
+            preview["generation_available"] = json!(available);
+            Ok(preview)
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(preview)) => ([(header::CACHE_CONTROL, "no-store")], Json(preview)).into_response(),
+        _ => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot read the report preview",
+        ),
+    }
 }
 
 async fn require_write(

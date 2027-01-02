@@ -29,15 +29,17 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 隐私判断已迁移暂停、密码控件、程序、标题与域名拒采规则，以及内置和自定义脱敏。仅收集程序名的实验入口会在写库和检索索引之前丢弃命中脱敏规则的名称。这个入口仍不会读取标题、域名或密码控件状态。启用的正则不受 Rust 支持时会拒绝启动采集，不会跳过规则；例如旧配置的环视和反向引用需要调整后才能启用。
 
-手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。`GET /api/report` 仍提供手工编辑所需的能力状态；控制台的模型流式生成和自动调度尚未接入。
+手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。自动调度尚未接入。
 
 `POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。除 `--write-copy` 与隔离写入标记外，还要求显式启用 `llm.enabled` 并配置回环 HTTP 地址（`127.0.0.1` 或 `[::1]`）。不会连接主机名、外部服务或代理，也不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
+
+React 的 `POST /api/report/generate-llm-stream` 复用同一组限制和脱敏投影。正常情况下按完整行推送生成内容；出现可能跨行匹配的凭据标签或启用了自定义脱敏时，改为完整脱敏后推送。未完整结束的上游响应不会保存；浏览器停止生成时会关闭上游连接。`scripts.smoke_native_model_report_stream --browser` 用本机假服务验证正文先显示、之后才保存，也覆盖断流和取消。
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 
 `/api/timeline` 支持合并会话和原始明细、日期与来源筛选，原始详情不截断。`scripts.smoke_native_timeline --browser` 与旧版进行完整 JSON 对照，并用真实 Chromium 验证切换和筛选。MCP 的 `get_timeline` 共用数据查询，将详情截断到 300 个 Unicode 字符，并提示通过 `get_record_detail` 获取完整内容。`scripts.smoke_native_mcp_timeline` 用两种传输验证查询和截断契约。
 
-`scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。
+`scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。AI 来源列表使用同一配置读取器查询内置、自定义和历史已出现的来源，不扫描目录；自动发现尚未接入。
 
 工作时间轴可读取旧库工作卡片、按项目和分类筛选。`--write-copy` 和隔离写入标记同时存在时，可以从现有 React 手动记录或显式删除卡片，记录和搜索索引一同提交或回滚。写入先脱敏，不调用模型或启动自动生成。`scripts.smoke_native_work_cards --browser` 检查旧版对照、故障回滚及真实浏览器的手记流程。
 
@@ -46,6 +48,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。
+
+`GET /api/report` 复用同一只读报告上下文，支持日报、周报、明确范围及详细度。报告预览返回原有 Markdown 草稿和模板字段，并报告当前是否允许生成；这个 GET 不调用模型或写入隔离副本。`scripts.smoke_native_report_preview` 与旧版 REST 对照完整响应。
 
 设置页可在显式 `--write-copy` 的隔离副本按日期删除和按保留期限清理。日期删除保留手工卡片；保留期清理只处理旧版定义的原始记录。记录和索引在同一事务中删除，不对稳定版数据运行。`scripts.smoke_native_data_maintenance` 验证旧版删除计数、索引、权限拒绝和回滚。
 
@@ -68,6 +72,14 @@ Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜�
 ### 离线暂存更新包
 
 `WorkTrace.exe --stage-update <本地ZIP> --stage-dir <尚不存在的本机临时子目录> --expected-sha256 <64位十六进制摘要>` 校验和解包本地候选。它拒绝链接、归档目录越界、Windows 路径冲突、资源超限和损坏的内容，只在完整提取后写入 `staged.json`。匹配给定摘要不代表发布者认证。此命令不启动候选、不修改安装或用户数据，不实现安装切换和回退。
+
+窗口标题目前仅通过测试替身核验闸门和存储：没有启用标题的生产入口，不读取真实焦点或标题。替身必须在标题读取前后证明窗口和焦点身份一致、会话未锁定、未发生暂停且明确不是密码控件；否则整条样本不写入。标题先匹配拒采规则，再脱敏后写入事件和全文索引，失败时一同回滚。现有 `--capture-process` 仍只采集进程名。
+
+### 隔离升级演练
+
+`--init-update-lab <新建临时实验根> --baseline-zip <旧Rust包> --expected-sha256 <摘要> --data-copy <停写SQLite副本目录>` 只为演练创建旧槽位和探针库。`--switch-update-lab <实验根> --candidate-zip <可信新Rust包> --expected-sha256 <摘要> --expected-version <版本>` 重新验证后只启动本次测试进程，回环只读探针通过才提交切换。`--recover-update-lab <实验根>` 撤回中断且未提交的切换，不启动程序。演练不写 Windows 自启，不接管已安装程序，也不对真实用户数据库执行迁移。
+
+`scripts.smoke_native_update_lab` 可用 `--baseline`、`--candidate` 指定两份真实便携包，否则用同一编译产物构造两个合成归档供持续集成执行。它验证成功、版本不符、探针超时、控制器退出后的恢复及旧槽位仍可读；Windows 子进程管理仅用于清理测试，不是网络或文件沙箱。
 
 ## 进度和交付条件
 

@@ -14,6 +14,7 @@ use clap::{ArgGroup, Parser};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+mod ai_sources;
 mod capture;
 mod codex_import;
 mod config;
@@ -48,6 +49,8 @@ mod timeline;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod update_lab;
+#[cfg(windows)]
 mod update_stage;
 mod window_gate;
 mod work_cards;
@@ -55,7 +58,7 @@ mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy", "stage_update"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy", "stage_update", "init_update_lab", "switch_update_lab", "recover_update_lab"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
@@ -76,7 +79,7 @@ struct Args {
     import_git: Option<PathBuf>,
     #[arg(long, value_name = "ROLLOUT_JSONL", requires = "write_copy")]
     import_codex_jsonl: Option<PathBuf>,
-    #[arg(long, required_unless_present = "stage_update")]
+    #[arg(long, required_unless_present_any = ["stage_update", "init_update_lab", "switch_update_lab", "recover_update_lab"])]
     data_dir: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy"])]
     port: Option<u16>,
@@ -88,8 +91,26 @@ struct Args {
     stage_update: Option<PathBuf>,
     #[arg(long, requires = "stage_update", value_name = "NEW_TEMP_DIRECTORY")]
     stage_dir: Option<PathBuf>,
-    #[arg(long, requires = "stage_update", value_name = "HEX")]
+    #[arg(long, value_name = "HEX")]
     expected_sha256: Option<String>,
+    #[arg(long, value_name = "NEW_TEMP_DIRECTORY", requires_all = ["baseline_zip", "expected_sha256", "data_copy"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy", "stage_dir", "candidate_zip", "expected_version"], help = "Create a disposable Windows update lab")]
+    init_update_lab: Option<PathBuf>,
+    #[arg(long, value_name = "LAB_DIRECTORY", requires_all = ["candidate_zip", "expected_sha256", "expected_version"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy", "stage_dir", "baseline_zip", "data_copy"], help = "Rehearse an offline candidate switch in a disposable update lab")]
+    switch_update_lab: Option<PathBuf>,
+    #[arg(long, value_name = "LAB_DIRECTORY", conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy", "stage_dir", "expected_sha256", "baseline_zip", "data_copy", "candidate_zip", "expected_version"], help = "Restore the baseline after an interrupted isolated switch")]
+    recover_update_lab: Option<PathBuf>,
+    #[arg(long, requires = "init_update_lab", value_name = "ZIP")]
+    baseline_zip: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "init_update_lab",
+        value_name = "STOPPED_TEMP_DATA_COPY"
+    )]
+    data_copy: Option<PathBuf>,
+    #[arg(long, requires = "switch_update_lab", value_name = "ZIP")]
+    candidate_zip: Option<PathBuf>,
+    #[arg(long, requires = "switch_update_lab", value_name = "VERSION")]
+    expected_version: Option<String>,
 }
 
 fn isolated_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -147,6 +168,60 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    if let Some(root) = &args.recover_update_lab {
+        #[cfg(windows)]
+        {
+            let state = update_lab::recover(root)?;
+            println!("{}", serde_json::to_string(&state)?);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = root;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The update lab is available only on Windows",
+            ));
+        }
+    }
+    if args.init_update_lab.is_some() || args.switch_update_lab.is_some() {
+        #[cfg(windows)]
+        {
+            let sha = required(args.expected_sha256.as_deref(), "--expected-sha256")?;
+            let state = if let Some(root) = &args.init_update_lab {
+                update_lab::init(
+                    root,
+                    required(args.baseline_zip.as_deref(), "--baseline-zip")?,
+                    sha,
+                    required(args.data_copy.as_deref(), "--data-copy")?,
+                )?
+            } else {
+                update_lab::switch(
+                    required(args.switch_update_lab.as_deref(), "--switch-update-lab")?,
+                    required(args.candidate_zip.as_deref(), "--candidate-zip")?,
+                    sha,
+                    required(args.expected_version.as_deref(), "--expected-version")?,
+                )
+                .await?
+            };
+            println!("{}", serde_json::to_string(&state)?);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The update lab is available only on Windows",
+        ));
+    }
+    if args.baseline_zip.is_some()
+        || args.data_copy.is_some()
+        || args.candidate_zip.is_some()
+        || args.expected_version.is_some()
+    {
+        return Err(io::Error::other(
+            "Lab options require an explicit update lab command",
+        ));
+    }
     if let Some(zip) = args.stage_update {
         #[cfg(windows)]
         {
@@ -268,6 +343,7 @@ async fn main() -> io::Result<()> {
         .merge(report_http::routes(db.clone(), write_routes.clone()))
         .merge(data_maintenance::routes(write_routes.clone()))
         .merge(library::routes(db.clone()))
+        .merge(ai_sources::routes(db.clone()))
         .merge(memory::routes(db.clone(), write_routes.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
@@ -297,4 +373,12 @@ async fn main() -> io::Result<()> {
         let _ = task.await;
     }
     result
+}
+
+#[cfg(windows)]
+fn required<'a, T>(value: Option<&'a T>, name: &str) -> io::Result<&'a T>
+where
+    T: ?Sized,
+{
+    value.ok_or_else(|| io::Error::other(format!("{name} is required")))
 }
