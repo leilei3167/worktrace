@@ -22,6 +22,28 @@ pub struct WindowPolicy {
     pub privacy: PrivacyGuard,
 }
 
+pub(crate) struct GitPolicy {
+    pub poll_every: Duration,
+    pub authors: Vec<String>,
+    pub privacy: PrivacyGuard,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyGitCollector {
+    enabled: bool,
+    poll_interval_min: i64,
+}
+
+impl Default for LegacyGitCollector {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_min: 10,
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ReportTemplates {
@@ -107,6 +129,36 @@ impl LegacyConfig {
         self.section::<PrivacyConfig>("privacy")?
             .compile()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+    }
+
+    pub(crate) fn git_policy(&self) -> io::Result<GitPolicy> {
+        let settings = self
+            .raw
+            .get("collectors")
+            .and_then(|collectors| collectors.get("git_commits"))
+            .map(LegacyGitCollector::deserialize)
+            .transpose()
+            .map_err(|_| invalid_config("Invalid Git collector settings"))?
+            .unwrap_or_default();
+        if !settings.enabled {
+            return Err(invalid_config(
+                "Git capture is disabled in the legacy configuration",
+            ));
+        }
+        let poll_every = (settings.poll_interval_min.max(1) as u64)
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .filter(|duration| Instant::now().checked_add(*duration).is_some())
+            .ok_or_else(|| invalid_config("Git collector interval is out of range"))?;
+        Ok(GitPolicy {
+            poll_every,
+            authors: self
+                .git_author_filters()?
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            privacy: self.privacy_guard()?,
+        })
     }
 
     pub fn git_author_filters(&self) -> io::Result<Vec<&str>> {
@@ -202,6 +254,38 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CONFIG_FILENAME: &str = "config.json";
+
+    #[test]
+    fn git_policy_requires_an_author_and_preserves_legacy_polling_bounds() {
+        let dir = FixtureDir::new();
+        assert!(
+            LegacyConfig::from_directory(&dir.0)
+                .unwrap()
+                .git_policy()
+                .is_err()
+        );
+        dir.config(r#"{"collectors":{"git_commits":{"author_filter":"Writer"}}}"#);
+        let default = LegacyConfig::from_directory(&dir.0)
+            .unwrap()
+            .git_policy()
+            .unwrap();
+        assert_eq!(default.authors, ["Writer"]);
+        assert_eq!(default.poll_every, Duration::from_secs(600));
+        dir.config(r#"{"collectors":{"git_commits":{"author_filter":"*","poll_interval_min":0}}}"#);
+        let fastest = LegacyConfig::from_directory(&dir.0)
+            .unwrap()
+            .git_policy()
+            .unwrap();
+        assert!(fastest.authors.is_empty());
+        assert_eq!(fastest.poll_every, Duration::from_secs(60));
+        dir.config(r#"{"collectors":{"git_commits":{"enabled":false,"author_filter":"*"}}}"#);
+        assert!(
+            LegacyConfig::from_directory(&dir.0)
+                .unwrap()
+                .git_policy()
+                .is_err()
+        );
+    }
 
     struct FixtureDir(PathBuf);
 

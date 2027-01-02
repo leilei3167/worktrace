@@ -17,12 +17,14 @@ use tokio::net::TcpListener;
 mod ai_sources;
 mod capture;
 mod codex_import;
+mod collection;
 mod config;
 mod console;
 mod dashboard;
 mod data_maintenance;
 mod detail;
 mod git_import;
+mod git_watch;
 mod heartbeat;
 mod history;
 mod library;
@@ -78,6 +80,8 @@ struct Args {
     clone_copy: Option<PathBuf>,
     #[arg(long, value_name = "REPOSITORY", requires = "write_copy")]
     import_git: Option<PathBuf>,
+    #[arg(long, value_name = "REPOSITORY", requires_all = ["headless", "write_copy"], conflicts_with_all = ["tray", "mcp_stdio", "init_copy", "clone_copy", "import_git", "import_codex_jsonl", "stage_update", "init_update_lab", "switch_update_lab", "recover_update_lab"], help = "Periodically collect commits from one explicit local repository into the isolated copy")]
+    watch_git: Option<PathBuf>,
     #[arg(long, value_name = "ROLLOUT_JSONL", requires = "write_copy")]
     import_codex_jsonl: Option<PathBuf>,
     #[arg(long, required_unless_present_any = ["stage_update", "init_update_lab", "switch_update_lab", "recover_update_lab"])]
@@ -89,7 +93,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "clone_copy"])]
     write_copy: bool,
     #[cfg(windows)]
-    #[arg(long, requires_all = ["headless", "write_copy"], conflicts_with = "capture_process", help = "Enable scheduled reports on the isolated copy using a loopback model")]
+    #[arg(long, requires_all = ["headless", "write_copy"], conflicts_with_all = ["capture_process", "watch_git"], help = "Enable scheduled reports on the isolated copy using a loopback model")]
     auto_daily_report: bool,
     #[arg(long, value_name = "ZIP", requires_all = ["stage_dir", "expected_sha256"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy"], help = "Verify and stage a local Windows update ZIP without installing it")]
     stage_update: Option<PathBuf>,
@@ -174,10 +178,15 @@ async fn main() -> io::Result<()> {
     let args = Args::parse();
     #[cfg(windows)]
     if args.auto_daily_report
-        && (!args.headless || !args.write_copy || !args.capture_process.is_empty())
+        && (!args.headless || !args.write_copy || !args.capture_process.is_empty() || args.watch_git.is_some())
     {
         return Err(io::Error::other(
-            "--auto-daily-report requires --headless and --write-copy without --capture-process",
+            "--auto-daily-report requires --headless and --write-copy without capture options",
+        ));
+    }
+    if args.watch_git.is_some() && (!args.headless || !args.write_copy) {
+        return Err(io::Error::other(
+            "--watch-git requires --headless and --write-copy",
         ));
     }
     if let Some(root) = &args.recover_update_lab {
@@ -316,11 +325,23 @@ async fn main() -> io::Result<()> {
     let write_lease = (args.write_copy || !args.capture_process.is_empty())
         .then(|| db.acquire_write_lease().map(Arc::new))
         .transpose()?;
-    let settings_lease = if args.write_copy && args.capture_process.is_empty() {
-        write_lease.clone()
-    } else {
-        None
-    };
+    let settings_lease =
+        if args.write_copy && args.capture_process.is_empty() && args.watch_git.is_none() {
+            write_lease.clone()
+        } else {
+            None
+        };
+    let git_options = args
+        .watch_git
+        .as_deref()
+        .map(|repo| {
+            let settings = config::LegacyConfig::from_directory(&data_dir)?;
+            let policy = settings.git_policy()?;
+            let repo = git_import::validate_work_tree(repo)?;
+            Ok::<_, io::Error>((repo, policy))
+        })
+        .transpose()?;
+    let pause = capture::SharedPause::default();
     let (capture, sampler) = if args.capture_process.is_empty() {
         (None, None)
     } else {
@@ -341,9 +362,28 @@ async fn main() -> io::Result<()> {
         let writer = lease
             .connect()
             .map_err(|_| io::Error::other("Cannot write the isolated database copy"))?;
-        let (capture, task) =
-            capture::WindowCapture::start(writer, lease, args.capture_process, policy);
+        let (capture, task) = capture::WindowCapture::start(
+            writer,
+            lease,
+            args.capture_process,
+            policy,
+            pause.clone(),
+        );
         (Some(capture), Some(task))
+    };
+    let (git, git_task) = if let Some((repo, policy)) = git_options {
+        let lease = write_lease
+            .clone()
+            .expect("Git watch requires its write lease");
+        let (git, task) = git_watch::GitWatch::start(repo, lease, policy, pause.clone());
+        (Some(git), Some(task))
+    } else {
+        (None, None)
+    };
+    let collection = collection::Collection {
+        pause,
+        window: capture,
+        git,
     };
     let write_routes = write_lease.filter(|_| args.write_copy);
     #[cfg(windows)]
@@ -368,7 +408,7 @@ async fn main() -> io::Result<()> {
     let app = Router::new()
         .merge(service::routes(
             db.clone(),
-            capture.clone(),
+            collection.clone(),
             args.write_copy,
         ))
         .merge(report_http::routes(db.clone(), write_routes.clone()))
@@ -386,7 +426,7 @@ async fn main() -> io::Result<()> {
             &data_dir,
         ))
         .merge(settings_http::routes(data_dir, settings_lease))
-        .merge(mcp::router(db, capture))
+        .merge(mcp::router(db, collection))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
         .layer(middleware::from_fn_with_state(
@@ -419,8 +459,11 @@ async fn main() -> io::Result<()> {
     if let Some(scheduler) = scheduler {
         scheduler.shutdown().await;
     }
-    if let Some(task) = sampler {
+    let tasks = [sampler, git_task];
+    for task in tasks.iter().flatten() {
         task.abort();
+    }
+    for task in tasks.into_iter().flatten() {
         let _ = task.await;
     }
     result

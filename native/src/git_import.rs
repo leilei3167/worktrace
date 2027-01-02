@@ -23,12 +23,37 @@ const LOG_FORMAT: &str = "--format=tformat:%H%x00%an%x00%aI%x00%D%x00%s";
 pub async fn run(repo: &Path, lease: &WriteLease, settings: &LegacyConfig) -> io::Result<usize> {
     let filters = settings.git_author_filters()?;
     let privacy = settings.privacy_guard()?;
+    read_history(repo, filters, &privacy).await?.store(lease)
+}
+
+pub(crate) struct GitHistory {
+    repo: String,
+    branch: String,
+    commits: Vec<Commit>,
+}
+
+impl GitHistory {
+    pub(crate) fn store(self, lease: &WriteLease) -> io::Result<usize> {
+        lease
+            .connect()
+            .and_then(|mut db| write(&mut db, &self.repo, &self.branch, &self.commits))
+            .map_err(|_| {
+                io::Error::other("Cannot write Git history and search index to the isolated copy")
+            })
+    }
+}
+
+pub(crate) async fn read_history<'a>(
+    repo: &Path,
+    filters: impl IntoIterator<Item = &'a str>,
+    privacy: &PrivacyGuard,
+) -> io::Result<GitHistory> {
     let git = LocalGit::open(repo).await?;
     let branch = git.output(&["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     let branch = String::from_utf8_lossy(&branch);
     let branch = privacy.redact(branch.trim());
     let args: Vec<_> = filters
-        .iter()
+        .into_iter()
         .map(|author| format!("--author={author}"))
         .collect();
     let max_count = format!("--max-count={MAX_COMMITS}");
@@ -49,13 +74,11 @@ pub async fn run(repo: &Path, lease: &WriteLease, settings: &LegacyConfig) -> io
     log.extend(args.iter().map(String::as_str));
     log.extend(["HEAD", "--"]);
     let history = git.output(&log).await?;
-    let commits = parse_history(&history, &privacy)?;
-    let repo = privacy.redact(&git.work_tree);
-    let result = lease
-        .connect()
-        .and_then(|mut db| write(&mut db, &repo, &branch, &commits));
-    result.map_err(|_| {
-        io::Error::other("Cannot write Git history and search index to the isolated copy")
+    let commits = parse_history(&history, privacy)?;
+    Ok(GitHistory {
+        repo: privacy.redact(&git.work_tree).into_owned(),
+        branch: branch.into_owned(),
+        commits,
     })
 }
 
@@ -67,39 +90,10 @@ struct LocalGit {
 
 impl LocalGit {
     async fn open(path: &Path) -> io::Result<Self> {
-        let work_tree = local_absolute_path(path)?;
-        let git_dir = work_tree.join(".git");
-        if !regular_metadata(&git_dir).is_ok_and(|info| info.is_dir()) {
-            return Err(io::Error::other(
-                "Specify the root of a local Git working tree with its own .git directory",
-            ));
-        }
-        for required in ["config", "HEAD", "objects"] {
-            regular_metadata(&git_dir.join(required))?;
-        }
-        validate_metadata_tree(&git_dir)?;
-        for name in [
-            "commondir",
-            "config.worktree",
-            "objects/info/alternates",
-            "objects/info/http-alternates",
-            "info/grafts",
-        ] {
-            match fs::symlink_metadata(git_dir.join(name)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                _ => {
-                    return Err(io::Error::other(
-                        "External or shared Git metadata is not supported",
-                    ));
-                }
-            }
-        }
-        let exe = git_executable(&work_tree)?;
-        let git = Self {
-            exe,
-            work_tree: portable_path(&work_tree)?,
-            git_dir,
-        };
+        let path = path.to_owned();
+        let git = tokio::task::spawn_blocking(move || Self::metadata(&path))
+            .await
+            .map_err(|_| io::Error::other("Cannot validate the selected Git repository"))??;
         let config_path = portable_path(&git.git_dir.join("config"))?;
         let config = git
             .output(&[
@@ -124,6 +118,37 @@ impl LocalGit {
             ));
         }
         Ok(git)
+    }
+
+    fn metadata(path: &Path) -> io::Result<Self> {
+        let work_tree = validate_work_tree(path)?;
+        let git_dir = work_tree.join(".git");
+        for required in ["config", "HEAD", "objects"] {
+            regular_metadata(&git_dir.join(required))?;
+        }
+        validate_metadata_tree(&git_dir)?;
+        for name in [
+            "commondir",
+            "config.worktree",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+            "info/grafts",
+        ] {
+            match fs::symlink_metadata(git_dir.join(name)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                _ => {
+                    return Err(io::Error::other(
+                        "External or shared Git metadata is not supported",
+                    ));
+                }
+            }
+        }
+        let exe = git_executable(&work_tree)?;
+        Ok(Self {
+            exe,
+            work_tree: portable_path(&work_tree)?,
+            git_dir,
+        })
     }
 
     async fn output(&self, args: &[&str]) -> io::Result<Vec<u8>> {
@@ -199,6 +224,16 @@ impl LocalGit {
             )
         })?
     }
+}
+
+pub(crate) fn validate_work_tree(repo: &Path) -> io::Result<PathBuf> {
+    let work_tree = local_absolute_path(repo)?;
+    if !regular_metadata(&work_tree.join(".git")).is_ok_and(|info| info.is_dir()) {
+        return Err(io::Error::other(
+            "Specify the root of a local Git working tree with its own .git directory",
+        ));
+    }
+    Ok(work_tree)
 }
 
 fn validate_metadata_tree(git_dir: &Path) -> io::Result<()> {

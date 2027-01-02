@@ -18,13 +18,13 @@ struct Pause {
 }
 
 #[derive(Default)]
-struct PauseState {
+pub(crate) struct PauseState {
     active: Option<Pause>,
     generation: u64,
 }
 
 impl PauseState {
-    fn set(&mut self, duration: Option<Duration>, clock: Instant, utc: DateTime<Utc>) {
+    pub(crate) fn set(&mut self, duration: Option<Duration>, clock: Instant, utc: DateTime<Utc>) {
         self.generation = self.generation.wrapping_add(1);
         self.active = duration.map(|duration| Pause {
             deadline: clock + duration,
@@ -42,6 +42,25 @@ impl PauseState {
         }
         self.active.as_ref().map(|pause| pause.until)
     }
+
+    pub(crate) fn active_generation(&mut self, clock: Instant) -> Option<u64> {
+        self.until(clock).is_none().then_some(self.generation)
+    }
+}
+
+pub(crate) type SharedPause = Arc<Mutex<PauseState>>;
+
+pub(crate) async fn set_pause(pause: &SharedPause, duration: Option<Duration>) -> Value {
+    let mut state = pause.lock().await;
+    state.set(duration, Instant::now(), Utc::now());
+    json!({
+        "privacy_paused": state.active.is_some(),
+        "paused_until": state.active.as_ref().map(|pause| pause.until.to_rfc3339()),
+    })
+}
+
+pub(crate) async fn is_paused(pause: &SharedPause) -> bool {
+    pause.lock().await.until(Instant::now()).is_some()
 }
 
 struct Sampler {
@@ -56,7 +75,7 @@ struct Sampler {
 #[derive(Clone)]
 pub struct WindowCapture {
     sampler: Arc<Mutex<Sampler>>,
-    pause: Arc<Mutex<PauseState>>,
+    pause: SharedPause,
 }
 
 impl WindowCapture {
@@ -65,6 +84,7 @@ impl WindowCapture {
         lease: Arc<WriteLease>,
         allowed: Vec<String>,
         policy: WindowPolicy,
+        pause: SharedPause,
     ) -> (Self, JoinHandle<()>) {
         let poll_every = policy.poll_every;
         let controller = Self {
@@ -76,7 +96,7 @@ impl WindowCapture {
                 database_error: false,
                 _lease: lease,
             })),
-            pause: Arc::default(),
+            pause,
         };
         let polling = controller.clone();
         let task = tokio::spawn(async move {
@@ -125,28 +145,12 @@ impl WindowCapture {
         }
     }
 
-    pub async fn set_pause(&self, duration: Option<Duration>) -> Value {
-        let mut state = self.pause.lock().await;
-        state.set(duration, Instant::now(), Utc::now());
-        json!({
-            "privacy_paused": state.active.is_some(),
-            "paused_until": state.active.as_ref().map(|pause| pause.until.to_rfc3339()),
-        })
-    }
-
-    pub async fn status(&self) -> Value {
-        let mut pause = self.pause.lock().await;
+    pub async fn collector_status(&self) -> Value {
         let state = self.sampler.lock().await;
-        let privacy_paused = pause.until(Instant::now()).is_some();
         json!({
-            "privacy_paused": privacy_paused,
-            "collectors": {
-                "window": {
-                    "name": "window", "enabled": true, "running": true,
-                    "captures_count": state.captures,
-                    "last_error": state.database_error.then_some("Window activity could not be written"),
-                }
-            }
+            "name": "window", "enabled": true, "running": true,
+            "captures_count": state.captures,
+            "last_error": state.database_error.then_some("Window activity could not be written"),
         })
     }
 }
