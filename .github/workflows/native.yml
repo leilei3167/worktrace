@@ -62,7 +62,7 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_init --exe native/target/release/WorkTrace.exe
       - name: Compare record details over REST and MCP
         run: python -X utf8 -m scripts.smoke_native_detail --exe native/target/release/WorkTrace.exe
-      - name: Compare AI sessions and messages over both MCP transports
+      - name: Compare AI sessions, messages, and work cards over both MCP transports
         run: python -X utf8 -m scripts.smoke_native_mcp_library --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:

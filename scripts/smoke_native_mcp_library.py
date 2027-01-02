@@ -48,6 +48,12 @@ async def smoke(exe: Path) -> None:
             db.replace_ai_turns(session_id, [
                 {"user_prompt": f"scratch turn {index}", "assistant_reply": "ordinary"} for index in range(11)
             ] + [{"user_prompt": "prioritysubject", "assistant_reply": "\u7ec4" * 450}])
+            card = dict(date=FIXTURE_DATE, title="Synthetic work", project="Scratch Tools", category="Coding")
+            db.insert_work_card(**card, start_time="10:00", end_time="10:30", summary="obsolete")
+            generated_id = db.insert_work_card(**card, start_time="10:00", end_time="10:30", key_outputs=["scratchdecision"])
+            earlier_manual = db.insert_work_card(**card, start_time="10:00", end_time="10:30", generated_by="manual")
+            later_manual = db.insert_work_card(**card, start_time="10:00", end_time="10:30", generated_by="manual")
+            fallback_id = db.insert_work_card(**card, created_at=f"{FIXTURE_DATE}T11:45:00+08:00")
             legacy = create_mcp_server(db=db)
             cases = []
             for name, arguments in [
@@ -56,6 +62,9 @@ async def smoke(exe: Path) -> None:
                 ("get_ai_sessions", {**day, "tool": "unknown"}),
                 ("get_im_and_mail_records", {**day, "platform": "feishu", "query": "\u65e5\u62a5"}),
                 ("get_im_and_mail_records", {**day, "category": "unknown"}),
+                ("get_work_cards", {**day, "project": "scratch tools", "category": " coding "}),
+                ("get_work_cards", {**day, "query": " scratchdecision ", "limit": 0}),
+                ("get_work_cards", {**day, "project": "scratch tools", "limit": -1}),
             ]:
                 response = await legacy.call_tool(name, arguments)
                 cases.append((name, arguments, json.loads(response.content[0].text)))
@@ -65,6 +74,9 @@ async def smoke(exe: Path) -> None:
             raise RuntimeError("The synthetic session did not exercise turn priority and truncation")
         if len(default_turns) != 10 or default_turns[-1]["turn_index"] != 9 or not cases[3][2]["records"]:
             raise RuntimeError("The synthetic history did not exercise default turn order and messages")
+        cards = cases[5][2]["cards"]
+        if [row["id"] for row in cards] != [later_manual, earlier_manual, generated_id, fallback_id] or cards[-1]["time_point"] != "11:45":
+            raise RuntimeError("The fixture did not exercise deduplication, manual preservation and time fallback")
         shutil.copytree(legacy_dir, native_dir)
         file = native_dir / "worktrace.db"
         original = file.read_bytes()

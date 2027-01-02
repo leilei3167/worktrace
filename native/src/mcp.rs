@@ -22,7 +22,7 @@ use serde_json::json;
 
 use crate::{
     detail::item_detail,
-    history::{ReportFilter, saved_reports},
+    history::{CardFilter, ReportFilter, saved_reports, work_cards},
     library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
     search::{SearchFilter, search_scoped},
     storage::ReadDb,
@@ -61,6 +61,17 @@ struct ImRecordsQuery {
     start_date: Option<String>,
     end_date: Option<String>,
     platform: Option<String>,
+    category: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct WorkCardsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    project: Option<String>,
     category: Option<String>,
     query: Option<String>,
     limit: Option<i64>,
@@ -187,6 +198,32 @@ impl WorkTraceMcp {
             db,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(description = "Get deduplicated generated and manual work cards, newest first.")]
+    async fn get_work_cards(
+        &self,
+        Parameters(query): Parameters<WorkCardsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let today = Local::now().date_naive();
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        let start_date = start_date.unwrap_or_else(|| today.to_string());
+        let end_date = end_date.unwrap_or_else(|| today.to_string());
+        self.read_activity("Could not read work cards", move |conn| {
+            let cards = work_cards(conn, &CardFilter {
+                start_date: &start_date,
+                end_date: &end_date,
+                project: query.project.as_deref().unwrap_or_default(),
+                category: query.category.as_deref().unwrap_or_default(),
+                query: query.query.as_deref().unwrap_or_default(),
+                limit: query.limit.unwrap_or(50),
+            })?;
+            Ok(json!({"start_date": start_date, "end_date": end_date, "count": cards.len(), "cards": cards}))
+        }).await
     }
 
     #[tool(
