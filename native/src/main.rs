@@ -2,6 +2,7 @@ use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -21,6 +22,8 @@ mod heartbeat;
 mod history;
 mod mcp;
 mod platform;
+mod report_http;
+mod report_writes;
 mod search;
 mod service;
 mod storage;
@@ -40,6 +43,8 @@ struct Args {
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
+    #[arg(long, requires = "headless")]
+    write_copy: bool,
 }
 
 fn isolated_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -107,6 +112,9 @@ async fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("--headless requires --port"))?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
+    let write_lease = (args.write_copy || !args.capture_process.is_empty())
+        .then(|| db.acquire_write_lease().map(Arc::new))
+        .transpose()?;
     let (capture, sampler) = if args.capture_process.is_empty() {
         (None, None)
     } else {
@@ -115,7 +123,9 @@ async fn main() -> io::Result<()> {
                 "Foreground sampling is only implemented on Windows",
             ));
         }
-        let lease = db.acquire_write_lease()?;
+        let lease = write_lease
+            .clone()
+            .expect("capture requires its write lease");
         let policy = config::LegacyConfig::from_directory(&data_dir)?.window_policy()?;
         if !policy.enabled {
             return Err(io::Error::other(
@@ -130,7 +140,11 @@ async fn main() -> io::Result<()> {
         (Some(capture), Some(task))
     };
     let app = Router::new()
-        .merge(service::routes(db.clone(), capture))
+        .merge(service::routes(db.clone(), capture, args.write_copy))
+        .merge(report_http::routes(
+            db.clone(),
+            if args.write_copy { write_lease } else { None },
+        ))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))

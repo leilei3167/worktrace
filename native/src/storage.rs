@@ -107,6 +107,7 @@ impl WriteLease {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         connection.busy_timeout(std::time::Duration::from_millis(500))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         Ok(connection)
     }
 }

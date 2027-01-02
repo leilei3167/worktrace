@@ -10,6 +10,7 @@ on:
       - 'scripts/build_ui.ps1'
       - 'scripts/preview_ui.py'
       - 'scripts/r01_*.py'
+      - 'scripts/native_probe.py'
       - 'scripts/smoke_native*.py'
       - 'tests/fixtures/r01-v0.3.1.json'
       - 'worktrace/**'
@@ -53,6 +54,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native --exe native/target/release/WorkTrace.exe --browser
       - name: Test isolated Windows capture controls
         run: python -X utf8 -m scripts.smoke_native_window --exe native/target/release/WorkTrace.exe
+      - name: Test native manual reports with a legacy copy
+        run: python -X utf8 -m scripts.smoke_native_reports --exe native/target/release/WorkTrace.exe --browser
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate

@@ -57,6 +57,7 @@ struct CalendarEntry {
 pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
+        .route("/api/report", get(report_capabilities))
         .route("/api/reports/calendar", get(calendar))
         .with_state(db)
         .route(
@@ -67,6 +68,10 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
             "/api/reports/{report_id}",
             put(update_report).delete(delete_report).route_layer(gate),
         )
+}
+
+async fn report_capabilities() -> Json<serde_json::Value> {
+    Json(json!({"llm_configured": false, "generation_available": false}))
 }
 
 async fn require_write(

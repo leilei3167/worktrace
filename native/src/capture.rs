@@ -23,7 +23,7 @@ struct Sampler {
     pause: Option<Pause>,
     captures: u64,
     database_error: bool,
-    _lease: WriteLease,
+    _lease: Arc<WriteLease>,
 }
 
 impl Sampler {
@@ -45,7 +45,7 @@ pub struct WindowCapture(Arc<Mutex<Sampler>>);
 impl WindowCapture {
     pub fn start(
         db: Connection,
-        lease: WriteLease,
+        lease: Arc<WriteLease>,
         allowed: Vec<String>,
         policy: WindowPolicy,
     ) -> (Self, JoinHandle<()>) {
