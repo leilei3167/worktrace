@@ -10,18 +10,18 @@ use serde_json::json;
 use crate::storage::ReadDb;
 
 #[derive(Default, Deserialize)]
-struct DateRange {
-    start_date: Option<String>,
-    end_date: Option<String>,
+pub(crate) struct DateRange {
+    pub(crate) start_date: Option<String>,
+    pub(crate) end_date: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
-struct AiQuery {
+pub(crate) struct AiQuery {
     #[serde(flatten)]
-    dates: DateRange,
-    tool: Option<String>,
-    q: Option<String>,
-    limit: Option<String>,
+    pub(crate) dates: DateRange,
+    pub(crate) tool: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -51,17 +51,17 @@ struct AiTurn {
 }
 
 #[derive(Default, Deserialize)]
-struct ImQuery {
+pub(crate) struct ImQuery {
     #[serde(flatten)]
-    dates: DateRange,
-    platform: Option<String>,
-    category: Option<String>,
-    q: Option<String>,
-    limit: Option<String>,
+    pub(crate) dates: DateRange,
+    pub(crate) platform: Option<String>,
+    pub(crate) category: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
 #[derive(Serialize)]
-struct ImRecord {
+pub(crate) struct ImRecord {
     id: i64,
     timestamp: String,
     ended_at: String,
@@ -275,7 +275,56 @@ fn ai_turn(row: &Row<'_>) -> rusqlite::Result<AiTurn> {
     })
 }
 
-fn select_im(conn: &Connection, query: ImQuery, limit: i64) -> rusqlite::Result<Vec<ImRecord>> {
+pub(crate) fn compact_ai_sessions(
+    conn: &Connection,
+    query: AiQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let terms: Vec<_> = query
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    Ok(select_ai(conn, query, limit)?
+        .into_iter()
+        .map(|mut session| {
+            if !terms.is_empty() {
+                session.turns.sort_by_cached_key(|turn| {
+                    let text =
+                        format!("{} {}", turn.user_prompt, turn.assistant_reply).to_lowercase();
+                    !terms.iter().any(|term| text.contains(term))
+                });
+            }
+            let turns: Vec<_> = session.turns.into_iter().take(10).map(|turn| json!({
+            "id": turn.id,
+            "turn_index": turn.turn_index,
+            "timestamp": turn.timestamp,
+            "user_prompt": turn.user_prompt.chars().take(400).collect::<String>(),
+            "assistant_reply": turn.assistant_reply.chars().take(400).collect::<String>(),
+            "model": turn.model,
+        })).collect();
+            json!({
+                "id": session.id,
+                "tool": session.tool,
+                "title": session.title,
+                "workspace_path": session.workspace_path,
+                "source_file": session.source_file,
+                "started_at": session.started_at,
+                "updated_at": session.updated_at,
+                "turn_count": session.turn_count,
+                "turns": turns,
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn select_im(
+    conn: &Connection,
+    query: ImQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<ImRecord>> {
     let mut filters = Filters::new(query.dates, "timestamp");
     filters.equal("platform", query.platform);
     filters.equal("category", query.category);

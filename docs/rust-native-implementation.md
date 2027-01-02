@@ -19,7 +19,7 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 探针使用临时目录生成 [R01 旧版历史](rust-r01-baseline.md)，在另一工作目录启动 Rust 二进制。程序的 `--headless` 需要显式 `--data-dir` 和 `--port`，只允许回环访问。`--port 0` 让系统分配端口，程序把地址写入就绪消息。数据目录必须已有停写的旧库副本。即使数据库以只读模式打开，SQLite 仍可能在副本旁创建 `-wal` 和 `-shm` 文件。不要传入正在使用的旧版数据库。
 
-模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail` 和 `search_activities`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情和带筛选的检索。其余工具和提示词尚未接入。
+模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail`、`search_activities`、`get_ai_sessions` 和 `get_im_and_mail_records`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情、带筛选的检索、AI 对话轮次优先级和截断规则，以及消息查询。其余工具和提示词尚未接入。
 
 `--init-copy --data-dir <已存在的空目录>` 可创建与旧版兼容的空 SQLite 数据库和隔离写入标记，不运行 Python 或服务器。它不接受已有内容的目录，也不会迁移或覆盖任何旧库。
 

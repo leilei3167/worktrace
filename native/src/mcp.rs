@@ -23,6 +23,7 @@ use serde_json::json;
 use crate::{
     detail::item_detail,
     history::{ReportFilter, saved_reports},
+    library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
     search::{SearchFilter, search_scoped},
     storage::ReadDb,
 };
@@ -41,6 +42,27 @@ struct ActivitySearchQuery {
     start_date: Option<String>,
     end_date: Option<String>,
     sources: Option<Vec<String>>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct AiSessionsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    tool: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ImRecordsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    platform: Option<String>,
+    category: Option<String>,
+    query: Option<String>,
     limit: Option<i64>,
 }
 
@@ -168,6 +190,71 @@ impl WorkTraceMcp {
     }
 
     #[tool(
+        description = "Query captured AI sessions, with matching turns first when query is supplied."
+    )]
+    async fn get_ai_sessions(
+        &self,
+        Parameters(query): Parameters<AiSessionsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let today = Local::now().date_naive();
+        let (mut start_date, mut end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        if start_date.is_none()
+            && end_date.is_none()
+            && query.query.as_deref().unwrap_or_default().is_empty()
+        {
+            start_date = Some(today.to_string());
+            end_date = start_date.clone();
+        }
+        let filters = AiQuery {
+            dates: DateRange {
+                start_date,
+                end_date,
+            },
+            tool: query.tool,
+            q: query.query,
+            limit: None,
+        };
+        self.read_activity("Could not read AI sessions", move |conn| {
+            let sessions = compact_ai_sessions(conn, filters, query.limit.unwrap_or(20))?;
+            Ok(json!({"count": sessions.len(), "sessions": sessions}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Query captured instant messages and mail by date, platform, and category."
+    )]
+    async fn get_im_and_mail_records(
+        &self,
+        Parameters(query): Parameters<ImRecordsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            Local::now().date_naive(),
+        )?;
+        let filters = ImQuery {
+            dates: DateRange {
+                start_date,
+                end_date,
+            },
+            platform: query.platform,
+            category: query.category,
+            q: query.query,
+            limit: None,
+        };
+        self.read_activity("Could not read messages", move |conn| {
+            let records = select_im(conn, filters, query.limit.unwrap_or(30))?;
+            Ok(json!({"count": records.len(), "records": records}))
+        })
+        .await
+    }
+
+    #[tool(
         description = "Full-text search of local activities, with optional dates and source filters."
     )]
     async fn search_activities(
@@ -261,6 +348,24 @@ impl WorkTraceMcp {
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ErrorData::internal_error("Could not read saved reports", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+}
+
+impl WorkTraceMcp {
+    async fn read_activity(
+        &self,
+        failure: &'static str,
+        read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<serde_json::Value> + Send + 'static,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || read(&db.connect()?))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ErrorData::internal_error(failure, None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
         )]))
