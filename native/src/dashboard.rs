@@ -23,7 +23,7 @@ struct Summary {
 }
 
 #[derive(Serialize)]
-struct AppActivity {
+pub struct AppActivity {
     app_name: String,
     process_name: String,
     duration_sec: f64,
@@ -32,25 +32,25 @@ struct AppActivity {
 }
 
 #[derive(Serialize)]
-struct WorkCard {
-    id: i64,
-    date: String,
-    start_time: String,
-    end_time: String,
-    title: String,
-    category: String,
-    project: String,
-    summary: String,
+pub struct WorkCard {
+    pub id: i64,
+    pub date: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub title: String,
+    pub category: String,
+    pub project: String,
+    pub summary: String,
     key_outputs_json: String,
     source_refs_json: String,
-    key_outputs: Vec<Value>,
-    source_refs: Vec<Value>,
-    generated_by: String,
-    created_at: String,
+    pub key_outputs: Vec<Value>,
+    pub source_refs: Vec<Value>,
+    pub generated_by: String,
+    pub created_at: String,
 }
 
 #[derive(Serialize)]
-struct AiSession {
+pub struct AiSession {
     id: i64,
     tool: String,
     title: String,
@@ -63,7 +63,7 @@ struct AiSession {
 }
 
 #[derive(Serialize)]
-struct GitCommit {
+pub struct GitCommit {
     timestamp: String,
     repo: String,
     branch: String,
@@ -74,7 +74,7 @@ struct GitCommit {
 }
 
 #[derive(Default, Serialize)]
-struct Messages {
+pub struct Messages {
     total: usize,
     by_platform: BTreeMap<String, MessagePlatform>,
 }
@@ -99,25 +99,25 @@ struct MessagePreview {
     direction: String,
 }
 
-struct DayBounds {
+pub struct DayBounds {
     start: DateTime<FixedOffset>,
     end: DateTime<FixedOffset>,
-    db_start: String,
-    db_end: String,
+    pub db_start: String,
+    pub db_end: String,
 }
 
 impl DayBounds {
-    fn new(day: NaiveDate, offset: FixedOffset) -> Result<Self> {
+    pub fn between(first: NaiveDate, last: NaiveDate, offset: FixedOffset) -> Result<Self> {
         let midnight = |date: NaiveDate| {
             date.and_hms_opt(0, 0, 0)
                 .and_then(|time| offset.from_local_datetime(&time).single())
                 .ok_or(Error::InvalidQuery)
         };
         Ok(Self {
-            start: midnight(day)?,
-            end: midnight(day.succ_opt().ok_or(Error::InvalidQuery)?)?,
-            db_start: format!("{day}T00:00:00"),
-            db_end: format!("{day}T23:59:59.999999"),
+            start: midnight(first)?,
+            end: midnight(last.max(first).succ_opt().ok_or(Error::InvalidQuery)?)?,
+            db_start: format!("{first}T00:00:00"),
+            db_end: format!("{last}T23:59:59.999999"),
         })
     }
 
@@ -139,11 +139,11 @@ impl DayBounds {
     }
 }
 
-fn round_duration(seconds: f64) -> f64 {
+pub fn round_duration(seconds: f64) -> f64 {
     format!("{seconds:.1}").parse().unwrap_or(seconds)
 }
 
-fn format_duration(seconds: f64) -> String {
+pub fn format_duration(seconds: f64) -> String {
     let total = seconds.round_ties_even() as u64;
     let (hours, minutes, seconds) = (total / 3600, (total / 60) % 60, total % 60);
     match (hours, minutes, seconds) {
@@ -154,13 +154,19 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
-fn query_cards(conn: &Connection, day: &str) -> Result<Vec<WorkCard>> {
+pub fn query_cards(
+    conn: &Connection,
+    first: &str,
+    last: &str,
+    limit: u32,
+) -> Result<Vec<WorkCard>> {
     conn.prepare(
         "SELECT id, date, start_time, end_time, title, category, project, summary,
          key_outputs_json, source_refs_json, generated_by, created_at
-         FROM work_cards WHERE date = ?1 ORDER BY start_time DESC, id DESC LIMIT 50",
+         FROM work_cards WHERE date BETWEEN ?1 AND ?2
+         ORDER BY date DESC, start_time DESC, id DESC LIMIT ?3",
     )?
-    .query_map([day], |row| {
+    .query_map(params![first, last, limit], |row| {
         let key_outputs_json: String = row.get(8)?;
         let source_refs_json: String = row.get(9)?;
         Ok(WorkCard {
@@ -183,7 +189,7 @@ fn query_cards(conn: &Connection, day: &str) -> Result<Vec<WorkCard>> {
     .collect()
 }
 
-fn preview(text: &str, limit: usize) -> String {
+pub fn preview(text: &str, limit: usize) -> String {
     let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match cleaned.char_indices().nth(limit) {
         None => cleaned,
@@ -194,7 +200,7 @@ fn preview(text: &str, limit: usize) -> String {
     }
 }
 
-fn query_ai(conn: &Connection, bounds: &DayBounds) -> Result<Vec<AiSession>> {
+pub fn query_ai(conn: &Connection, bounds: &DayBounds) -> Result<Vec<AiSession>> {
     let mut query = conn.prepare(
         "SELECT id, tool, title, workspace_path, started_at, updated_at, turn_count
          FROM ai_sessions WHERE updated_at BETWEEN ?1 AND ?2
@@ -234,29 +240,59 @@ fn query_ai(conn: &Connection, bounds: &DayBounds) -> Result<Vec<AiSession>> {
         .collect()
 }
 
-fn query_git(conn: &Connection, bounds: &DayBounds) -> Result<Vec<GitCommit>> {
+pub struct GitFileEvent {
+    pub timestamp: String,
+    pub event_type: String,
+    pub repo: String,
+    branch: String,
+    commit_hash: String,
+    author: String,
+    pub title_or_path: String,
+    detail: String,
+}
+
+impl GitFileEvent {
+    pub fn into_commit(self) -> GitCommit {
+        GitCommit {
+            timestamp: self.timestamp,
+            repo: self.repo,
+            branch: self.branch,
+            commit_hash: self.commit_hash,
+            author: self.author,
+            message: self.title_or_path,
+            detail: preview(&self.detail, 200),
+        }
+    }
+}
+
+pub fn query_git_files(
+    conn: &Connection,
+    bounds: &DayBounds,
+    include_files: bool,
+) -> Result<Vec<GitFileEvent>> {
     conn.prepare(
-        "SELECT timestamp, repo_or_root, branch, commit_hash, author, title_or_path, detail
-         FROM (SELECT * FROM git_and_file_events WHERE timestamp BETWEEN ?1 AND ?2
+        "SELECT timestamp, repo_or_root, branch, commit_hash, author, title_or_path, detail, event_type
+         FROM (SELECT id, timestamp, repo_or_root, branch, commit_hash, author, title_or_path,
+                      detail, event_type FROM git_and_file_events WHERE timestamp BETWEEN ?1 AND ?2
                ORDER BY timestamp DESC, id DESC LIMIT 500)
-         WHERE event_type = 'git_commit' ORDER BY timestamp DESC, id DESC LIMIT 50",
+         WHERE ?3 OR event_type = 'git_commit' ORDER BY timestamp DESC, id DESC LIMIT ?4",
     )?
-    .query_map(params![bounds.db_start, bounds.db_end], |row| {
-        let detail: String = row.get(6)?;
-        Ok(GitCommit {
+    .query_map(params![bounds.db_start, bounds.db_end, include_files, if include_files { 500 } else { 50 }], |row| {
+        Ok(GitFileEvent {
             timestamp: row.get(0)?,
             repo: row.get(1)?,
             branch: row.get(2)?,
             commit_hash: row.get(3)?,
             author: row.get(4)?,
-            message: row.get(5)?,
-            detail: preview(&detail, 200),
+            title_or_path: row.get(5)?,
+            detail: row.get(6)?,
+            event_type: row.get(7)?,
         })
     })?
     .collect()
 }
 
-fn query_messages(conn: &Connection, bounds: &DayBounds) -> Result<Messages> {
+pub fn query_messages(conn: &Connection, bounds: &DayBounds) -> Result<Messages> {
     let mut query = conn.prepare(
         "SELECT timestamp, platform, category, peer_or_channel, summary_text, direction
          FROM im_activities WHERE timestamp BETWEEN ?1 AND ?2
@@ -295,10 +331,24 @@ fn query_messages(conn: &Connection, bounds: &DayBounds) -> Result<Messages> {
     Ok(messages)
 }
 
-pub fn dashboard(conn: &Connection, day: NaiveDate, offset: FixedOffset) -> Result<Dashboard> {
-    let bounds = DayBounds::new(day, offset)?;
+pub struct ActiveWindow {
+    pub duration: f64,
+    pub url: String,
+    pub title: String,
+    pub project: String,
+}
+
+pub struct WindowTotals {
+    pub active: f64,
+    pub afk: f64,
+    pub top_apps: Vec<AppActivity>,
+    pub active_windows: Vec<ActiveWindow>,
+}
+
+pub fn query_windows(conn: &Connection, bounds: &DayBounds, details: bool) -> Result<WindowTotals> {
     let mut query = conn.prepare(
-        "SELECT started_at, ended_at, duration_sec, is_afk, process_name, app_name FROM window_events
+        "SELECT started_at, ended_at, duration_sec, is_afk, process_name, app_name,
+                url, window_title, project_hint FROM window_events
          WHERE ended_at >= ?1 AND started_at <= ?2
          ORDER BY started_at DESC, id DESC LIMIT 5000",
     )?;
@@ -306,6 +356,7 @@ pub fn dashboard(conn: &Connection, day: NaiveDate, offset: FixedOffset) -> Resu
     let mut active = 0.0;
     let mut afk = 0.0;
     let mut apps = HashMap::new();
+    let mut active_windows = Vec::new();
     while let Some(row) = rows.next()? {
         let start: String = row.get(0)?;
         let end: String = row.get(1)?;
@@ -329,6 +380,14 @@ pub fn dashboard(conn: &Connection, day: NaiveDate, offset: FixedOffset) -> Resu
             apps.entry((app.to_owned(), process.to_owned()))
                 .or_insert((0.0, first_seen))
                 .0 += duration;
+            if details {
+                active_windows.push(ActiveWindow {
+                    duration,
+                    url: row.get(6)?,
+                    title: row.get(7)?,
+                    project: row.get(8)?,
+                });
+            }
         }
     }
     let mut apps: Vec<_> = apps.into_iter().collect();
@@ -346,17 +405,31 @@ pub fn dashboard(conn: &Connection, day: NaiveDate, offset: FixedOffset) -> Resu
             pct: round_duration(duration / active * 100.0),
         })
         .collect();
+    Ok(WindowTotals {
+        active,
+        afk,
+        top_apps,
+        active_windows,
+    })
+}
+
+pub fn dashboard(conn: &Connection, day: NaiveDate, offset: FixedOffset) -> Result<Dashboard> {
+    let bounds = DayBounds::between(day, day, offset)?;
+    let windows = query_windows(conn, &bounds, false)?;
     let date = day.to_string();
 
     Ok(Dashboard {
-        work_cards: query_cards(conn, &date)?,
+        work_cards: query_cards(conn, &date, &date, 50)?,
         date,
         summary: Summary {
-            total_active_sec: round_duration(active),
-            total_afk_sec: round_duration(afk),
-            top_apps,
+            total_active_sec: round_duration(windows.active),
+            total_afk_sec: round_duration(windows.afk),
+            top_apps: windows.top_apps,
             ai_sessions: query_ai(conn, &bounds)?,
-            git_commits: query_git(conn, &bounds)?,
+            git_commits: query_git_files(conn, &bounds, false)?
+                .into_iter()
+                .map(GitFileEvent::into_commit)
+                .collect(),
             im_activities: query_messages(conn, &bounds)?,
         },
     })

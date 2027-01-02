@@ -19,7 +19,7 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 探针使用临时目录生成 [R01 旧版历史](rust-r01-baseline.md)，在另一工作目录启动 Rust 二进制。程序的 `--headless` 需要显式 `--data-dir` 和 `--port`，只允许回环访问。`--port 0` 让系统分配端口，程序把地址写入就绪消息。数据目录必须已有停写的旧库副本。即使数据库以只读模式打开，SQLite 仍可能在副本旁创建 `-wal` 和 `-shm` 文件。不要传入正在使用的旧版数据库。
 
-模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail`、`search_activities`、`get_ai_sessions`、`get_im_and_mail_records` 和 `get_work_cards`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情、带筛选的检索、AI 对话轮次优先级和截断规则、消息查询，以及卡片去重和排序。其余工具和提示词尚未接入。
+模型上下文协议（MCP）的两种传输已接入旧版 11 项工具中的 10 项。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。查询涵盖工作卡片、跨来源关联、记录详情、持久化工作汇总、保存的报告、全文搜索、AI 会话、消息、时间轴和采集状态。各查询都用隔离历史副本与旧版对照；HTTP 采集状态只报告当前 Rust 进程的能力，不模拟尚未迁移的后台采集器。报告上下文和动态提示词尚未接入。
 
 `--init-copy --data-dir <已存在的空目录>` 可创建与旧版兼容的空 SQLite 数据库和隔离写入标记，不运行 Python 或服务器。它不接受已有内容的目录，也不会迁移或覆盖任何旧库。
 
@@ -34,6 +34,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 `/api/timeline` 支持合并会话和原始明细、日期与来源筛选，原始详情不截断。`scripts.smoke_native_timeline --browser` 与旧版进行完整 JSON 对照，并用真实 Chromium 验证切换和筛选。MCP 的 `get_timeline` 共用数据查询，将详情截断到 300 个 Unicode 字符，并提示通过 `get_record_detail` 获取完整内容。`scripts.smoke_native_mcp_timeline` 用两种传输验证查询和截断契约。
 
 `scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。
+
+MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
 ## 进度和交付条件
 

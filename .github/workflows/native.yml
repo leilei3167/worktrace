@@ -73,6 +73,10 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_mcp_timeline --exe native/target/release/WorkTrace.exe
       - name: Check isolated storage and collector status over both MCP transports
         run: python -X utf8 -m scripts.smoke_native_collector_status --exe native/target/release/WorkTrace.exe
+      - name: Compare cross-source work lookup over both MCP transports
+        run: python -X utf8 -m scripts.smoke_native_related --exe native/target/release/WorkTrace.exe
+      - name: Compare work summaries over both MCP transports
+        run: python -X utf8 -m scripts.smoke_native_work_summary --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate

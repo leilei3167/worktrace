@@ -31,6 +31,7 @@ use crate::{
     settings_file,
     storage::ReadDb,
     timeline::{TimelineItem, timeline},
+    work_summary,
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -122,6 +123,15 @@ fn related_date_input(input: &str) -> &str {
         }
         _ => input,
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct WorkSummaryQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    #[serde(default)]
+    include_raw_details: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -543,6 +553,42 @@ impl WorkTraceMcp {
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ErrorData::internal_error("Could not find related work", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Summarize persisted work over a date range (including relative dates). Raw details are optional."
+    )]
+    async fn get_work_summary(
+        &self,
+        Parameters(query): Parameters<WorkSummaryQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = Local::now().fixed_offset();
+        let today = now.date_naive();
+        let (first, last) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        let parse = |date: Option<String>| {
+            date.map_or(Ok(today), |date| {
+                NaiveDate::parse_from_str(date.get(..10).unwrap_or(&date), "%Y-%m-%d")
+                    .map_err(|_| ErrorData::invalid_params("Invalid summary date", None))
+            })
+        };
+        let (first, last) = (parse(first)?, parse(last)?);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut connection = db.connect()?;
+            let snapshot = connection.transaction()?;
+            work_summary::get_work_summary(&snapshot, first, last, query.include_raw_details, now)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not read work summary", None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
         )]))

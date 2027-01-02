@@ -37,6 +37,7 @@ mod settings_http;
 mod storage;
 mod timeline;
 mod window_gate;
+mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
