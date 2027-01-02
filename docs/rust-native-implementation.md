@@ -19,7 +19,7 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 探针使用临时目录生成 [R01 旧版历史](rust-r01-baseline.md)，在另一工作目录启动 Rust 二进制。程序的 `--headless` 需要显式 `--data-dir` 和 `--port`，只允许回环访问。`--port 0` 让系统分配端口，程序把地址写入就绪消息。数据目录必须已有停写的旧库副本。即使数据库以只读模式打开，SQLite 仍可能在副本旁创建 `-wal` 和 `-shm` 文件。不要传入正在使用的旧版数据库。
 
-模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用互相独立的历史副本走完整会话，并与 R01 的历史日报对照。其余工具和提示词尚未接入。
+模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail` 和 `search_activities`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情和带筛选的检索。其余工具和提示词尚未接入。
 
 `--init-copy --data-dir <已存在的空目录>` 可创建与旧版兼容的空 SQLite 数据库和隔离写入标记，不运行 Python 或服务器。它不接受已有内容的目录，也不会迁移或覆盖任何旧库。
 
@@ -27,7 +27,7 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。目前 `/api/report` 仅提供手工编辑所需的能力状态，不返回生成内容；模型生成仍未接入。
 
-历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉和数据来源采集不属于这三个读接口。
+历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 
 ## 进度和交付条件
 
