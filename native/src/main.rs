@@ -24,6 +24,7 @@ mod mcp;
 mod platform;
 mod report_http;
 mod report_writes;
+mod schema;
 mod search;
 mod service;
 mod storage;
@@ -31,15 +32,17 @@ mod window_gate;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio", "init_copy"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
     #[arg(long)]
     mcp_stdio: bool,
     #[arg(long)]
+    init_copy: bool,
+    #[arg(long)]
     data_dir: PathBuf,
-    #[arg(long, conflicts_with = "mcp_stdio")]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
@@ -103,6 +106,11 @@ async fn require_local_authority(
 async fn main() -> io::Result<()> {
     let args = Args::parse();
     let data_dir = isolated_data_dir(&args.data_dir)?;
+    if args.init_copy {
+        storage::initialize_copy(&data_dir)?;
+        println!("Initialized an isolated WorkTrace database");
+        return Ok(());
+    }
     let db = storage::ReadDb::in_directory(&data_dir)?;
     if args.mcp_stdio {
         return mcp::serve_stdio(db).await;
