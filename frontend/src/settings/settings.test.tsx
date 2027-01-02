@@ -491,7 +491,10 @@ describe('Settings MCP access', () => {
     return baseRoutes()
   }
 
-  function snippetsRoute(server: ReturnType<typeof baseRoutes>['server']) {
+  function snippetsRoute(
+    server: ReturnType<typeof baseRoutes>['server'],
+    capabilities: { auto_setup_available?: boolean } = {},
+  ) {
     server.routes['GET /api/mcp-snippets'] = () => ({
       http_url: 'http://127.0.0.1:18765/mcp',
       stdio_command: '"WorkTrace.exe" --mcp-stdio',
@@ -511,8 +514,23 @@ describe('Settings MCP access', () => {
         description: '飞书官方 MCP 服务',
         config: { mcpServers: { 'lark-mcp': { command: 'npx' } } },
       },
+      ...capabilities,
     })
   }
+
+  it('disables client setup only when the server explicitly reports a read-only candidate', async () => {
+    const { server } = mcpRoutes()
+    snippetsRoute(server, { auto_setup_available: false })
+    await renderSettings()
+    await user.click(screen.getByRole('tab', { name: 'MCP 接入' }))
+
+    await waitFor(() => expect(screen.getByText('候选版不会扫描或写入本机客户端配置。')).toBeTruthy())
+    const setup = screen.getByRole('button', { name: '一键自动配置本机 AI 客户端' }) as HTMLButtonElement
+    expect(setup.disabled).toBe(true)
+    await user.click(setup)
+    expect(callsTo(server, 'POST', '/api/mcp/auto-setup')).toHaveLength(0)
+    expect(screen.getByText(/"type": "http"/)).toBeTruthy()
+  })
 
   it('shows the MCP snippet for the selected client and transport', async () => {
     const { server } = mcpRoutes()

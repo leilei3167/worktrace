@@ -28,6 +28,7 @@ mod history;
 mod library;
 mod local_paths;
 mod mcp;
+mod mcp_snippets;
 mod memory;
 mod model_report;
 mod model_report_payload;
@@ -349,6 +350,11 @@ async fn main() -> io::Result<()> {
         .merge(timeline::routes(db.clone()))
         .merge(work_cards::routes(db.clone(), write_routes))
         .merge(onboarding::routes(db.clone(), settings_lease.clone()))
+        .merge(mcp_snippets::routes(
+            &authority,
+            &env::current_exe()?,
+            &data_dir,
+        ))
         .merge(settings_http::routes(data_dir, settings_lease))
         .merge(mcp::router(db, capture))
         .route("/", get(console::index))

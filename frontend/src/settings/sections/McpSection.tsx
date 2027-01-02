@@ -55,6 +55,7 @@ export function McpSection({
   const snippetObj = (mode === 'stdio' ? entry?.stdio : entry?.streamable_http) ?? null
   const snippetText = snippetObj ? JSON.stringify(snippetObj, null, 2) : '加载中...'
   const larkText = snippets ? JSON.stringify(snippets.lark_mcp?.config ?? {}, null, 2) : '加载中...'
+  const setupUnavailable = snippets?.auto_setup_available === false
 
   async function copyText(text: string, label: string) {
     try {
@@ -66,6 +67,7 @@ export function McpSection({
   }
 
   async function runAutoSetup() {
+    if (setupUnavailable) return
     setSetupBusy(true)
     const transport = mode === 'stdio' ? 'stdio' : 'http'
     try {
@@ -91,18 +93,22 @@ export function McpSection({
 
   return (
     <div className="wt-s-stack">
-      <Panel title="MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude / Cursor）">
-        <Note>
-          单文件 WorkTrace.exe 启动即自动开启内置 Streamable HTTP MCP 服务（默认
-          http://127.0.0.1:18765/mcp），也支持通过 WorkTrace.exe --mcp-stdio 以 stdio 模式接入。
-        </Note>
+      <Panel title={setupUnavailable ? 'MCP 接入配置' : 'MCP 一键接入配置（支持 Antigravity / Codex / DSH / Claude / Cursor）'}>
+        {setupUnavailable ? (
+          <Note>当前 Streamable HTTP 地址：<code>{snippets.http_url}</code></Note>
+        ) : (
+          <Note>
+            单文件 WorkTrace.exe 启动即自动开启内置 Streamable HTTP MCP 服务（默认
+            http://127.0.0.1:18765/mcp），也支持通过 WorkTrace.exe --mcp-stdio 以 stdio 模式接入。
+          </Note>
+        )}
         <div className="wt-s-btnrow">
-          <button type="button" className="primary" disabled={setupBusy} onClick={() => void runAutoSetup()}>
+          <button type="button" className="primary" disabled={setupBusy || setupUnavailable} onClick={() => void runAutoSetup()}>
             {setupBusy ? '配置中...' : '一键自动配置本机 AI 客户端'}
           </button>
-          <Note>自动检测已安装的 Antigravity / Codex / Claude / Cursor 并备份原配置（.bak）</Note>
+          <Note>{setupUnavailable ? '候选版不会扫描或写入本机客户端配置。' : '自动检测已安装的 Antigravity / Codex / Claude / Cursor 并备份原配置（.bak）'}</Note>
         </div>
-        {setupResult ? (
+        {setupResult && !setupUnavailable ? (
           <div className="wt-s-sub">
             <div className="wt-s-sub-title">
               自动配置结果（传输模式: {setupResult.transport}）
