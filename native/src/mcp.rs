@@ -1,0 +1,273 @@
+use std::io;
+
+use axum::{
+    extract::Request,
+    http::{Method, StatusCode},
+    middleware::{Next, from_fn},
+    response::Response,
+};
+use chrono::{Datelike, Days, Local, NaiveDate};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars::JsonSchema,
+    tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    history::{ReportFilter, saved_reports},
+    storage::ReadDb,
+};
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct SavedReportQuery {
+    report_type: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    source: Option<String>,
+    limit: Option<i64>,
+}
+
+impl SavedReportQuery {
+    fn into_filter(self, today: NaiveDate) -> Result<ReportFilter, ErrorData> {
+        let (start_date, end_date) = report_date_range(
+            self.start_date.as_deref().unwrap_or_default(),
+            self.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        Ok(ReportFilter {
+            report_type: self.report_type,
+            start_date,
+            end_date,
+            source: self.source,
+            limit: self.limit.map(|limit| {
+                if limit < 0 {
+                    1
+                } else {
+                    u32::try_from(limit).unwrap_or(u32::MAX)
+                }
+            }),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DateInput<'a> {
+    Empty,
+    Literal(&'a str),
+    Day(u64),
+    Lookback(u64),
+    Week(u64),
+}
+
+fn invalid_date() -> ErrorData {
+    ErrorData::invalid_params("Relative date is out of range", None)
+}
+
+impl<'a> DateInput<'a> {
+    fn parse(value: &'a str) -> Result<Self, ErrorData> {
+        let value = value.trim();
+        let lower = value.to_ascii_lowercase();
+        Ok(match lower.as_str() {
+            "" => Self::Empty,
+            "today" | "\u{4ECA}\u{5929}" | "\u{4ECA}\u{65E5}" => Self::Day(0),
+            "yesterday" | "\u{6628}\u{5929}" | "\u{6628}\u{65E5}" => Self::Day(1),
+            "\u{524D}\u{5929}" => Self::Day(2),
+            "\u{5927}\u{524D}\u{5929}" => Self::Day(3),
+            "this_week" | "\u{672C}\u{5468}" => Self::Week(0),
+            "last_week" | "\u{4E0A}\u{5468}" => Self::Week(7),
+            other => {
+                let digits = other
+                    .strip_suffix('d')
+                    .map(|n| n.strip_prefix('-').unwrap_or(n));
+                match digits.filter(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    Some(digits) => Self::Lookback(digits.parse().map_err(|_| invalid_date())?),
+                    None => Self::Literal(value),
+                }
+            }
+        })
+    }
+
+    fn first_day(self, today: NaiveDate) -> Result<Option<String>, ErrorData> {
+        let days_ago = match self {
+            Self::Empty => return Ok(None),
+            Self::Literal(value) => return Ok(Some(value.to_owned())),
+            Self::Day(days) | Self::Lookback(days) => days,
+            Self::Week(days) => days + u64::from(today.weekday().num_days_from_monday()),
+        };
+        let date = today
+            .checked_sub_days(Days::new(days_ago))
+            .ok_or_else(invalid_date)?;
+        Ok(Some(date.to_string()))
+    }
+}
+
+fn report_date_range(
+    start: &str,
+    end: &str,
+    today: NaiveDate,
+) -> Result<(Option<String>, Option<String>), ErrorData> {
+    let start = DateInput::parse(start)?;
+    let end = DateInput::parse(end)?;
+    let first = start.first_day(today)?;
+    let last = match (start, end) {
+        (DateInput::Lookback(_), DateInput::Empty) => Some(today.to_string()),
+        (DateInput::Week(days), DateInput::Empty) => {
+            let offset = i64::from(today.weekday().num_days_from_monday()) + days as i64 - 6;
+            let sunday = today
+                .checked_sub_signed(chrono::Duration::days(offset))
+                .ok_or_else(invalid_date)?;
+            Some(sunday.to_string())
+        }
+        _ => end.first_day(today)?,
+    };
+    Ok((first.clone().or_else(|| last.clone()), last.or(first)))
+}
+
+#[derive(Clone)]
+struct WorkTraceMcp {
+    db: ReadDb,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl WorkTraceMcp {
+    fn new(db: ReadDb) -> Self {
+        Self {
+            db,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Query persisted daily and weekly reports by type, date range, and source."
+    )]
+    async fn get_saved_reports(
+        &self,
+        Parameters(query): Parameters<SavedReportQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let filter = query.into_filter(Local::now().date_naive())?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let reports = saved_reports(&db.connect()?, &filter, 20)?;
+            let reports = reports.into_iter().map(|report| json!({
+                "id": report.id,
+                "report_type": report.report_type,
+                "report_date": report.report_date,
+                "start_date": report.start_date,
+                "end_date": report.end_date,
+                "source": report.source,
+                "source_label": if report.source == "manual" { "\u{624b}\u{52A8}\u{751F}\u{6210}" }
+                                else { "AI \u{81EA}\u{52A8}\u{751F}\u{6210}" },
+                "style": report.style,
+                "model": report.model,
+                "markdown": report.markdown,
+                "created_at": report.created_at,
+                "updated_at": report.updated_at,
+            })).collect::<Vec<_>>();
+            Ok::<_, rusqlite::Error>(json!({"count": reports.len(), "reports": reports}))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not read saved reports", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for WorkTraceMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("WorkTrace", env!("CARGO_PKG_VERSION")))
+    }
+}
+
+pub fn router(db: ReadDb) -> axum::Router {
+    let mut sessions = LocalSessionManager::default();
+    sessions.session_config.sse_retry = None;
+    let service = StreamableHttpService::<_, LocalSessionManager>::new(
+        move || Ok(WorkTraceMcp::new(db.clone())),
+        sessions.into(),
+        StreamableHttpServerConfig::default()
+            .enforce_origin_validation()
+            .with_sse_retry(None),
+    );
+    axum::Router::new()
+        .route_service("/mcp", service.clone())
+        .route_service("/mcp/", service)
+        .layer(from_fn(legacy_delete_status))
+}
+
+async fn legacy_delete_status(request: Request, next: Next) -> Response {
+    let delete = request.method() == Method::DELETE;
+    let mut response = next.run(request).await;
+    // rmcp has already closed the session; older clients require 200 or 204.
+    if delete && response.status() == StatusCode::ACCEPTED {
+        *response.status_mut() = StatusCode::OK;
+    }
+    response
+}
+
+pub async fn serve_stdio(db: ReadDb) -> io::Result<()> {
+    WorkTraceMcp::new(db)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(io::Error::other)?
+        .waiting()
+        .await
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_query_normalizes_to_the_legacy_calendar_window() {
+        let today = NaiveDate::from_ymd_opt(2025, 3, 5).unwrap();
+        let filter = |params| {
+            serde_json::from_value::<SavedReportQuery>(params)
+                .unwrap()
+                .into_filter(today)
+                .map(|f| (f.start_date, f.end_date))
+        };
+        for (params, start, end) in [
+            (
+                json!({"start_date": "last_week"}),
+                "2025-02-24",
+                "2025-03-02",
+            ),
+            (
+                json!({"start_date": "\u{672C}\u{5468}"}),
+                "2025-03-03",
+                "2025-03-09",
+            ),
+            (json!({"start_date": "-2D"}), "2025-03-03", "2025-03-05"),
+            (
+                json!({"end_date": "\u{6628}\u{5929}"}),
+                "2025-03-04",
+                "2025-03-04",
+            ),
+        ] {
+            assert_eq!(
+                filter(params).unwrap(),
+                (Some(start.into()), Some(end.into()))
+            );
+        }
+        assert_eq!(filter(json!({})).unwrap(), (None, None));
+        assert!(filter(json!({"start_date": "999999999999999999999d"})).is_err());
+    }
+}
