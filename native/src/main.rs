@@ -48,7 +48,7 @@ mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "clone_copy"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
@@ -63,15 +63,17 @@ struct Args {
     mcp_stdio: bool,
     #[arg(long)]
     init_copy: bool,
+    #[arg(long, value_name = "SOURCE_DIRECTORY")]
+    clone_copy: Option<PathBuf>,
     #[arg(long, value_name = "REPOSITORY", requires = "write_copy")]
     import_git: Option<PathBuf>,
     #[arg(long)]
     data_dir: PathBuf,
-    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git"])]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git", "clone_copy"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
-    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "clone_copy"])]
     write_copy: bool,
 }
 
@@ -139,6 +141,12 @@ async fn main() -> io::Result<()> {
     if args.init_copy {
         storage::initialize_copy(&data_dir)?;
         println!("Initialized an isolated WorkTrace database");
+        return Ok(());
+    }
+    if let Some(source) = args.clone_copy {
+        let source = storage::ReadDb::in_directory(&isolated_data_dir(&source)?)?;
+        storage::clone_copy(&source, &data_dir)?;
+        println!("Cloned an isolated WorkTrace database without copying configuration");
         return Ok(());
     }
     let db = storage::ReadDb::in_directory(&data_dir)?;

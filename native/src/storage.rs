@@ -19,6 +19,109 @@ pub fn initialize_copy(directory: &Path) -> io::Result<()> {
     File::create_new(directory.join(COPY_MARKER))?.write_all(MARKER_CONTENT)
 }
 
+#[cfg(windows)]
+pub fn clone_copy(source: &ReadDb, target: &Path) -> io::Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    struct Staging(PathBuf);
+    impl Drop for Staging {
+        fn drop(&mut self) {
+            for file in [
+                "worktrace.db",
+                "worktrace.db-journal",
+                "worktrace.db-shm",
+                "worktrace.db-wal",
+                COPY_MARKER,
+            ] {
+                let _ = fs::remove_file(self.0.join(file));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    if target.read_dir()?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "--clone-copy requires an empty directory",
+        ));
+    }
+    let _source_handle = hold_unlinked_database(source.path())?;
+    let original = source.connect().map_err(io::Error::other)?;
+    let schema: u32 = original.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('work_cards','saved_reports','app_state','search_index')",
+        [], |row| row.get(0)
+    ).map_err(|_| io::Error::other("Cannot read the WorkTrace database schema"))?;
+    if schema != 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Source is not a supported WorkTrace database",
+        ));
+    }
+    let staging = target.join(".worktrace-native-clone");
+    fs::create_dir(&staging)?;
+    let staging = Staging(staging);
+    let snapshot = staging.0.join("worktrace.db");
+    {
+        let mut copy = Connection::open_with_flags(
+            &snapshot,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(io::Error::other)?;
+        let backup = Backup::new(&original, &mut copy).map_err(io::Error::other)?;
+        let start = Instant::now();
+        loop {
+            match backup
+                .step(128)
+                .map_err(|_| io::Error::other("Could not snapshot the legacy database"))?
+            {
+                StepResult::Done => break,
+                StepResult::Busy | StepResult::Locked => thread::sleep(Duration::from_millis(25)),
+                _ => (),
+            }
+            if start.elapsed() >= Duration::from_secs(120) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Snapshot timed out; use a stopped legacy copy",
+                ));
+            }
+        }
+    }
+    File::create_new(staging.0.join(COPY_MARKER))?.write_all(MARKER_CONTENT)?;
+    publish_new_file(&snapshot, &target.join("worktrace.db"))?;
+    publish_new_file(&staging.0.join(COPY_MARKER), &target.join(COPY_MARKER))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn clone_copy(_source: &ReadDb, _target: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let source = wide(source);
+    let target = wide(target);
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct ReadDb(PathBuf);
 
