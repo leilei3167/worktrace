@@ -21,9 +21,17 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    detail::item_detail,
     history::{ReportFilter, saved_reports},
     storage::ReadDb,
 };
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct RecordDetailQuery {
+    source: String,
+    id: i64,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -146,6 +154,29 @@ impl WorkTraceMcp {
             db,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(description = "Fetch a complete local activity record by source type and row ID.")]
+    async fn get_record_detail(
+        &self,
+        Parameters(query): Parameters<RecordDetailQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Ok::<_, rusqlite::Error>(match item_detail(&db.connect()?, &query.source, query.id)? {
+                Some(record) => json!({"found": true, "record": record}),
+                None => json!({
+                    "found": false, "source": query.source, "id": query.id, "error": "Record not found",
+                }),
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not read record detail", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
     }
 
     #[tool(
