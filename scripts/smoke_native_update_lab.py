@@ -92,7 +92,7 @@ def verify_interruption(exe: Path, lab: Path, fixture: Path, expected_version: s
                     image = ctypes.create_unicode_buffer(size.value)
                     if not kernel.QueryFullProcessImageNameW(child_handle, 0, image, ctypes.byref(size)):
                         raise ctypes.WinError(ctypes.get_last_error())
-                    assert Path(image.value) == candidate and kernel.WaitForSingleObject(child_handle, 0) == 258
+                    assert Path(image.value).samefile(candidate) and kernel.WaitForSingleObject(child_handle, 0) == 258
                     break
                 time.sleep(0.035)
             else:
@@ -176,12 +176,25 @@ def smoke(exe: Path, previous: Path, candidate: Path, expected_version: str, rus
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--candidate", type=Path)
     parser.add_argument("--expected-version", default="0.1.0-alpha.1")
     parser.add_argument("--rustc", default="rustc")
     args = parser.parse_args()
-    smoke(args.exe.resolve(strict=True), args.baseline.resolve(strict=True), args.candidate.resolve(strict=True), args.expected_version, args.rustc)
+    if (args.baseline is None) != (args.candidate is None):
+        parser.error("--baseline and --candidate must be supplied together")
+    exe = args.exe.resolve(strict=True)
+    if args.baseline is not None:
+        smoke(exe, args.baseline.resolve(strict=True), args.candidate.resolve(strict=True), args.expected_version, args.rustc)
+    else:
+        with TemporaryDirectory(prefix="worktrace_update_lab_archives_") as directory:
+            root = Path(directory)
+            baseline, candidate = root / "baseline.zip", root / "candidate.zip"
+            for package in (baseline, candidate):
+                with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                    bundle.write(exe, "WorkTrace.exe")
+                    bundle.writestr("fixture.txt", package.stem)
+            smoke(exe, baseline, candidate, args.expected_version, args.rustc)
     print("Native offline update lab smoke passed.")
 
 

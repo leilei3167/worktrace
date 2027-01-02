@@ -75,6 +75,12 @@ Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜�
 
 窗口标题目前仅通过测试替身核验闸门和存储：没有启用标题的生产入口，不读取真实焦点或标题。替身必须在标题读取前后证明窗口和焦点身份一致、会话未锁定、未发生暂停且明确不是密码控件；否则整条样本不写入。标题先匹配拒采规则，再脱敏后写入事件和全文索引，失败时一同回滚。现有 `--capture-process` 仍只采集进程名。
 
+### 隔离升级演练
+
+`--init-update-lab <新建临时实验根> --baseline-zip <旧Rust包> --expected-sha256 <摘要> --data-copy <停写SQLite副本目录>` 只为演练创建旧槽位和探针库。`--switch-update-lab <实验根> --candidate-zip <可信新Rust包> --expected-sha256 <摘要> --expected-version <版本>` 重新验证后只启动本次测试进程，回环只读探针通过才提交切换。`--recover-update-lab <实验根>` 撤回中断且未提交的切换，不启动程序。演练不写 Windows 自启，不接管已安装程序，也不对真实用户数据库执行迁移。
+
+`scripts.smoke_native_update_lab` 可用 `--baseline`、`--candidate` 指定两份真实便携包，否则用同一编译产物构造两个合成归档供持续集成执行。它验证成功、版本不符、探针超时、控制器退出后的恢复及旧槽位仍可读；Windows 子进程管理仅用于清理测试，不是网络或文件沙箱。
+
 ## 进度和交付条件
 
 | 阶段 | 已接入或待实现 | 通过条件 |

@@ -103,6 +103,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_work_cards --exe native/target/release/WorkTrace.exe --browser
       - name: Verify offline archive staging without installing anything
         run: python -X utf8 -m scripts.smoke_native_update_stage --exe native/target/release/WorkTrace.exe
+      - name: Rehearse isolated update, failure, and recovery
+        run: python -X utf8 -m scripts.smoke_native_update_lab --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate
