@@ -1,0 +1,191 @@
+{
+  "mcp_http": {
+    "reports": {
+      "count": 1,
+      "reports": [
+        {
+          "end_date": "2025-03-05",
+          "id": 1,
+          "markdown": "# 日报\n\n## 完成\n- 搭建 Web 控制台总览与隔离预览脚本\n- 与团队评审控制台验收清单\n\n## 待办\n- 补齐 960×720 视口的键盘可达性检查\n",
+          "model": "",
+          "report_date": "2025-03-05",
+          "report_type": "daily",
+          "source": "manual",
+          "source_label": "手动生成",
+          "start_date": "2025-03-05",
+          "style": "concise"
+        }
+      ]
+    },
+    "tools": [
+      "find_related_work",
+      "generate_report_context",
+      "get_ai_sessions",
+      "get_collector_status",
+      "get_im_and_mail_records",
+      "get_record_detail",
+      "get_saved_reports",
+      "get_timeline",
+      "get_work_cards",
+      "get_work_summary",
+      "search_activities"
+    ]
+  },
+  "mcp_stdio": {
+    "reports": {
+      "count": 1,
+      "reports": [
+        {
+          "end_date": "2025-03-05",
+          "id": 1,
+          "markdown": "# 日报\n\n## 完成\n- 搭建 Web 控制台总览与隔离预览脚本\n- 与团队评审控制台验收清单\n\n## 待办\n- 补齐 960×720 视口的键盘可达性检查\n",
+          "model": "",
+          "report_date": "2025-03-05",
+          "report_type": "daily",
+          "source": "manual",
+          "source_label": "手动生成",
+          "start_date": "2025-03-05",
+          "style": "concise"
+        }
+      ]
+    },
+    "tools": [
+      "find_related_work",
+      "generate_report_context",
+      "get_ai_sessions",
+      "get_collector_status",
+      "get_im_and_mail_records",
+      "get_record_detail",
+      "get_saved_reports",
+      "get_timeline",
+      "get_work_cards",
+      "get_work_summary",
+      "search_activities"
+    ]
+  },
+  "rest": {
+    "console": {
+      "assets_verified": true
+    },
+    "dashboard": {
+      "date": "2025-03-05",
+      "summary": {
+        "top_apps": [
+          {
+            "app_name": "Visual Studio Code",
+            "duration_formatted": "3h 10m",
+            "duration_sec": 11400.0,
+            "pct": 40.9,
+            "process_name": "Code.exe"
+          },
+          {
+            "app_name": "Google Chrome",
+            "duration_formatted": "1h 30m",
+            "duration_sec": 5400.0,
+            "pct": 19.4,
+            "process_name": "chrome.exe"
+          },
+          {
+            "app_name": "飞书",
+            "duration_formatted": "1h 25m",
+            "duration_sec": 5100.0,
+            "pct": 18.3,
+            "process_name": "Feishu.exe"
+          },
+          {
+            "app_name": "Notion",
+            "duration_formatted": "50m",
+            "duration_sec": 3000.0,
+            "pct": 10.8,
+            "process_name": "Notion.exe"
+          },
+          {
+            "app_name": "Windows Terminal",
+            "duration_formatted": "50m",
+            "duration_sec": 3000.0,
+            "pct": 10.8,
+            "process_name": "WindowsTerminal.exe"
+          }
+        ],
+        "total_active_sec": 27900.0,
+        "total_afk_sec": 3600.0
+      },
+      "work_cards": [
+        {
+          "generated_by": "rule",
+          "id": 4,
+          "title": "整理发布说明与周报草稿"
+        },
+        {
+          "generated_by": "manual",
+          "id": 3,
+          "title": "与团队评审控制台验收清单"
+        },
+        {
+          "generated_by": "rule",
+          "id": 2,
+          "title": "重构控制台交互层：统一导航壳层、状态管理与命令面板，同时补齐键盘可达性、焦点恢复与减少动态效果支持，并分别在 1440×900 与 960×720 验收视口下回归检查"
+        },
+        {
+          "generated_by": "rule",
+          "id": 1,
+          "title": "搭建 Web 控制台总览与隔离预览脚本"
+        }
+      ]
+    },
+    "report_stream": [
+      {
+        "message": "请先在配置中心配置并启用 LLM",
+        "reason": "llm_not_configured",
+        "type": "error"
+      }
+    ],
+    "reports": {
+      "count": 1,
+      "reports": [
+        {
+          "end_date": "2025-03-05",
+          "id": 1,
+          "markdown": "# 日报\n\n## 完成\n- 搭建 Web 控制台总览与隔离预览脚本\n- 与团队评审控制台验收清单\n\n## 待办\n- 补齐 960×720 视口的键盘可达性检查\n",
+          "model": "",
+          "report_date": "2025-03-05",
+          "report_type": "daily",
+          "source": "manual",
+          "start_date": "2025-03-05",
+          "style": "concise"
+        }
+      ]
+    },
+    "search": {
+      "count": 2,
+      "query": "r01contractmarker",
+      "results": [
+        {
+          "body": "跨日检索样本 r01contractmarker secret=[REDACTED]",
+          "metadata": {
+            "capture_method": "uia_semantic",
+            "process_name": "notepad.exe",
+            "url": ""
+          },
+          "source_id": 3,
+          "source_type": "screen_ocr",
+          "timestamp": "2025-03-05T23:59:00+08:00",
+          "title": "notepad.exe - 跨日检索样本"
+        },
+        {
+          "body": "跨日检索样本 r01contractmarker secret=[REDACTED]",
+          "metadata": {
+            "capture_method": "uia_semantic",
+            "process_name": "notepad.exe",
+            "url": ""
+          },
+          "source_id": 2,
+          "source_type": "screen_ocr",
+          "timestamp": "2025-03-05T08:01:00+08:00",
+          "title": "notepad.exe - 跨日检索样本"
+        }
+      ]
+    }
+  },
+  "sqlite_reopened": true
+}
