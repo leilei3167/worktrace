@@ -1,17 +1,18 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
 use zip::read::{ArchiveOffset, Config};
 use zip::unstable::read::ZipIterable;
 use zip::{CompressionMethod, ZipReadOptions};
 
-mod paths;
+pub(crate) mod paths;
 
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
@@ -29,6 +30,14 @@ pub struct Receipt {
 }
 
 pub fn stage(package: &Path, target: &Path, expected_digest: &str) -> io::Result<Receipt> {
+    Ok(stage_with_inventory(package, target, expected_digest)?.0)
+}
+
+pub(crate) fn stage_with_inventory(
+    package: &Path,
+    target: &Path,
+    expected_digest: &str,
+) -> io::Result<(Receipt, Inventory)> {
     if expected_digest.len() != 64 || !expected_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(reject(
             "invalid_sha256",
@@ -59,7 +68,7 @@ pub fn stage(package: &Path, target: &Path, expected_digest: &str) -> io::Result
     let _target_lock = paths::lock_directory(target)?;
     let pending = target.join("payload.partial");
     fs::create_dir(&pending)?;
-    extract(&mut archive, members, &pending)?;
+    let inventory = extract(&mut archive, members, &pending)?;
     paths::publish(&pending, &target.join("payload"))?;
 
     let receipt = Receipt {
@@ -72,7 +81,7 @@ pub fn stage(package: &Path, target: &Path, expected_digest: &str) -> io::Result
     crate::settings_file::replace_with(&target.join("staged.json"), None, |file| {
         Ok(serde_json::to_writer(file, &receipt)?)
     })?;
-    Ok(receipt)
+    Ok((receipt, inventory))
 }
 
 fn package_digest(file: &mut File) -> io::Result<String> {
@@ -82,9 +91,13 @@ fn package_digest(file: &mut File) -> io::Result<String> {
             "Archive exceeds the compressed size limit",
         ));
     }
+    digest_reader(file, MAX_ARCHIVE_BYTES)
+}
+
+fn digest_reader(reader: impl Read, limit: u64) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 32 * 1024];
-    let mut reader = file.take(MAX_ARCHIVE_BYTES + 1);
+    let mut reader = reader.take(limit + 1);
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -93,10 +106,7 @@ fn package_digest(file: &mut File) -> io::Result<String> {
         hasher.update(&buffer[..read]);
     }
     if reader.limit() == 0 {
-        return Err(reject(
-            "size_limit",
-            "Archive exceeds the compressed size limit",
-        ));
+        return Err(reject("size_limit", "File exceeds the byte limit"));
     }
     let mut digest = String::with_capacity(64);
     for byte in hasher.finalize() {
@@ -294,20 +304,95 @@ fn flatten(members: &mut [Member]) -> io::Result<()> {
     Ok(())
 }
 
-fn extract(archive: &mut ZipIterable<File>, members: Vec<Member>, root: &Path) -> io::Result<()> {
+#[derive(Default)]
+pub(crate) struct Inventory {
+    directories: Vec<PathBuf>,
+    files: Vec<(PathBuf, String)>,
+}
+
+impl Inventory {
+    pub(crate) fn executable_digest(&self) -> io::Result<&str> {
+        self.files
+            .iter()
+            .find(|(path, _)| path == Path::new(EXECUTABLE))
+            .map(|(_, digest)| digest.as_str())
+            .ok_or_else(|| {
+                reject(
+                    "missing_entry_point",
+                    "The payload inventory has no WorkTrace.exe",
+                )
+            })
+    }
+
+    pub(crate) fn verify_and_hold(self, root: &Path) -> io::Result<Vec<File>> {
+        let mut handles = vec![paths::lock_directory(root)?];
+        let expected = self.files.len() + self.directories.len();
+        for relative in &self.directories {
+            handles.push(paths::lock_directory(&root.join(relative))?);
+        }
+        for (relative, digest) in self.files {
+            let mut file = paths::open_regular(&root.join(relative), FILE_SHARE_READ)?;
+            if digest_reader(&mut file, MAX_MEMBER_BYTES)? != digest {
+                return Err(reject(
+                    "payload_changed",
+                    "The verified payload bytes changed",
+                ));
+            }
+            handles.push(file);
+        }
+        let mut observed = 0;
+        for relative in [Path::new("")]
+            .into_iter()
+            .chain(self.directories.iter().map(PathBuf::as_path))
+        {
+            for item in fs::read_dir(root.join(relative))? {
+                item?;
+                observed += 1;
+                if observed > expected {
+                    return Err(reject(
+                        "payload_changed",
+                        "The payload contains unexpected entries",
+                    ));
+                }
+            }
+        }
+        if observed != expected {
+            return Err(reject("payload_changed", "The payload entry count changed"));
+        }
+        Ok(handles)
+    }
+}
+
+pub(crate) fn verify_executable(exe: &Path, expected: &str) -> io::Result<File> {
+    let mut file = paths::open_regular(exe, FILE_SHARE_READ)?;
+    if digest_reader(&mut file, MAX_MEMBER_BYTES)? != expected {
+        return Err(reject(
+            "payload_changed",
+            "The saved baseline executable bytes changed",
+        ));
+    }
+    Ok(file)
+}
+
+fn extract(
+    archive: &mut ZipIterable<File>,
+    members: Vec<Member>,
+    root: &Path,
+) -> io::Result<Inventory> {
     let mut locks = HashMap::<PathBuf, File>::new();
+    let mut inventory = Inventory::default();
     locks.insert(root.to_owned(), paths::lock_directory(root)?);
     let entries = archive.files().map_err(zip_error)?;
     for member in members {
-        let mut destination = root.to_owned();
+        let mut relative = PathBuf::new();
         let directory_count = member.parts.len() - usize::from(!member.directory);
         for part in &member.parts[..directory_count] {
-            destination.push(part);
-            if let std::collections::hash_map::Entry::Vacant(lock) =
-                locks.entry(destination.clone())
-            {
-                fs::create_dir(&destination)?;
-                lock.insert(paths::lock_directory(&destination)?);
+            relative.push(part);
+            if let std::collections::hash_map::Entry::Vacant(lock) = locks.entry(relative.clone()) {
+                let path = root.join(&relative);
+                fs::create_dir(&path)?;
+                lock.insert(paths::lock_directory(&path)?);
+                inventory.directories.push(relative.clone());
             }
         }
         let entry = entries
@@ -322,10 +407,19 @@ fn extract(archive: &mut ZipIterable<File>, members: Vec<Member>, root: &Path) -
         let data = if member.directory {
             io::copy(&mut reader, &mut io::sink())?
         } else {
-            destination.push(&member.parts[directory_count]);
-            let mut output = File::create_new(destination)?;
+            relative.push(&member.parts[directory_count]);
+            let mut output = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(root.join(&relative))?;
             let copied = io::copy(&mut reader, &mut output)?;
             output.sync_all()?;
+            output.rewind()?;
+            inventory
+                .files
+                .push((relative, digest_reader(output, member.bytes)?));
             copied
         };
         if data != member.bytes {
@@ -335,5 +429,5 @@ fn extract(archive: &mut ZipIterable<File>, members: Vec<Member>, root: &Path) -
             ));
         }
     }
-    Ok(())
+    Ok(inventory)
 }
