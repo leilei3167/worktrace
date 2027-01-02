@@ -24,6 +24,7 @@ mod history;
 mod library;
 mod mcp;
 mod platform;
+mod privacy;
 mod report_http;
 mod report_writes;
 mod schema;

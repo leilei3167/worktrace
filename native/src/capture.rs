@@ -52,12 +52,7 @@ impl WindowCapture {
         let poll_every = policy.poll_every;
         let controller = Self(Arc::new(Mutex::new(Sampler {
             db,
-            gate: WindowGate::new(
-                allowed,
-                policy.denied_processes,
-                policy.afk_after,
-                policy.max_gap,
-            ),
+            gate: WindowGate::new(allowed, policy.privacy, policy.afk_after, policy.max_gap),
             pause: None,
             captures: 0,
             database_error: false,

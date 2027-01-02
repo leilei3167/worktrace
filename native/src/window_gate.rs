@@ -6,10 +6,11 @@ use rusqlite::Connection;
 
 use crate::heartbeat::{WindowSample, record};
 use crate::platform::ForegroundProcess;
+use crate::privacy::{CaptureContext, PrivacyGuard};
 
 pub struct WindowGate {
     allowed: HashSet<String>,
-    denied: HashSet<String>,
+    privacy: PrivacyGuard,
     afk_after: Duration,
     max_gap: Duration,
     contiguous: bool,
@@ -18,7 +19,7 @@ pub struct WindowGate {
 impl WindowGate {
     pub fn new(
         allowed: Vec<String>,
-        denied: Vec<String>,
+        privacy: PrivacyGuard,
         afk_after: Duration,
         max_gap: Duration,
     ) -> Self {
@@ -27,10 +28,7 @@ impl WindowGate {
                 .iter()
                 .filter_map(|name| process_key(name.trim()))
                 .collect(),
-            denied: denied
-                .iter()
-                .filter_map(|name| process_key(name.trim().rsplit(['/', '\\']).next()?))
-                .collect(),
+            privacy,
             afk_after,
             max_gap,
             contiguous: false,
@@ -58,7 +56,16 @@ impl WindowGate {
         let Some(key) = process_key(&sample.process_name) else {
             return Ok(None);
         };
-        if !self.allowed.contains(&key) || self.denied.contains(&key) {
+        if !self.allowed.contains(&key)
+            || self
+                .privacy
+                .blocked_reason(CaptureContext {
+                    process_name: &sample.process_name,
+                    ..CaptureContext::default()
+                })
+                .is_some()
+            || self.privacy.redact(&sample.process_name) != sample.process_name
+        {
             return Ok(None);
         }
         let id = record(
@@ -104,6 +111,7 @@ mod tests {
 
     use super::WindowGate;
     use crate::platform::ForegroundProcess;
+    use crate::privacy::{PrivacyConfig, PrivacyGuard};
 
     fn at(seconds: u32) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(&format!("2025-03-05T08:00:{seconds:02}+08:00")).unwrap()
@@ -147,7 +155,7 @@ mod tests {
         for (allowed, paused) in [(vec!["editor.exe".into()], true), (vec![], false)] {
             let mut gate = WindowGate::new(
                 allowed,
-                vec![],
+                PrivacyGuard::default(),
                 Duration::from_secs(60),
                 Duration::from_secs(30),
             );
@@ -170,7 +178,12 @@ mod tests {
                 "denied-demo.exe".into(),
                 r"C:\Demo\private.exe".into(),
             ],
-            vec![r"C:\Demo\DENIED-DEMO.exe".into()],
+            PrivacyConfig {
+                blacklisted_processes: vec![r"C:\Demo\DENIED-DEMO.exe".into()],
+                ..PrivacyConfig::default()
+            }
+            .compile()
+            .unwrap(),
             Duration::from_secs(60),
             Duration::from_secs(30),
         );
@@ -209,11 +222,38 @@ mod tests {
     }
 
     #[test]
+    fn an_allowed_process_name_that_requires_redaction_is_not_persisted() {
+        let mut db = database();
+        let mut gate = WindowGate::new(
+            vec!["password=synthetic.exe".into()],
+            PrivacyGuard::default(),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            gate.tick(&mut db, at(0), false, || process(
+                "password=synthetic.exe",
+                0
+            ))
+            .unwrap(),
+            None
+        );
+        for table in ["window_events", "search_index"] {
+            let count: u32 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
     fn pause_missing_session_and_rejection_do_not_extend_the_previous_interval() {
         let mut db = database();
         let mut gate = WindowGate::new(
             vec!["editor.exe".into()],
-            vec![],
+            PrivacyGuard::default(),
             Duration::from_secs(60),
             Duration::from_secs(30),
         );
@@ -260,7 +300,7 @@ mod tests {
         let new_gate = || {
             WindowGate::new(
                 vec!["editor.exe".into()],
-                vec![],
+                PrivacyGuard::default(),
                 Duration::from_secs(60),
                 Duration::from_secs(30),
             )
@@ -283,7 +323,7 @@ mod tests {
         let mut db = database();
         let mut gate = WindowGate::new(
             vec!["editor.exe".into()],
-            vec![],
+            PrivacyGuard::default(),
             Duration::from_secs(60),
             Duration::from_secs(30),
         );
