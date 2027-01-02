@@ -45,6 +45,8 @@ MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长
 
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。
 
+设置页可在显式 `--write-copy` 的隔离副本按日期删除和按保留期限清理。日期删除保留手工卡片；保留期清理只处理旧版定义的原始记录。记录和索引在同一事务中删除，不对稳定版数据运行。`scripts.smoke_native_data_maintenance` 验证旧版删除计数、索引、权限拒绝和回滚。
+
 ### 手动导入 Git 提交
 
 `WorkTrace.exe --import-git <本地仓库根目录> --data-dir <停写的隔离副本> --write-copy` 通过系统 Git 一次性读取当前 `HEAD` 最近 50 条匹配的提交，不启动服务、不联网、不发现其他仓库。仓库必须有独立且位于本地的 `.git` 目录；不导入链接工作树、共享对象、包含外部配置或需要延迟下载对象的仓库。

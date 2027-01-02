@@ -18,6 +18,7 @@ mod capture;
 mod config;
 mod console;
 mod dashboard;
+mod data_maintenance;
 mod detail;
 mod git_import;
 mod heartbeat;
@@ -205,6 +206,7 @@ async fn main() -> io::Result<()> {
             args.write_copy,
         ))
         .merge(report_http::routes(db.clone(), write_routes.clone()))
+        .merge(data_maintenance::routes(write_routes.clone()))
         .merge(library::routes(db.clone()))
         .merge(memory::routes(db.clone(), write_routes.clone()))
         .merge(detail::routes(db.clone()))

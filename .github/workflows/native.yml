@@ -63,6 +63,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_init --exe native/target/release/WorkTrace.exe
       - name: Clone and exercise a stopped legacy database copy
         run: python -X utf8 -m scripts.smoke_native_clone_copy --exe native/target/release/WorkTrace.exe
+      - name: Compare guarded history deletion and retention cleanup
+        run: python -X utf8 -m scripts.smoke_native_data_maintenance --exe native/target/release/WorkTrace.exe
       - name: Compare record details over REST and MCP
         run: python -X utf8 -m scripts.smoke_native_detail --exe native/target/release/WorkTrace.exe
       - name: Compare AI sessions, messages, and work cards over both MCP transports
