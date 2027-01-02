@@ -17,6 +17,7 @@ use crate::history::{self, ReportFilter};
 use crate::memory::write_daily_memory;
 use crate::search::{self, SearchFilter};
 use crate::storage::{ReadDb, WriteLease};
+use crate::work_summary;
 
 type ApiError = (StatusCode, &'static str);
 
@@ -52,6 +53,15 @@ struct DashboardQuery {
     date: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SummaryQuery {
+    date: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    include_raw_details: bool,
+}
+
 #[derive(Serialize)]
 struct DashboardResponse {
     #[serde(flatten)]
@@ -69,6 +79,7 @@ pub(crate) fn routes(db: ReadDb, collection: Collection, write: Option<Arc<Write
         .route("/api/reports/{report_id}", get(report_detail))
         .route("/api/search", get(search_records))
         .route("/api/dashboard", get(dashboard_for_day))
+        .route("/api/summary", get(work_summary_for_range))
         .with_state(ServiceState {
             db,
             collection,
@@ -206,6 +217,52 @@ async fn dashboard_for_day(
             status: state.collection.status().await,
         })
         .into_response(),
+        Err(reason) => error(reason),
+    }
+}
+
+async fn work_summary_for_range(
+    State(state): State<ServiceState>,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    let now = Local::now().fixed_offset();
+    let today = now.date_naive().to_string();
+    let requested_start = query
+        .start_date
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or(query.date.as_deref())
+        .unwrap_or(&today);
+    let start = requested_start.trim();
+    let start = if start.is_empty() { &today } else { start };
+    let requested_end = query
+        .end_date
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(start);
+    let end = requested_end.trim();
+    let end = if end.is_empty() { start } else { end };
+    let parse_day = |value: &str| {
+        NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Expected a date in YYYY-MM-DD format",
+            )
+        })
+    };
+    let (first, last) = match (parse_day(start), parse_day(end)) {
+        (Ok(first), Ok(last)) => (first, last),
+        (Err(reason), _) | (_, Err(reason)) => return error(reason),
+    };
+
+    // Unlike the legacy Python route, this snapshot has no live tracker. server_ts is response time;
+    // live_duration remains the persisted summary's idle placeholder, including for today's range.
+    match read(state.db, move |conn| {
+        work_summary::get_work_summary(conn, first, last, query.include_raw_details, now)
+    })
+    .await
+    {
+        Ok(summary) => Json(summary).into_response(),
         Err(reason) => error(reason),
     }
 }
