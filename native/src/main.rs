@@ -30,6 +30,7 @@ mod report_writes;
 mod schema;
 mod search;
 mod service;
+mod settings_http;
 mod storage;
 mod timeline;
 mod window_gate;
@@ -160,6 +161,7 @@ async fn main() -> io::Result<()> {
         .merge(library::routes(db.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
+        .merge(settings_http::routes(data_dir))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
