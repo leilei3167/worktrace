@@ -44,7 +44,7 @@ const INSTRUCTIONS: &str = concat!(
 );
 
 use crate::{
-    capture::WindowCapture,
+    collection::Collection,
     config::{LegacyConfig, ReportTemplates},
     detail::item_detail,
     history::{CardFilter, ReportFilter, saved_reports, work_cards},
@@ -52,7 +52,6 @@ use crate::{
     related::find_related,
     report_context::{ReportPeriod, dynamic_prompt},
     search::{SearchFilter, search_scoped},
-    service::collection_status,
     settings_file,
     storage::ReadDb,
     timeline::{TimelineItem, timeline},
@@ -416,7 +415,7 @@ struct WorkTraceMcp {
 #[derive(Clone)]
 enum StatusSource {
     Standalone,
-    Headless(Option<WindowCapture>),
+    Headless(Collection),
 }
 
 fn status_snapshot(db: &ReadDb) -> io::Result<serde_json::Value> {
@@ -479,7 +478,7 @@ impl WorkTraceMcp {
             .ok_or_else(|| ErrorData::internal_error("Could not read collector status", None))?;
         result["collectors"] = match &self.status {
             StatusSource::Standalone => json!("standalone_mcp_mode"),
-            StatusSource::Headless(capture) => collection_status(capture.as_ref()).await,
+            StatusSource::Headless(collection) => collection.status().await,
         };
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
@@ -875,14 +874,14 @@ impl ServerHandler for WorkTraceMcp {
     }
 }
 
-pub fn router(db: ReadDb, capture: Option<WindowCapture>) -> axum::Router {
+pub(crate) fn router(db: ReadDb, collection: Collection) -> axum::Router {
     let mut sessions = LocalSessionManager::default();
     sessions.session_config.sse_retry = None;
     let service = StreamableHttpService::<_, LocalSessionManager>::new(
         move || {
             Ok(WorkTraceMcp::new(
                 db.clone(),
-                StatusSource::Headless(capture.clone()),
+                StatusSource::Headless(collection.clone()),
             ))
         },
         sessions.into(),

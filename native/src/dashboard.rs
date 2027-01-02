@@ -125,7 +125,7 @@ impl DayBounds {
         })
     }
 
-    fn clip_duration(&self, start: &str, end: &str, stored: f64) -> f64 {
+    pub(crate) fn clip_duration(&self, start: &str, end: &str, stored: f64) -> f64 {
         let offset = self.start.offset();
         let parse = |time: &str| {
             let time = time.trim();

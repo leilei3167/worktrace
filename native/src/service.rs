@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::capture::WindowCapture;
+use crate::collection::Collection;
 use crate::dashboard;
 use crate::history::{self, ReportFilter};
 use crate::search::{self, SearchFilter};
@@ -21,15 +21,8 @@ type ApiError = (StatusCode, &'static str);
 #[derive(Clone)]
 struct ServiceState {
     db: ReadDb,
-    capture: Option<WindowCapture>,
+    collection: Collection,
     report_edits: bool,
-}
-
-pub(crate) async fn collection_status(capture: Option<&WindowCapture>) -> Value {
-    match capture {
-        Some(capture) => capture.status().await,
-        None => json!({"collectors": {}, "privacy_paused": null}),
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -59,7 +52,7 @@ struct DashboardResponse {
     status: Value,
 }
 
-pub fn routes(db: ReadDb, capture: Option<WindowCapture>, report_edits: bool) -> Router {
+pub(crate) fn routes(db: ReadDb, collection: Collection, report_edits: bool) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/control/pause", post(pause))
@@ -70,7 +63,7 @@ pub fn routes(db: ReadDb, capture: Option<WindowCapture>, report_edits: bool) ->
         .route("/api/dashboard", get(dashboard_for_day))
         .with_state(ServiceState {
             db,
-            capture,
+            collection,
             report_edits,
         })
 }
@@ -79,20 +72,25 @@ async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         runtime: "rust",
-        mode: match (state.capture.is_some(), state.report_edits) {
-            (true, _) => "window_capture",
-            (false, true) => "write_copy",
-            (false, false) => "read_only",
+        mode: match (
+            state.collection.window.is_some(),
+            state.collection.git.is_some(),
+            state.report_edits,
+        ) {
+            (true, _, _) => "window_capture",
+            (false, true, _) => "git_capture",
+            (false, false, true) => "write_copy",
+            (false, false, false) => "read_only",
         },
         report_edits: state.report_edits,
-        collection: collection_status(state.capture.as_ref()).await,
+        collection: state.collection.status().await,
     })
 }
 
 async fn pause(State(state): State<ServiceState>, request: Option<Json<PauseRequest>>) -> Response {
-    let Some(capture) = state.capture else {
-        return error((StatusCode::CONFLICT, "Window capture is not enabled"));
-    };
+    if !state.collection.running() {
+        return error((StatusCode::CONFLICT, "Activity capture is not enabled"));
+    }
     let minutes = request
         .and_then(|request| request.0.minutes)
         .unwrap_or(30.0);
@@ -102,18 +100,21 @@ async fn pause(State(state): State<ServiceState>, request: Option<Json<PauseRequ
             "minutes must be between 0.1 and 1440",
         ));
     }
-    Json(
-        capture
-            .set_pause(Some(Duration::from_secs_f64(minutes * 60.0)))
-            .await,
+    change_pause(
+        state.collection,
+        Some(Duration::from_secs_f64(minutes * 60.0)),
     )
-    .into_response()
+    .await
 }
 
 async fn resume(State(state): State<ServiceState>) -> Response {
-    match state.capture {
-        Some(capture) => Json(capture.set_pause(None).await).into_response(),
-        None => error((StatusCode::CONFLICT, "Window capture is not enabled")),
+    change_pause(state.collection, None).await
+}
+
+async fn change_pause(collection: Collection, duration: Option<Duration>) -> Response {
+    match collection.set_pause(duration).await {
+        Some(status) => Json(status).into_response(),
+        None => error((StatusCode::CONFLICT, "Activity capture is not enabled")),
     }
 }
 
@@ -145,7 +146,7 @@ async fn dashboard_for_day(
     {
         Ok(dashboard) => Json(DashboardResponse {
             dashboard,
-            status: collection_status(state.capture.as_ref()).await,
+            status: state.collection.status().await,
         })
         .into_response(),
         Err(reason) => error(reason),

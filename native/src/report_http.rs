@@ -81,6 +81,10 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
     Router::new()
         .route("/api/report", get(report_preview).layer(availability))
         .route(
+            "/api/llm/test",
+            post(crate::model_report::connectivity::test_connection).route_layer(gate.clone()),
+        )
+        .route(
             "/api/report/generate-llm",
             post(crate::model_report::generate)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))

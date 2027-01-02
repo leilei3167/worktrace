@@ -85,18 +85,26 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_work_summary --exe native/target/release/WorkTrace.exe
       - name: Compare offline Git imports against the legacy collector
         run: python -X utf8 -m scripts.smoke_native_git_import --exe native/target/release/WorkTrace.exe
+      - name: Verify isolated background Git collection and shared pause
+        run: python -X utf8 -m scripts.smoke_native_git_watch --exe native/target/release/WorkTrace.exe
       - name: Compare offline Codex imports against the legacy collector
         run: python -X utf8 -m scripts.smoke_native_codex_import --exe native/target/release/WorkTrace.exe
       - name: Compare report context and dynamic prompts with the legacy server
         run: python -X utf8 -m scripts.smoke_native_report_context --exe native/target/release/WorkTrace.exe
       - name: Compare MCP initialization, tools, and prompt discovery
         run: python -X utf8 -m scripts.smoke_native_mcp_discovery --exe native/target/release/WorkTrace.exe
+      - name: Exercise safe MCP access snippets in the browser
+        run: python -X utf8 -m scripts.smoke_native_mcp_snippets --exe native/target/release/WorkTrace.exe --browser
       - name: Compare the read-only React report preview
         run: python -X utf8 -m scripts.smoke_native_report_preview --exe native/target/release/WorkTrace.exe
       - name: Test manual model reports against a fake loopback provider
         run: python -X utf8 -m scripts.smoke_native_model_report --exe native/target/release/WorkTrace.exe
+      - name: Test model connectivity without reading history
+        run: python -X utf8 -m scripts.smoke_native_model_connectivity --exe native/target/release/WorkTrace.exe --browser
       - name: Stream model reports through the React console using a fake loopback provider
         run: python -X utf8 -m scripts.smoke_native_model_report_stream --exe native/target/release/WorkTrace.exe --browser
+      - name: Generate and cancel isolated scheduled daily reports using a fake loopback provider
+        run: python -X utf8 -m scripts.smoke_native_auto_report --exe native/target/release/WorkTrace.exe
       - name: Compare and validate isolated daily-memory exports
         run: python -X utf8 -m scripts.smoke_native_daily_memory --exe native/target/release/WorkTrace.exe
       - name: Compare native manual work cards and exercise React CRUD

@@ -9,6 +9,7 @@ import {
   type AutostartStatus,
   type LlmTestResult,
   type McpSetupResult,
+  type McpSnippets,
   type OnboardingState,
 } from './types'
 import { Badge, Field, Note, Toggle } from './ui'
@@ -40,6 +41,8 @@ export function Onboarding({onSaved}: {onSaved?:()=>void}) {
   const [autostartBusy, setAutostartBusy] = useState(false)
   const [autostartNote, setAutostartNote] = useState('')
   const [mcpResult, setMcpResult] = useState<McpSetupResult | null>(null)
+  const [mcpSnippets, setMcpSnippets] = useState<McpSnippets | null>(null)
+  const [mcpSnippetsFailed, setMcpSnippetsFailed] = useState(false)
   const [mcpBusy, setMcpBusy] = useState(false)
   const [dialogError, setDialogError] = useState('')
   const [doneMessage, setDoneMessage] = useState('')
@@ -59,6 +62,8 @@ export function Onboarding({onSaved}: {onSaved?:()=>void}) {
       setOpen(true)
       setLlmStatus('')
       setMcpResult(null)
+      setMcpSnippets(null)
+      setMcpSnippetsFailed(false)
       setDialogError('')
       setAutostartNote('')
       try {
@@ -89,6 +94,21 @@ export function Onboarding({onSaved}: {onSaved?:()=>void}) {
   }, [openWizard])
 
   useEffect(() => subscribeOnboarding((targetStep) => void openWizard(targetStep)), [openWizard])
+
+  useEffect(() => {
+    if (!open || step !== 2) return
+    let alive = true
+    apiGet<McpSnippets>('/api/mcp-snippets')
+      .then((value) => {
+        if (!alive) return
+        setMcpSnippets(value)
+        setMcpSnippetsFailed(false)
+      })
+      .catch(() => {
+        if (alive) setMcpSnippetsFailed(true)
+      })
+    return () => { alive = false }
+  }, [open, step])
 
   useEffect(() => {
     if (!open) return
@@ -141,6 +161,7 @@ export function Onboarding({onSaved}: {onSaved?:()=>void}) {
   }
 
   async function runMcpSetup() {
+    if (!mcpSnippets || mcpSnippets.auto_setup_available === false) return
     setMcpBusy(true)
     try {
       const res = await apiPost<McpSetupResult>('/api/mcp/auto-setup', {
@@ -356,16 +377,25 @@ export function Onboarding({onSaved}: {onSaved?:()=>void}) {
 
             {step === 2 ? (
               <div className="wt-s-stack">
-                <Note>
-                  自动检测本机已安装的 Antigravity / Codex / Claude / Cursor 等 AI
-                  客户端并写入 WorkTrace MCP 配置（原配置自动备份为 .bak）。你也可以跳过此步，稍后在「配置中心
-                  → MCP 接入」中手动配置。
-                </Note>
+                {mcpSnippets?.auto_setup_available === false ? (
+                  <Note>
+                    候选版不会改写本机客户端配置。当前 MCP 地址：<code>{mcpSnippets.http_url}</code>。
+                    可在「配置中心 → MCP 接入」中查看接入片段。
+                  </Note>
+                ) : mcpSnippetsFailed ? (
+                  <Note tone="warn">无法读取 MCP 接入配置，可先跳过并在配置中心重试。</Note>
+                ) : mcpSnippets ? (
+                  <Note>
+                    自动检测本机已安装的 Antigravity / Codex / Claude / Cursor 等 AI
+                    客户端并写入 WorkTrace MCP 配置（原配置自动备份为 .bak）。你也可以跳过此步，稍后在「配置中心
+                    → MCP 接入」中手动配置。
+                  </Note>
+                ) : null}
                 <div className="wt-s-btnrow">
                   <button
                     type="button"
                     className="primary"
-                    disabled={mcpBusy}
+                    disabled={mcpBusy || !mcpSnippets || mcpSnippets.auto_setup_available === false}
                     onClick={() => void runMcpSetup()}
                   >
                     {mcpBusy ? '接入中...' : '一键检测并接入本机 MCP 客户端'}

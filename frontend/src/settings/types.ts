@@ -262,6 +262,7 @@ export interface McpSnippetEntry {
 }
 
 export interface McpSnippets {
+  auto_setup_available?: boolean
   http_url: string
   stdio_command: string
   clients: Record<string, McpSnippetEntry>

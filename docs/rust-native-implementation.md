@@ -29,11 +29,15 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 隐私判断已迁移暂停、密码控件、程序、标题与域名拒采规则，以及内置和自定义脱敏。仅收集程序名的实验入口会在写库和检索索引之前丢弃命中脱敏规则的名称。这个入口仍不会读取标题、域名或密码控件状态。启用的正则不受 Rust 支持时会拒绝启动采集，不会跳过规则；例如旧配置的环视和反向引用需要调整后才能启用。
 
-手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。自动调度尚未接入。
+手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。
 
 `POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。除 `--write-copy` 与隔离写入标记外，还要求显式启用 `llm.enabled` 并配置回环 HTTP 地址（`127.0.0.1` 或 `[::1]`）。不会连接主机名、外部服务或代理，也不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
 
 React 的 `POST /api/report/generate-llm-stream` 复用同一组限制和脱敏投影。正常情况下按完整行推送生成内容；出现可能跨行匹配的凭据标签或启用了自定义脱敏时，改为完整脱敏后推送。未完整结束的上游响应不会保存；浏览器停止生成时会关闭上游连接。`scripts.smoke_native_model_report_stream --browser` 用本机假服务验证正文先显示、之后才保存，也覆盖断流和取消。
+
+设置页的 `POST /api/llm/test` 也要求显式可写副本和已启用的回环 HTTP 模型。探针只发送固定的 `Reply with OK.`，不读取或写入任何历史、报告或应用状态。仅回显确认语 `OK` 和回环地址的协议、主机和端口，不回显配置路径、上游正文或凭据。`scripts.smoke_native_model_connectivity --browser` 用本机假服务验证设置页的成功提示和请求边界。
+
+Windows 自动日报需要显式启动 `WorkTrace.exe --headless --write-copy --auto-daily-report --data-dir <隔离副本> --port 0`，不能与采集参数同用。仅在 `llm.enabled` 和 `llm.auto_daily_report_enabled` 均启用、回环 HTTP 模型配置合法且当地时间到达 `auto_daily_report_time` 时尝试。调度只看当天；无有效工作或已有任一日报就跳过。生成成功后，报告、检索索引和旧版 `auto_daily_report_last_date`、`auto_daily_report_last_at`、`auto_daily_report_last_id` 在同一事务提交。失败可重试；同日已保存的自动日报不会因重启而重复生成。停机可取消尚未完成的请求，不承诺模型端只收到一次请求。`scripts.smoke_native_auto_report` 用本机假服务验证这些边界。
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 
@@ -42,6 +46,8 @@ React 的 `POST /api/report/generate-llm-stream` 复用同一组限制和脱敏�
 `scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。AI 来源列表使用同一配置读取器查询内置、自定义和历史已出现的来源，不扫描目录；自动发现尚未接入。
 
 工作时间轴可读取旧库工作卡片、按项目和分类筛选。`--write-copy` 和隔离写入标记同时存在时，可以从现有 React 手动记录或显式删除卡片，记录和搜索索引一同提交或回滚。写入先脱敏，不调用模型或启动自动生成。`scripts.smoke_native_work_cards --browser` 检查旧版对照、故障回滚及真实浏览器的手记流程。
+
+设置页与首次引导可显示当前回环地址，设置页还可复制带显式隔离数据目录的标准输入输出配置。飞书片段只显示凭据占位符；候选不扫描或写入本机客户端配置。调用一键接入接口会被拒绝；Python 稳定版的原有行为不变。
 
 `POST /api/memory/write` 使用同一隔离写入许可，将日汇总导出到 `memories/YYYY-MM-DD.md`。创建手记成功后也会刷新当天日记忆。导出拒绝链接文件和链接目录，不改历史库；`scripts.smoke_native_daily_memory` 对照旧版 Markdown，并验证合法覆盖与写入隔离。
 
@@ -53,7 +59,7 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 
 设置页可在显式 `--write-copy` 的隔离副本按日期删除和按保留期限清理。日期删除保留手工卡片；保留期清理只处理旧版定义的原始记录。记录和索引在同一事务中删除，不对稳定版数据运行。`scripts.smoke_native_data_maintenance` 验证旧版删除计数、索引、权限拒绝和回滚。
 
-### 手动导入 Git 提交
+### Git 提交采集
 
 `WorkTrace.exe --import-git <本地仓库根目录> --data-dir <停写的隔离副本> --write-copy` 通过系统 Git 一次性读取当前 `HEAD` 最近 50 条匹配的提交，不启动服务、不联网、不发现其他仓库。仓库必须有独立且位于本地的 `.git` 目录；不导入链接工作树、共享对象、包含外部配置或需要延迟下载对象的仓库。
 
@@ -65,6 +71,8 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 
 只保留可识别的用户和助手文本；跳过工具输出、推理、图片和带阶段标记的非最终助手消息。先脱敏再截断。重复导入同一会话不会产生新行；只有不冲突的追加或补齐末轮空回复可以更新，陈旧或有冲突的内容不覆盖已有历史。会话、轮次和全文搜索索引在同一事务中提交或回滚。`scripts.smoke_native_codex_import` 使用临时合成日志与旧版对照并验证保护行为；后台 AI 日志采集尚未接入。
 
+后台采集需要显式 `--headless --port 0 --data-dir <隔离副本> --write-copy --watch-git <本地仓库根目录>`。它沿用作者过滤和脱敏要求，只定期读取指定仓库，重启不会重复插入已知提交。Git 与窗口共用暂停状态；读取期间发生过暂停的批次不写库，即使恢复后才完成。采集期间不允许改写设置，也不与候选版自动日报同时启用。`scripts.smoke_native_git_watch` 使用临时仓库验证实际写入、重复启动和暂停状态。工作区文件监听是独立功能。
+
 ### 只读托盘
 
 Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜单提供打开本地控制台和退出，不自动打开浏览器，不启用采集、写入、自启或升级。`scripts.smoke_native_tray` 需在可用的 Explorer 桌面上运行，验证图标注册、回环监听、候选菜单退出和副本不变。旧版冻结程序的 `--tray`/`--headless` 会修复当前用户的自启项，即使测试数据目录已隔离，也只应在隔离 Windows 账户或持续集成环境执行旧版托盘打包冒烟。
@@ -74,6 +82,12 @@ Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜�
 `WorkTrace.exe --stage-update <本地ZIP> --stage-dir <尚不存在的本机临时子目录> --expected-sha256 <64位十六进制摘要>` 校验和解包本地候选。它拒绝链接、归档目录越界、Windows 路径冲突、资源超限和损坏的内容，只在完整提取后写入 `staged.json`。匹配给定摘要不代表发布者认证。此命令不启动候选、不修改安装或用户数据，不实现安装切换和回退。
 
 窗口标题目前仅通过测试替身核验闸门和存储：没有启用标题的生产入口，不读取真实焦点或标题。替身必须在标题读取前后证明窗口和焦点身份一致、会话未锁定、未发生暂停且明确不是密码控件；否则整条样本不写入。标题先匹配拒采规则，再脱敏后写入事件和全文索引，失败时一同回滚。现有 `--capture-process` 仍只采集进程名。
+
+#### Windows 密码属性验证边界
+
+合成测试只接受明确且受支持的 `VT_BOOL`：`VARIANT_TRUE`（`-1`）表示密码控件，`VARIANT_FALSE`（`0`）表示非密码。属性不受支持、查询失败、类型不符或布尔值非法均为未知，不能授权读取标题。
+
+真实验证须先证明测试子进程绑定到新建的非交互窗口站与私有桌面，且不回退到宿主桌面。随后只对该进程创建并保持不激活的空白普通、密码 Edit 控件，在线程不拥有窗口的 COM 多线程单元（MTA）上用 `ElementFromHandle` 和 `GetCurrentPropertyValueEx(IsPassword, TRUE)` 读取属性；不查当前焦点，不读控件文本，不切换桌面。当前宿主以仅创建新窗口站的方式试验时返回 Win32 183（已有同名站），因此在创建控件及初始化 UI Automation 之前退出，未读取宿主前台或焦点。未保留可运行的实机夹具或新增依赖；当前结果不足以启用生产标题采集。后续需在受控 Windows 会话证明隔离后再验证。
 
 ### 隔离升级演练
 
