@@ -47,13 +47,15 @@ mod storage;
 mod timeline;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod update_stage;
 mod window_gate;
 mod work_cards;
 mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy", "stage_update"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
@@ -74,14 +76,20 @@ struct Args {
     import_git: Option<PathBuf>,
     #[arg(long, value_name = "ROLLOUT_JSONL", requires = "write_copy")]
     import_codex_jsonl: Option<PathBuf>,
-    #[arg(long)]
-    data_dir: PathBuf,
+    #[arg(long, required_unless_present = "stage_update")]
+    data_dir: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "clone_copy"])]
     write_copy: bool,
+    #[arg(long, value_name = "ZIP", requires_all = ["stage_dir", "expected_sha256"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy"], help = "Verify and stage a local Windows update ZIP without installing it")]
+    stage_update: Option<PathBuf>,
+    #[arg(long, requires = "stage_update", value_name = "NEW_TEMP_DIRECTORY")]
+    stage_dir: Option<PathBuf>,
+    #[arg(long, requires = "stage_update", value_name = "HEX")]
+    expected_sha256: Option<String>,
 }
 
 fn isolated_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -139,17 +147,45 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    if let Some(zip) = args.stage_update {
+        #[cfg(windows)]
+        {
+            let dir = args
+                .stage_dir
+                .as_deref()
+                .ok_or_else(|| io::Error::other("--stage-dir is required"))?;
+            let sha = args
+                .expected_sha256
+                .as_deref()
+                .ok_or_else(|| io::Error::other("--expected-sha256 is required"))?;
+            let receipt = update_stage::stage(&zip, dir, sha)?;
+            println!("{}", serde_json::to_string(&receipt)?);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = zip;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update staging is available only on Windows",
+            ));
+        }
+    }
+    if args.stage_dir.is_some() || args.expected_sha256.is_some() {
+        return Err(io::Error::other("Stage options require --stage-update"));
+    }
     if args.tray && !cfg!(windows) {
         return Err(io::Error::other(
             "The native tray is available only on Windows",
         ));
     }
+    let requested_dir = args.data_dir.as_deref().ok_or_else(|| io::Error::other("--data-dir is required"))?;
     let data_dir = if args.import_codex_jsonl.is_some() {
-        isolated_data_dir(&codex_import::local_copy(&args.data_dir)?)?
+        isolated_data_dir(&codex_import::local_copy(requested_dir)?)?
     } else if args.clone_copy.is_some() {
-        isolated_data_dir(&local_paths::local_absolute_path(&args.data_dir)?)?
+        isolated_data_dir(&local_paths::local_absolute_path(requested_dir)?)?
     } else {
-        isolated_data_dir(&args.data_dir)?
+        isolated_data_dir(requested_dir)?
     };
     if args.init_copy {
         storage::initialize_copy(&data_dir)?;
