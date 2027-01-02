@@ -25,6 +25,7 @@ use crate::{
     detail::item_detail,
     history::{CardFilter, ReportFilter, saved_reports, work_cards},
     library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
+    related::find_related,
     search::{SearchFilter, search_scoped},
     service::collection_status,
     settings_file,
@@ -79,6 +80,48 @@ struct WorkCardsQuery {
     category: Option<String>,
     query: Option<String>,
     limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct RelatedQuery {
+    query: String,
+    days: Option<i64>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    limit: Option<i64>,
+}
+
+impl RelatedQuery {
+    fn date_range(&self, today: NaiveDate) -> Result<(Option<String>, Option<String>), ErrorData> {
+        let start = related_date_input(self.start_date.as_deref().unwrap_or_default());
+        let end = related_date_input(self.end_date.as_deref().unwrap_or_default());
+        if !start.is_empty() || !end.is_empty() {
+            return report_date_range(start, end, today);
+        }
+        let days = self.days.unwrap_or(14);
+        if days > 0 {
+            return Ok((
+                DateInput::Day(days as u64).first_day(today)?,
+                Some(today.to_string()),
+            ));
+        }
+        Ok((None, None))
+    }
+}
+
+fn related_date_input(input: &str) -> &str {
+    let input = input.trim();
+    match input.as_bytes() {
+        [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, ..]
+            if [y1, y2, y3, y4, m1, m2, d1, d2]
+                .into_iter()
+                .all(u8::is_ascii_digit) =>
+        {
+            &input[..10]
+        }
+        _ => input,
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -473,6 +516,33 @@ impl WorkTraceMcp {
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ErrorData::internal_error("Could not read record detail", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Find a topic across local activity records and return mentioned workspace paths, URLs, and projects."
+    )]
+    async fn find_related_work(
+        &self,
+        Parameters(query): Parameters<RelatedQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (start, end) = query.date_range(Local::now().date_naive())?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            find_related(
+                &db.connect()?,
+                &query.query,
+                start.as_deref(),
+                end.as_deref(),
+                query.limit.unwrap_or(15),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not find related work", None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
         )]))

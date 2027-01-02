@@ -26,6 +26,7 @@ mod mcp;
 mod onboarding;
 mod platform;
 mod privacy;
+mod related;
 mod report_http;
 mod report_writes;
 mod schema;
