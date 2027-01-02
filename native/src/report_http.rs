@@ -15,13 +15,25 @@ use serde_json::json;
 use crate::report_writes::{self, ReportDraft, ReportKind};
 use crate::storage::{ReadDb, WriteLease};
 
+#[derive(Default, Deserialize)]
+pub(crate) struct ReportDates {
+    date: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+}
+
+impl ReportDates {
+    pub(crate) fn has_explicit_range(&self) -> bool {
+        nonempty(&self.start_date).is_some() && nonempty(&self.end_date).is_some()
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateReport {
     #[serde(default)]
     report_type: String,
-    date: Option<String>,
-    start_date: Option<String>,
-    end_date: Option<String>,
+    #[serde(flatten)]
+    dates: ReportDates,
     markdown: String,
     #[serde(default)]
     source: String,
@@ -58,6 +70,12 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
         .route("/api/report", get(report_capabilities))
+        .route(
+            "/api/report/generate-llm",
+            post(crate::model_report::generate)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+                .route_layer(gate.clone()),
+        )
         .route("/api/reports/calendar", get(calendar))
         .with_state(db)
         .route(
@@ -157,7 +175,8 @@ async fn create_report(
     } else {
         ReportKind::Daily
     };
-    let Some((start_date, end_date)) = report_range(&request, kind, Local::now().date_naive())
+    let Some((start_date, end_date)) =
+        report_range(&request.dates, kind, Local::now().date_naive())
     else {
         return failure(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -222,8 +241,8 @@ async fn delete_report(
     }
 }
 
-fn report_range(
-    request: &CreateReport,
+pub(crate) fn report_range(
+    request: &ReportDates,
     kind: ReportKind,
     today: NaiveDate,
 ) -> Option<(NaiveDate, NaiveDate)> {
@@ -234,7 +253,7 @@ fn report_range(
         return Some((parse_day(start)?, parse_day(end)?));
     }
     match kind {
-        ReportKind::Daily => {
+        ReportKind::Daily | ReportKind::Custom => {
             let day = match date.or(start) {
                 Some(raw) => parse_day(raw)?,
                 None => today,
@@ -278,7 +297,7 @@ fn parse_day(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(raw.get(..10)?, "%Y-%m-%d").ok()
 }
 
-fn local_timestamp() -> String {
+pub(crate) fn local_timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 

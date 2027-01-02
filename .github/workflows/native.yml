@@ -87,6 +87,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_codex_import --exe native/target/release/WorkTrace.exe
       - name: Compare report context and dynamic prompts with the legacy server
         run: python -X utf8 -m scripts.smoke_native_report_context --exe native/target/release/WorkTrace.exe
+      - name: Test manual model reports against a fake loopback provider
+        run: python -X utf8 -m scripts.smoke_native_model_report --exe native/target/release/WorkTrace.exe
       - name: Compare and validate isolated daily-memory exports
         run: python -X utf8 -m scripts.smoke_native_daily_memory --exe native/target/release/WorkTrace.exe
       - name: Compare native manual work cards and exercise React CRUD

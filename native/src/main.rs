@@ -28,6 +28,8 @@ mod library;
 mod local_paths;
 mod mcp;
 mod memory;
+mod model_report;
+mod model_report_payload;
 mod onboarding;
 mod platform;
 mod privacy;
