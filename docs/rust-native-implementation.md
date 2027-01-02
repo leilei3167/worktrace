@@ -53,6 +53,12 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 
 副本须已有隔离写入标记，并在 `config.json` 中明确设置 `collectors.git_commits.author_filter`（逗号分隔的 Git 作者过滤规则，`"*"` 表示全部作者）。缺省或空白会拒绝导入，不读取全局 Git 用户名。脱敏发生在写入前；事件按提交哈希去重，与搜索索引一同提交或回滚。`scripts.smoke_native_git_import` 用临时仓库和临时副本与旧版采集器对照验证。后台 Git 采集与工作区文件监听仍未由此命令接入。
 
+### 手动导入 Codex 对话
+
+`WorkTrace.exe --import-codex-jsonl <本地 rollout.jsonl> --data-dir <停写的隔离副本> --write-copy` 只读取所指定的单个未压缩 Codex 会话日志，要求其中有带会话 ID 的 `session_meta`。不扫描目录，不启动 Codex 或其他 Agent，不联网；暂不支持 `history.jsonl`、压缩、链接文件或其他日志格式。输入须小于或等于 32 MiB、每行不超过 4 MiB、最多 4096 轮，输入损坏或超限时不写入。
+
+只保留可识别的用户和助手文本；跳过工具输出、推理、图片和带阶段标记的非最终助手消息。先脱敏再截断。重复导入同一会话不会产生新行；只有不冲突的追加或补齐末轮空回复可以更新，陈旧或有冲突的内容不覆盖已有历史。会话、轮次和全文搜索索引在同一事务中提交或回滚。`scripts.smoke_native_codex_import` 使用临时合成日志与旧版对照并验证保护行为；后台 AI 日志采集尚未接入。
+
 ### 只读托盘
 
 Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜单提供打开本地控制台和退出，不自动打开浏览器，不启用采集、写入、自启或升级。`scripts.smoke_native_tray` 需在可用的 Explorer 桌面上运行，验证图标注册、回环监听、候选菜单退出和副本不变。旧版冻结程序的 `--tray`/`--headless` 会修复当前用户的自启项，即使测试数据目录已隔离，也只应在隔离 Windows 账户或持续集成环境执行旧版托盘打包冒烟。

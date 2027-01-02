@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 mod capture;
+mod codex_import;
 mod config;
 mod console;
 mod dashboard;
@@ -24,6 +25,7 @@ mod git_import;
 mod heartbeat;
 mod history;
 mod library;
+mod local_paths;
 mod mcp;
 mod memory;
 mod onboarding;
@@ -49,7 +51,7 @@ mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "clone_copy"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
@@ -68,9 +70,11 @@ struct Args {
     clone_copy: Option<PathBuf>,
     #[arg(long, value_name = "REPOSITORY", requires = "write_copy")]
     import_git: Option<PathBuf>,
+    #[arg(long, value_name = "ROLLOUT_JSONL", requires = "write_copy")]
+    import_codex_jsonl: Option<PathBuf>,
     #[arg(long)]
     data_dir: PathBuf,
-    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git", "clone_copy"])]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git", "import_codex_jsonl", "clone_copy"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
@@ -138,19 +142,34 @@ async fn main() -> io::Result<()> {
             "The native tray is available only on Windows",
         ));
     }
-    let data_dir = isolated_data_dir(&args.data_dir)?;
+    let data_dir = if args.import_codex_jsonl.is_some() {
+        isolated_data_dir(&codex_import::local_copy(&args.data_dir)?)?
+    } else if args.clone_copy.is_some() {
+        isolated_data_dir(&local_paths::local_absolute_path(&args.data_dir)?)?
+    } else {
+        isolated_data_dir(&args.data_dir)?
+    };
     if args.init_copy {
         storage::initialize_copy(&data_dir)?;
         println!("Initialized an isolated WorkTrace database");
         return Ok(());
     }
     if let Some(source) = args.clone_copy {
-        let source = storage::ReadDb::in_directory(&isolated_data_dir(&source)?)?;
+        let directory = isolated_data_dir(&local_paths::local_absolute_path(&source)?)?;
+        local_paths::regular_metadata(&directory.join("worktrace.db"))?;
+        let source = storage::ReadDb::in_directory(&directory)?;
         storage::clone_copy(&source, &data_dir)?;
         println!("Cloned an isolated WorkTrace database without copying configuration");
         return Ok(());
     }
     let db = storage::ReadDb::in_directory(&data_dir)?;
+    if let Some(file) = args.import_codex_jsonl {
+        let lease = db.acquire_write_lease()?;
+        let settings = config::LegacyConfig::from_directory(&data_dir)?;
+        let result = codex_import::run(&file, &lease, &settings)?;
+        println!("{}", json!(result));
+        return Ok(());
+    }
     if let Some(repo) = args.import_git {
         let lease = db.acquire_write_lease()?;
         let settings = config::LegacyConfig::from_directory(&data_dir)?;
