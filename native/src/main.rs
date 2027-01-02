@@ -23,13 +23,18 @@ mod heartbeat;
 mod history;
 mod library;
 mod mcp;
+mod onboarding;
 mod platform;
+mod privacy;
 mod report_http;
 mod report_writes;
 mod schema;
 mod search;
 mod service;
+mod settings_file;
+mod settings_http;
 mod storage;
+mod timeline;
 mod window_gate;
 
 #[derive(Parser)]
@@ -125,6 +130,11 @@ async fn main() -> io::Result<()> {
     let write_lease = (args.write_copy || !args.capture_process.is_empty())
         .then(|| db.acquire_write_lease().map(Arc::new))
         .transpose()?;
+    let settings_lease = if args.write_copy && args.capture_process.is_empty() {
+        write_lease.clone()
+    } else {
+        None
+    };
     let (capture, sampler) = if args.capture_process.is_empty() {
         (None, None)
     } else {
@@ -157,6 +167,9 @@ async fn main() -> io::Result<()> {
         ))
         .merge(library::routes(db.clone()))
         .merge(detail::routes(db.clone()))
+        .merge(timeline::routes(db.clone()))
+        .merge(onboarding::routes(db.clone(), settings_lease.clone()))
+        .merge(settings_http::routes(data_dir, settings_lease))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))

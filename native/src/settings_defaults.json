@@ -1,0 +1,87 @@
+{
+  "config": {
+    "collectors": {
+      "window": {"enabled": true, "poll_interval_sec": 2.0, "afk_threshold_sec": 180, "heartbeat_gap_sec": 30.0},
+      "uia_semantic": {"enabled": true, "poll_interval_sec": 5.0, "max_depth": 4, "max_nodes": 80},
+      "ram_ocr": {"enabled": true, "poll_interval_sec": 10.0, "min_dhash_distance": 6, "fallback_only": true},
+      "keyboard_buffer": {"enabled": true, "idle_flush_sec": 4.0, "max_buffer_chars": 500, "capture_raw_keys": false},
+      "clipboard": {"enabled": true, "poll_interval_sec": 1.5, "max_length": 4000},
+      "feishu_local": {"enabled": true, "poll_interval_sec": 3.0},
+      "feishu_openapi": {"enabled": false, "poll_interval_min": 15},
+      "imap_mail": {"enabled": false, "poll_interval_min": 15},
+      "git_commits": {"enabled": true, "poll_interval_min": 10, "author_filter": "", "auto_discover_common_dirs": true},
+      "workspace_files": {"enabled": true, "debounce_sec": 3.0},
+      "ai_agents": {
+        "enabled": true,
+        "poll_interval_sec": 30.0,
+        "agy": true,
+        "dsh": true,
+        "codex": true,
+        "claude": true,
+        "pi": true,
+        "auto_discover": true,
+        "auto_discover_exclude": [],
+        "custom_paths": [],
+        "custom_sources": []
+      }
+    },
+    "privacy": {
+      "blacklisted_processes": [
+        "1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe", "enpass.exe",
+        "dashlane.exe", "roboform.exe", "credentialuibroker.exe", "logonui.exe"
+      ],
+      "blacklisted_title_keywords": [
+        "inprivate", "incognito", "private browsing", "\u65e0\u75d5", "\u9690\u79c1\u6d4f\u89c8", "1password",
+        "bitwarden", "keepass", "\u7f51\u4e0a\u94f6\u884c", "\u7f51\u94f6", "\u652f\u4ed8\u5b9d", "\u5fae\u4fe1\u652f\u4ed8",
+        "password", "\u5bc6\u7801", "sign in", "log in"
+      ],
+      "blacklisted_domains": ["1password.com", "bitwarden.com", "accounts.google.com", "login.microsoftonline.com"],
+      "redaction_rules": [],
+      "raw_retention_days": 30,
+      "enable_password_guard": true
+    },
+    "watched_dirs": [],
+    "feishu_openapi": {"app_id": "", "app_secret": "", "user_access_token": "", "sync_chats": true, "sync_mail": true},
+    "imap": {"host": "", "port": 993, "use_ssl": true, "username": "", "password": "", "mailbox": "INBOX"},
+    "llm": {
+      "enabled": false,
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini",
+      "schedule_interval_min": 60,
+      "custom_prompt": "",
+      "assist_extraction": true,
+      "use_multimodal": true,
+      "extraction_interval_min": 15,
+      "min_events_to_trigger": 20,
+      "min_trigger_interval_min": 10,
+      "max_stale_interval_min": 45,
+      "report_prompt": "",
+      "weekly_report_prompt": "",
+      "im_card_policy": "participated_only",
+      "auto_daily_report_enabled": true,
+      "auto_daily_report_time": "20:00"
+    },
+    "user_profile": {"display_name": "", "aliases": []},
+    "server": {"host": "127.0.0.1", "port": 18765, "auto_start": false},
+    "update": {"enabled": true, "repo": "leilei3167/worktrace", "check_interval_hours": 6, "download_proxy_prefix": ""}
+  },
+  "custom_source": {
+    "id": "",
+    "name": "",
+    "enabled": true,
+    "parser": "auto",
+    "paths": [],
+    "include_globs": ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.zstd"],
+    "exclude_globs": ["**/cache/**", "**/Cache/**", "**/logs/**", "**/node_modules/**"],
+    "max_file_size_mb": 50,
+    "field_map": {
+      "messages_path": "", "role_path": "", "content_path": "", "user_prompt_path": "",
+      "assistant_reply_path": "", "timestamp_path": "", "workspace_path": "", "model_path": "",
+      "session_id_path": "", "title_path": "",
+      "user_roles": ["user", "human", "user_input", "user/message"],
+      "assistant_roles": ["assistant", "agent", "model", "planner_response", "assistant/message"]
+    }
+  },
+  "redaction_rule": {"name": "", "pattern": "", "replacement": "[REDACTED]", "enabled": true}
+}

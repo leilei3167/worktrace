@@ -10,90 +10,90 @@ use serde_json::json;
 use crate::storage::ReadDb;
 
 #[derive(Default, Deserialize)]
-struct DateRange {
-    start_date: Option<String>,
-    end_date: Option<String>,
+pub(crate) struct DateRange {
+    pub(crate) start_date: Option<String>,
+    pub(crate) end_date: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
-struct AiQuery {
+pub(crate) struct AiQuery {
     #[serde(flatten)]
-    dates: DateRange,
-    tool: Option<String>,
-    q: Option<String>,
-    limit: Option<String>,
+    pub(crate) dates: DateRange,
+    pub(crate) tool: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
 #[derive(Serialize)]
-struct AiSession {
-    id: i64,
-    tool: String,
+pub(crate) struct AiSession {
+    pub(crate) id: i64,
+    pub(crate) tool: String,
     external_id: String,
-    title: String,
-    workspace_path: String,
-    started_at: String,
-    updated_at: String,
+    pub(crate) title: String,
+    pub(crate) workspace_path: String,
+    pub(crate) started_at: String,
+    pub(crate) updated_at: String,
     source_file: String,
     file_mtime: f64,
-    turn_count: i64,
-    turns: Vec<AiTurn>,
+    pub(crate) turn_count: i64,
+    pub(crate) turns: Vec<AiTurn>,
 }
 
 #[derive(Serialize)]
-struct AiTurn {
-    id: i64,
+pub(crate) struct AiTurn {
+    pub(crate) id: i64,
     session_id: i64,
-    turn_index: i64,
-    timestamp: String,
-    user_prompt: String,
-    assistant_reply: String,
-    model: String,
+    pub(crate) turn_index: i64,
+    pub(crate) timestamp: String,
+    pub(crate) user_prompt: String,
+    pub(crate) assistant_reply: String,
+    pub(crate) model: String,
 }
 
 #[derive(Default, Deserialize)]
-struct ImQuery {
+pub(crate) struct ImQuery {
     #[serde(flatten)]
-    dates: DateRange,
-    platform: Option<String>,
-    category: Option<String>,
-    q: Option<String>,
-    limit: Option<String>,
+    pub(crate) dates: DateRange,
+    pub(crate) platform: Option<String>,
+    pub(crate) category: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
 #[derive(Serialize)]
-struct ImRecord {
-    id: i64,
-    timestamp: String,
+pub(crate) struct ImRecord {
+    pub(crate) id: i64,
+    pub(crate) timestamp: String,
     ended_at: String,
-    duration_sec: f64,
-    platform: String,
-    source_mode: String,
-    category: String,
-    peer_or_channel: String,
-    summary_text: String,
-    direction: String,
+    pub(crate) duration_sec: f64,
+    pub(crate) platform: String,
+    pub(crate) source_mode: String,
+    pub(crate) category: String,
+    pub(crate) peer_or_channel: String,
+    pub(crate) summary_text: String,
+    pub(crate) direction: String,
     external_id: String,
 }
 
 #[derive(Default, Deserialize)]
-struct GitQuery {
+pub(crate) struct GitQuery {
     #[serde(flatten)]
-    dates: DateRange,
-    event_type: Option<String>,
-    limit: Option<String>,
+    pub(crate) dates: DateRange,
+    pub(crate) event_type: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
 #[derive(Serialize)]
-struct GitEvent {
-    id: i64,
-    timestamp: String,
-    event_type: String,
-    repo_or_root: String,
-    branch: String,
-    commit_hash: String,
-    author: String,
-    title_or_path: String,
-    detail: String,
+pub(crate) struct GitEvent {
+    pub(crate) id: i64,
+    pub(crate) timestamp: String,
+    pub(crate) event_type: String,
+    pub(crate) repo_or_root: String,
+    pub(crate) branch: String,
+    pub(crate) commit_hash: String,
+    pub(crate) author: String,
+    pub(crate) title_or_path: String,
+    pub(crate) detail: String,
 }
 
 pub fn routes(db: ReadDb) -> Router {
@@ -128,7 +128,7 @@ async fn git_files(State(db): State<ReadDb>, Query(query): Query<GitQuery>) -> R
     read_collection(db, "events", move |conn| select_git(conn, query, limit)).await
 }
 
-struct InvalidLimit {
+pub(crate) struct InvalidLimit {
     input: String,
     reason: &'static str,
     message: String,
@@ -154,7 +154,7 @@ impl IntoResponse for InvalidLimit {
     }
 }
 
-fn parse_limit(raw: Option<&str>, default: i64, max: i64) -> Result<i64, InvalidLimit> {
+pub(crate) fn parse_limit(raw: Option<&str>, default: i64, max: i64) -> Result<i64, InvalidLimit> {
     let Some(input) = raw else { return Ok(default) };
     let (reason, message, bound) = match legacy_integer(input) {
         Some(limit) if limit < 1 => (
@@ -225,7 +225,11 @@ async fn read_collection<T: Serialize + Send + 'static>(
     }
 }
 
-fn select_ai(conn: &Connection, query: AiQuery, limit: i64) -> rusqlite::Result<Vec<AiSession>> {
+pub(crate) fn select_ai(
+    conn: &Connection,
+    query: AiQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<AiSession>> {
     let mut filters = Filters::new(query.dates, "updated_at");
     filters.equal("tool", query.tool);
     filters.contains(
@@ -275,7 +279,56 @@ fn ai_turn(row: &Row<'_>) -> rusqlite::Result<AiTurn> {
     })
 }
 
-fn select_im(conn: &Connection, query: ImQuery, limit: i64) -> rusqlite::Result<Vec<ImRecord>> {
+pub(crate) fn compact_ai_sessions(
+    conn: &Connection,
+    query: AiQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let terms: Vec<_> = query
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    Ok(select_ai(conn, query, limit)?
+        .into_iter()
+        .map(|mut session| {
+            if !terms.is_empty() {
+                session.turns.sort_by_cached_key(|turn| {
+                    let text =
+                        format!("{} {}", turn.user_prompt, turn.assistant_reply).to_lowercase();
+                    !terms.iter().any(|term| text.contains(term))
+                });
+            }
+            let turns: Vec<_> = session.turns.into_iter().take(10).map(|turn| json!({
+            "id": turn.id,
+            "turn_index": turn.turn_index,
+            "timestamp": turn.timestamp,
+            "user_prompt": turn.user_prompt.chars().take(400).collect::<String>(),
+            "assistant_reply": turn.assistant_reply.chars().take(400).collect::<String>(),
+            "model": turn.model,
+        })).collect();
+            json!({
+                "id": session.id,
+                "tool": session.tool,
+                "title": session.title,
+                "workspace_path": session.workspace_path,
+                "source_file": session.source_file,
+                "started_at": session.started_at,
+                "updated_at": session.updated_at,
+                "turn_count": session.turn_count,
+                "turns": turns,
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn select_im(
+    conn: &Connection,
+    query: ImQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<ImRecord>> {
     let mut filters = Filters::new(query.dates, "timestamp");
     filters.equal("platform", query.platform);
     filters.equal("category", query.category);
@@ -307,7 +360,11 @@ fn select_im(conn: &Connection, query: ImQuery, limit: i64) -> rusqlite::Result<
     )
 }
 
-fn select_git(conn: &Connection, query: GitQuery, limit: i64) -> rusqlite::Result<Vec<GitEvent>> {
+pub(crate) fn select_git(
+    conn: &Connection,
+    query: GitQuery,
+    limit: i64,
+) -> rusqlite::Result<Vec<GitEvent>> {
     let mut filters = Filters::new(query.dates, "timestamp");
     filters.equal("event_type", query.event_type);
     filters.select(

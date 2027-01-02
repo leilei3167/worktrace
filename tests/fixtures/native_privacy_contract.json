@@ -1,0 +1,32 @@
+{
+  "privacy": {
+    "blacklisted_processes": [" synthetic-vault.exe "],
+    "blacklisted_title_keywords": [" Internal Demo "],
+    "blacklisted_domains": ["vault.example.test"],
+    "redaction_rules": [
+      {"name": "synthetic-reference", "pattern": "(?P<prefix>ref)-([0-9]+)", "replacement": "\u005cg<prefix>=$\u005c2"},
+      {"name": "synthetic-ticket", "pattern": "demo-ticket-[0-9]+"}
+    ]
+  },
+  "blocking": [
+    {"input": {"process_name": "editor.exe", "is_password": true}, "reason": "password_field"},
+    {"input": {"process_name": "C:/Demo/SYNTHETIC-VAULT.EXE"}, "reason": "blacklisted_process"},
+    {"input": {"window_title": "Sample - INTERNAL DEMO"}, "reason": "blacklisted_title"},
+    {"input": {"url": "child.VAULT.example.test:8080/document"}, "reason": "blacklisted_domain"},
+    {"input": {"url": "https://vault.example.test@editor.example.test/vault.example.test"}, "reason": null},
+    {"input": {"url": "https://not-vault.example.test/"}, "reason": null},
+    {"input": {"process_name": "bitwarden.exe", "window_title": "Private Browsing"}, "reason": null}
+  ],
+  "redaction": [
+    {"input": ["eyJsynthetic.", "eyJfixture.synthetic"], "expected": "[REDACTED_JWT]"},
+    {"input": ["Authorization: bearer ", "synthetic.fixture"], "expected": "Authorization: Bearer [REDACTED]"},
+    {"input": ["sk-proj-", "abcdefghijklmnop1234"], "expected": "[REDACTED_API_KEY]"},
+    {"input": ["ghp_", "abcdefghijklmnop1234"], "expected": "[REDACTED_TOKEN]"},
+    {"input": ["github_pat_", "abcdefghijklmnop1234"], "expected": "[REDACTED_TOKEN]"},
+    {"input": ["AKIA", "1234567890ABCDEF"], "expected": "[REDACTED_AWS_KEY]"},
+    {"input": ["pwd : ", "synthetic; retain"], "expected": "pwd:[REDACTED]; retain"},
+    {"input": ["ref-27 demo-ticket-72"], "expected": "ref=$27 [REDACTED]"},
+    {"input": ["Unchanged document"], "expected": "Unchanged document"},
+    {"input": [""], "expected": ""}
+  ]
+}

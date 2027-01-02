@@ -19,15 +19,21 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 探针使用临时目录生成 [R01 旧版历史](rust-r01-baseline.md)，在另一工作目录启动 Rust 二进制。程序的 `--headless` 需要显式 `--data-dir` 和 `--port`，只允许回环访问。`--port 0` 让系统分配端口，程序把地址写入就绪消息。数据目录必须已有停写的旧库副本。即使数据库以只读模式打开，SQLite 仍可能在副本旁创建 `-wal` 和 `-shm` 文件。不要传入正在使用的旧版数据库。
 
-模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail` 和 `search_activities`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情和带筛选的检索。其余工具和提示词尚未接入。
+模型上下文协议（MCP）的两种传输已接入 `get_saved_reports`、`get_record_detail`、`search_activities`、`get_ai_sessions`、`get_im_and_mail_records` 和 `get_work_cards`。`--headless` 提供 `/mcp`；`--mcp-stdio --data-dir <副本目录>` 提供标准输入输出。冒烟使用临时历史副本，与旧版对照日报、完整记录详情、带筛选的检索、AI 对话轮次优先级和截断规则、消息查询，以及卡片去重和排序。其余工具和提示词尚未接入。
 
 `--init-copy --data-dir <已存在的空目录>` 可创建与旧版兼容的空 SQLite 数据库和隔离写入标记，不运行 Python 或服务器。它不接受已有内容的目录，也不会迁移或覆盖任何旧库。
 
 `scripts.smoke_native_window` 用临时合成库检查 Windows 采集的启停边界。实验参数 `--capture-process` 只接受明确放行的可执行文件名。它要求隔离写入标记，尊重旧配置的窗口开关和进程拒采列表，不读取标题、按键或剪贴板。冒烟核对标记、并发写入拒绝、暂停和恢复。真正的前台应用切换仍需在隔离 Windows 会话验收。
 
+隐私判断已迁移暂停、密码控件、程序、标题与域名拒采规则，以及内置和自定义脱敏。仅收集程序名的实验入口会在写库和检索索引之前丢弃命中脱敏规则的名称。这个入口仍不会读取标题、域名或密码控件状态。启用的正则不受 Rust 支持时会拒绝启动采集，不会跳过规则；例如旧配置的环视和反向引用需要调整后才能启用。
+
 手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。目前 `/api/report` 仅提供手工编辑所需的能力状态，不返回生成内容；模型生成仍未接入。
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
+
+`/api/timeline` 支持合并会话和原始明细、日期与来源筛选，原始详情不截断。`scripts.smoke_native_timeline --browser` 与旧版进行完整 JSON 对照，并用真实 Chromium 验证切换和筛选。MCP 的 `get_timeline` 共用数据查询，将详情截断到 300 个 Unicode 字符，并提示通过 `get_record_detail` 获取完整内容。`scripts.smoke_native_mcp_timeline` 用两种传输验证查询和截断契约。
+
+`scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。
 
 ## 进度和交付条件
 

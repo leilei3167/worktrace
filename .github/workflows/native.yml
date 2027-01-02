@@ -12,6 +12,7 @@ on:
       - 'scripts/r01_*.py'
       - 'scripts/native_probe.py'
       - 'scripts/smoke_native*.py'
+      - 'tests/fixtures/native_privacy_contract.json'
       - 'tests/fixtures/r01-v0.3.1.json'
       - 'worktrace/**'
   workflow_dispatch:
@@ -62,6 +63,14 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_init --exe native/target/release/WorkTrace.exe
       - name: Compare record details over REST and MCP
         run: python -X utf8 -m scripts.smoke_native_detail --exe native/target/release/WorkTrace.exe
+      - name: Compare AI sessions, messages, and work cards over both MCP transports
+        run: python -X utf8 -m scripts.smoke_native_mcp_library --exe native/target/release/WorkTrace.exe
+      - name: Test isolated settings and legacy onboarding persistence
+        run: python -X utf8 -m scripts.smoke_native_settings --exe native/target/release/WorkTrace.exe
+      - name: Compare raw activity timeline and browser filters
+        run: python -X utf8 -m scripts.smoke_native_timeline --exe native/target/release/WorkTrace.exe --browser
+      - name: Compare compact timeline over both MCP transports
+        run: python -X utf8 -m scripts.smoke_native_mcp_timeline --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate

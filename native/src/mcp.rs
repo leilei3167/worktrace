@@ -17,14 +17,16 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
     detail::item_detail,
-    history::{ReportFilter, saved_reports},
+    history::{CardFilter, ReportFilter, saved_reports, work_cards},
+    library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
     search::{SearchFilter, search_scoped},
     storage::ReadDb,
+    timeline::{TimelineItem, timeline},
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -46,12 +48,82 @@ struct ActivitySearchQuery {
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct AiSessionsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    tool: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ImRecordsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    platform: Option<String>,
+    category: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct WorkCardsQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    project: Option<String>,
+    category: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct SavedReportQuery {
     report_type: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
     source: Option<String>,
     limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct TimelineQuery {
+    #[serde(default)]
+    date: String,
+    #[serde(default = "session_granularity")]
+    granularity: String,
+    sources: Option<Vec<String>>,
+    #[serde(default = "timeline_limit")]
+    limit: i64,
+}
+
+fn session_granularity() -> String {
+    "session".into()
+}
+
+fn timeline_limit() -> i64 {
+    80
+}
+
+#[derive(Serialize)]
+struct CompactTimelineItem {
+    #[serde(flatten)]
+    item: TimelineItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail_hint: Option<&'static str>,
+}
+
+impl From<TimelineItem> for CompactTimelineItem {
+    fn from(mut item: TimelineItem) -> Self {
+        let detail_hint = item.full_detail.char_indices().nth(300).map(|(cut, _)| {
+            item.full_detail.truncate(cut);
+            "Use get_record_detail(source, id) for full content"
+        });
+        Self { item, detail_hint }
+    }
 }
 
 impl SavedReportQuery {
@@ -152,6 +224,25 @@ fn report_date_range(
     Ok((first.clone().or_else(|| last.clone()), last.or(first)))
 }
 
+fn timeline_date(value: &str, today: NaiveDate) -> Result<String, ErrorData> {
+    let date = DateInput::parse(value)?
+        .first_day(today)?
+        .unwrap_or_else(|| today.to_string());
+    // The legacy MCP response keeps unknown literals intact, but accepts ISO timestamps as dates.
+    let bytes = date.as_bytes();
+    if bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && bytes.get(..10).is_some_and(|prefix| {
+            [0, 1, 2, 3, 5, 6, 8, 9]
+                .iter()
+                .all(|&index| prefix[index].is_ascii_digit())
+        })
+    {
+        return Ok(date[..10].to_owned());
+    }
+    Ok(date)
+}
+
 #[derive(Clone)]
 struct WorkTraceMcp {
     db: ReadDb,
@@ -165,6 +256,97 @@ impl WorkTraceMcp {
             db,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(description = "Get deduplicated generated and manual work cards, newest first.")]
+    async fn get_work_cards(
+        &self,
+        Parameters(query): Parameters<WorkCardsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let today = Local::now().date_naive();
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        let start_date = start_date.unwrap_or_else(|| today.to_string());
+        let end_date = end_date.unwrap_or_else(|| today.to_string());
+        self.read_activity("Could not read work cards", move |conn| {
+            let cards = work_cards(conn, &CardFilter {
+                start_date: &start_date,
+                end_date: &end_date,
+                project: query.project.as_deref().unwrap_or_default(),
+                category: query.category.as_deref().unwrap_or_default(),
+                query: query.query.as_deref().unwrap_or_default(),
+                limit: query.limit.unwrap_or(50),
+            })?;
+            Ok(json!({"start_date": start_date, "end_date": end_date, "count": cards.len(), "cards": cards}))
+        }).await
+    }
+
+    #[tool(
+        description = "Query captured AI sessions, with matching turns first when query is supplied."
+    )]
+    async fn get_ai_sessions(
+        &self,
+        Parameters(query): Parameters<AiSessionsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let today = Local::now().date_naive();
+        let (mut start_date, mut end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        if start_date.is_none()
+            && end_date.is_none()
+            && query.query.as_deref().unwrap_or_default().is_empty()
+        {
+            start_date = Some(today.to_string());
+            end_date = start_date.clone();
+        }
+        let filters = AiQuery {
+            dates: DateRange {
+                start_date,
+                end_date,
+            },
+            tool: query.tool,
+            q: query.query,
+            limit: None,
+        };
+        self.read_activity("Could not read AI sessions", move |conn| {
+            let sessions = compact_ai_sessions(conn, filters, query.limit.unwrap_or(20))?;
+            Ok(json!({"count": sessions.len(), "sessions": sessions}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Query captured instant messages and mail by date, platform, and category."
+    )]
+    async fn get_im_and_mail_records(
+        &self,
+        Parameters(query): Parameters<ImRecordsQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            Local::now().date_naive(),
+        )?;
+        let filters = ImQuery {
+            dates: DateRange {
+                start_date,
+                end_date,
+            },
+            platform: query.platform,
+            category: query.category,
+            q: query.query,
+            limit: None,
+        };
+        self.read_activity("Could not read messages", move |conn| {
+            let records = select_im(conn, filters, query.limit.unwrap_or(30))?;
+            Ok(json!({"count": records.len(), "records": records}))
+        })
+        .await
     }
 
     #[tool(
@@ -261,6 +443,63 @@ impl WorkTraceMcp {
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ErrorData::internal_error("Could not read saved reports", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Get the merged work timeline. Supports relative dates, source filtering, and caps long details at 300 characters."
+    )]
+    async fn get_timeline(
+        &self,
+        Parameters(query): Parameters<TimelineQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let date = timeline_date(&query.date, Local::now().date_naive())?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let limit = usize::try_from(query.limit.unsigned_abs()).unwrap_or(usize::MAX);
+            let mut items = timeline(
+                &db.connect()?,
+                &date,
+                &query.granularity,
+                if query.limit < 0 { usize::MAX } else { limit },
+                query.sources.as_deref(),
+            )?;
+            // Python's items[:limit] removes the last |limit| items for a negative limit.
+            if query.limit < 0 {
+                items.truncate(items.len().saturating_sub(limit));
+            }
+            let items = items
+                .into_iter()
+                .map(CompactTimelineItem::from)
+                .collect::<Vec<_>>();
+            Ok::<_, rusqlite::Error>(json!({
+                "date": date, "granularity": query.granularity, "count": items.len(), "items": items
+            }))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not read the timeline", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+}
+
+impl WorkTraceMcp {
+    async fn read_activity(
+        &self,
+        failure: &'static str,
+        read: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<serde_json::Value> + Send + 'static,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || read(&db.connect()?))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ErrorData::internal_error(failure, None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
         )]))

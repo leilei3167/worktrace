@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use crate::privacy::{PrivacyConfig, PrivacyGuard};
+
 const CONFIG_FILENAME: &str = "config.json";
 
 pub struct LegacyConfig {
@@ -17,7 +19,7 @@ pub struct WindowPolicy {
     pub poll_every: Duration,
     pub afk_after: Duration,
     pub max_gap: Duration,
-    pub denied_processes: Vec<String>,
+    pub privacy: PrivacyGuard,
 }
 
 impl LegacyConfig {
@@ -52,7 +54,7 @@ impl LegacyConfig {
 
     pub fn window_policy(&self) -> io::Result<WindowPolicy> {
         let collectors: LegacyCollectors = self.section("collectors")?;
-        let privacy: LegacyPrivacy = self.section("privacy")?;
+        let privacy: PrivacyConfig = self.section("privacy")?;
         let window = collectors.window;
         if window.afk_threshold_sec.fract() != 0.0 {
             return Err(invalid_config(
@@ -64,7 +66,9 @@ impl LegacyConfig {
             poll_every: seconds(window.poll_interval_sec)?.max(Duration::from_millis(200)),
             afk_after: seconds(window.afk_threshold_sec)?,
             max_gap: seconds(window.heartbeat_gap_sec)?,
-            denied_processes: privacy.blacklisted_processes,
+            privacy: privacy
+                .compile()
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?,
         })
     }
 
@@ -72,8 +76,16 @@ impl LegacyConfig {
         self.raw.get(name).map_or_else(
             || Ok(T::default()),
             |value| {
-                T::deserialize(value)
-                    .map_err(|_| invalid_config("Invalid window collector configuration"))
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid {name} settings"),
+                    )
+                };
+                if !value.is_object() {
+                    return Err(invalid());
+                }
+                T::deserialize(value).map_err(|_| invalid())
             },
         )
     }
@@ -116,37 +128,10 @@ impl Default for LegacyWindow {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(default)]
-struct LegacyPrivacy {
-    blacklisted_processes: Vec<String>,
-}
-
-impl Default for LegacyPrivacy {
-    fn default() -> Self {
-        Self {
-            blacklisted_processes: [
-                "1password.exe",
-                "bitwarden.exe",
-                "keepass.exe",
-                "keepassxc.exe",
-                "lastpass.exe",
-                "enpass.exe",
-                "dashlane.exe",
-                "roboform.exe",
-                "credentialuibroker.exe",
-                "logonui.exe",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::{BlockReason, CaptureContext};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -196,7 +181,13 @@ mod tests {
         assert_eq!(policy.poll_every, Duration::from_millis(200));
         assert_eq!(policy.afk_after, Duration::from_secs(35));
         assert_eq!(policy.max_gap, Duration::from_millis(12_500));
-        assert_eq!(policy.denied_processes, ["Synthetic.exe"]);
+        assert_eq!(
+            policy.privacy.blocked_reason(CaptureContext {
+                process_name: "synthetic.exe",
+                ..CaptureContext::default()
+            }),
+            Some(BlockReason::Process),
+        );
         assert_eq!(cfg.raw["future_settings"]["revision"], 7);
         assert_eq!(
             fs::read_to_string(dir.0.join("config.json")).unwrap(),
@@ -229,11 +220,12 @@ mod tests {
         assert_eq!(policy.poll_every, Duration::from_secs(2));
         assert_eq!(policy.afk_after, Duration::from_secs(180));
         assert_eq!(policy.max_gap, Duration::from_secs(30));
-        assert!(
-            policy
-                .denied_processes
-                .iter()
-                .any(|process| process == "credentialuibroker.exe")
+        assert_eq!(
+            policy.privacy.blocked_reason(CaptureContext {
+                process_name: "credentialuibroker.exe",
+                ..CaptureContext::default()
+            }),
+            Some(BlockReason::Process),
         );
         assert!(!dir.0.join(CONFIG_FILENAME).exists());
     }
@@ -254,6 +246,24 @@ mod tests {
 
             assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
+    }
+
+    #[test]
+    fn rejects_a_positional_privacy_configuration_instead_of_disabling_defaults() {
+        let dir = FixtureDir::new();
+        dir.config(r#"{"privacy":[[],[],[],false,[]]}"#);
+
+        let outcome = LegacyConfig::from_directory(&dir.0).and_then(|cfg| cfg.window_policy());
+        assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn incompatible_redaction_settings_prevent_window_policy_from_enabling_collection() {
+        let dir = FixtureDir::new();
+        dir.config(r#"{"privacy":{"redaction_rules":[{"name":"synthetic","pattern":"(?<=needle)entry"}]}}"#);
+
+        let outcome = LegacyConfig::from_directory(&dir.0).and_then(|cfg| cfg.window_policy());
+        assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
 
     #[cfg(windows)]

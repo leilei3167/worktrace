@@ -1,8 +1,147 @@
-use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value};
+use std::{cmp::Reverse, collections::HashSet};
+
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 const SELECT_REPORT: &str = "SELECT id, report_type, report_date, start_date, end_date, source,
     style, model, prompt_used, markdown, created_at, updated_at FROM saved_reports";
+
+pub struct CardFilter<'a> {
+    pub start_date: &'a str,
+    pub end_date: &'a str,
+    pub project: &'a str,
+    pub category: &'a str,
+    pub query: &'a str,
+    pub limit: i64,
+}
+
+#[derive(Serialize)]
+pub struct CardSummary {
+    id: i64,
+    date: String,
+    start_time: String,
+    end_time: String,
+    time_point: String,
+    is_manual: bool,
+    project: String,
+    category: String,
+    title: String,
+    summary: String,
+    key_outputs: Vec<serde_json::Value>,
+    generated_by: String,
+}
+
+pub fn work_cards(
+    conn: &Connection,
+    filter: &CardFilter<'_>,
+) -> rusqlite::Result<Vec<CardSummary>> {
+    let start_date = date_prefix(Some(filter.start_date));
+    let end_date = date_prefix(Some(filter.end_date));
+    let project = filter.project.trim().to_lowercase();
+    let category = filter.category.trim().to_lowercase();
+    let query = filter.query.trim().to_lowercase();
+    let limit = if filter.limit == 0 { 50 } else { filter.limit };
+    let mut statement = conn.prepare(
+        "SELECT id, date, start_time, end_time, project, category, title, summary,
+            key_outputs_json, generated_by, created_at FROM work_cards
+         WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)
+         ORDER BY date DESC, start_time DESC, id DESC LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![
+        start_date,
+        end_date,
+        limit.saturating_mul(2).max(100)
+    ])?;
+    let mut seen = HashSet::new();
+    let mut cards = Vec::new();
+    while let Some(row) = rows.next()? {
+        let date: String = row.get(1)?;
+        let start_time: String = row.get(2)?;
+        let end_time: String = row.get(3)?;
+        let title: String = row.get(6)?;
+        let generated_by: String = row.get(9)?;
+        let is_manual = generated_by == "manual";
+        // Identical automated keys share the same date and start time, so the highest ID arrives first.
+        if !is_manual
+            && !seen.insert((
+                date.clone(),
+                start_time.clone(),
+                end_time.clone(),
+                title.clone(),
+            ))
+        {
+            continue;
+        }
+        let normalized = |column| row.get::<_, String>(column).map(|s| s.trim().to_owned());
+        let card_project = normalized(4)?;
+        let card_category = normalized(5)?;
+        let title = title.trim().to_owned();
+        let summary = normalized(7)?;
+        let raw_outputs: String = row.get(8)?;
+        let key_outputs: Vec<serde_json::Value> =
+            serde_json::from_str(&raw_outputs).unwrap_or_default();
+        if (!project.is_empty() && !card_project.to_lowercase().contains(&project))
+            || (!category.is_empty() && card_category.to_lowercase() != category)
+            || (!query.is_empty()
+                && !format!(
+                    "{title} {summary} {card_project} {}",
+                    key_outputs
+                        .iter()
+                        .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+                .to_lowercase()
+                .contains(&query))
+        {
+            continue;
+        }
+        let created_at = normalized(10)?;
+        let time_point = hhmm(&end_time)
+            .or_else(|| hhmm(&start_time))
+            .or_else(|| created_at.split_once('T').and_then(|(_, time)| hhmm(time)))
+            .unwrap_or("--:--")
+            .to_owned();
+        cards.push(CardSummary {
+            id: row.get(0)?,
+            date,
+            start_time: start_time.trim().to_owned(),
+            end_time: end_time.trim().to_owned(),
+            time_point,
+            is_manual,
+            project: card_project,
+            category: card_category,
+            title,
+            summary,
+            key_outputs,
+            generated_by,
+        });
+    }
+    // The legacy sort uses the displayed start/end fields, not the created-at fallback time.
+    cards.sort_unstable_by_key(|card| {
+        Reverse((
+            card.date.clone(),
+            hhmm(&card.end_time)
+                .or_else(|| hhmm(&card.start_time))
+                .unwrap_or("00:00")
+                .to_owned(),
+            card.id,
+        ))
+    });
+    cards.truncate(usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
+    Ok(cards)
+}
+
+fn hhmm(value: &str) -> Option<&str> {
+    let value = value.trim().get(..5)?;
+    let [h1, h2, b':', m1, m2] = *value.as_bytes() else {
+        return None;
+    };
+    ((matches!(h1, b'0'..=b'1') && h2.is_ascii_digit() || h1 == b'2' && matches!(h2, b'0'..=b'3'))
+        && matches!(m1, b'0'..=b'5')
+        && m2.is_ascii_digit())
+    .then_some(value)
+}
 
 #[derive(Default, Deserialize)]
 pub struct ReportFilter {
