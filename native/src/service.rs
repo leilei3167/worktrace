@@ -25,12 +25,10 @@ struct ServiceState {
     report_edits: bool,
 }
 
-impl ServiceState {
-    async fn collection_status(&self) -> Value {
-        match &self.capture {
-            Some(capture) => capture.status().await,
-            None => json!({"collectors": {}, "privacy_paused": null}),
-        }
+pub(crate) async fn collection_status(capture: Option<&WindowCapture>) -> Value {
+    match capture {
+        Some(capture) => capture.status().await,
+        None => json!({"collectors": {}, "privacy_paused": null}),
     }
 }
 
@@ -87,7 +85,7 @@ async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
             (false, false) => "read_only",
         },
         report_edits: state.report_edits,
-        collection: state.collection_status().await,
+        collection: collection_status(state.capture.as_ref()).await,
     })
 }
 
@@ -147,7 +145,7 @@ async fn dashboard_for_day(
     {
         Ok(dashboard) => Json(DashboardResponse {
             dashboard,
-            status: state.collection_status().await,
+            status: collection_status(state.capture.as_ref()).await,
         })
         .into_response(),
         Err(reason) => error(reason),

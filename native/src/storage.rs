@@ -45,6 +45,10 @@ impl ReadDb {
         )
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub fn acquire_write_lease(&self) -> io::Result<WriteLease> {
         let directory = self
             .0

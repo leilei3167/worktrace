@@ -160,7 +160,11 @@ async fn main() -> io::Result<()> {
         (Some(capture), Some(task))
     };
     let app = Router::new()
-        .merge(service::routes(db.clone(), capture, args.write_copy))
+        .merge(service::routes(
+            db.clone(),
+            capture.clone(),
+            args.write_copy,
+        ))
         .merge(report_http::routes(
             db.clone(),
             if args.write_copy { write_lease } else { None },
@@ -170,7 +174,7 @@ async fn main() -> io::Result<()> {
         .merge(timeline::routes(db.clone()))
         .merge(onboarding::routes(db.clone(), settings_lease.clone()))
         .merge(settings_http::routes(data_dir, settings_lease))
-        .merge(mcp::router(db))
+        .merge(mcp::router(db, capture))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
         .layer(middleware::from_fn_with_state(

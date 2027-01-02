@@ -21,10 +21,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    capture::WindowCapture,
     detail::item_detail,
     history::{CardFilter, ReportFilter, saved_reports, work_cards},
     library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
     search::{SearchFilter, search_scoped},
+    service::collection_status,
+    settings_file,
     storage::ReadDb,
     timeline::{TimelineItem, timeline},
 };
@@ -246,16 +249,80 @@ fn timeline_date(value: &str, today: NaiveDate) -> Result<String, ErrorData> {
 #[derive(Clone)]
 struct WorkTraceMcp {
     db: ReadDb,
+    status: StatusSource,
     tool_router: ToolRouter<Self>,
+}
+
+#[derive(Clone)]
+enum StatusSource {
+    Standalone,
+    Headless(Option<WindowCapture>),
+}
+
+fn status_snapshot(db: &ReadDb) -> io::Result<serde_json::Value> {
+    let path = db.path();
+    let data_dir = path.parent().expect("ReadDb always has a parent directory");
+    let settings = settings_file::read_directory(data_dir)?;
+    let size = path.metadata()?.len();
+    let display = path.to_string_lossy();
+    let display = if let Some(network_share) = display.strip_prefix(r"\?\UNC\") {
+        format!(r"\{network_share}")
+    } else {
+        display.strip_prefix(r"\?\").unwrap_or(&display).to_owned()
+    };
+    let conn = db.connect().map_err(io::Error::other)?;
+    let mut tables = serde_json::Map::new();
+    for table in [
+        "window_events",
+        "screen_ocr_records",
+        "input_buffers",
+        "clipboard_events",
+        "ai_sessions",
+        "ai_turns",
+        "im_activities",
+        "git_and_file_events",
+        "work_cards",
+        "saved_reports",
+    ] {
+        let count = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(io::Error::other)?;
+        tables.insert(table.to_owned(), json!(count));
+    }
+    Ok(json!({
+        "db_stats": {"tables": tables, "db_size_bytes": size, "db_path": display},
+        "llm_enabled": settings["llm"]["enabled"].as_bool().unwrap_or(false),
+        "watched_dirs": settings["watched_dirs"].as_array().cloned().unwrap_or_default(),
+    }))
 }
 
 #[tool_router]
 impl WorkTraceMcp {
-    fn new(db: ReadDb) -> Self {
+    fn new(db: ReadDb, status: StatusSource) -> Self {
         Self {
             db,
+            status,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(description = "Get the isolated database statistics and current collector state.")]
+    async fn get_collector_status(&self) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        let mut result = tokio::task::spawn_blocking(move || status_snapshot(&db))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ErrorData::internal_error("Could not read collector status", None))?;
+        result["collectors"] = match &self.status {
+            StatusSource::Standalone => json!("standalone_mcp_mode"),
+            StatusSource::Headless(capture) => collection_status(capture.as_ref()).await,
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
     }
 
     #[tool(description = "Get deduplicated generated and manual work cards, newest first.")]
@@ -514,11 +581,16 @@ impl ServerHandler for WorkTraceMcp {
     }
 }
 
-pub fn router(db: ReadDb) -> axum::Router {
+pub fn router(db: ReadDb, capture: Option<WindowCapture>) -> axum::Router {
     let mut sessions = LocalSessionManager::default();
     sessions.session_config.sse_retry = None;
     let service = StreamableHttpService::<_, LocalSessionManager>::new(
-        move || Ok(WorkTraceMcp::new(db.clone())),
+        move || {
+            Ok(WorkTraceMcp::new(
+                db.clone(),
+                StatusSource::Headless(capture.clone()),
+            ))
+        },
         sessions.into(),
         StreamableHttpServerConfig::default()
             .enforce_origin_validation()
@@ -541,7 +613,7 @@ async fn legacy_delete_status(request: Request, next: Next) -> Response {
 }
 
 pub async fn serve_stdio(db: ReadDb) -> io::Result<()> {
-    WorkTraceMcp::new(db)
+    WorkTraceMcp::new(db, StatusSource::Standalone)
         .serve(rmcp::transport::stdio())
         .await
         .map_err(io::Error::other)?
