@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, State, rejection::JsonRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::time::Duration;
@@ -9,12 +9,15 @@ use chrono::{Local, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::collection::Collection;
 use crate::dashboard;
 use crate::history::{self, ReportFilter};
+use crate::memory::write_daily_memory;
 use crate::search::{self, SearchFilter};
-use crate::storage::ReadDb;
+use crate::storage::{ReadDb, WriteLease};
+use crate::work_summary;
 
 type ApiError = (StatusCode, &'static str);
 
@@ -22,12 +25,17 @@ type ApiError = (StatusCode, &'static str);
 struct ServiceState {
     db: ReadDb,
     collection: Collection,
-    report_edits: bool,
+    write: Option<Arc<WriteLease>>,
 }
 
 #[derive(Default, Deserialize)]
 struct PauseRequest {
     minutes: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    targets: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -45,6 +53,15 @@ struct DashboardQuery {
     date: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SummaryQuery {
+    date: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    include_raw_details: bool,
+}
+
 #[derive(Serialize)]
 struct DashboardResponse {
     #[serde(flatten)]
@@ -52,39 +69,90 @@ struct DashboardResponse {
     status: Value,
 }
 
-pub(crate) fn routes(db: ReadDb, collection: Collection, report_edits: bool) -> Router {
+pub(crate) fn routes(db: ReadDb, collection: Collection, write: Option<Arc<WriteLease>>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/control/pause", post(pause))
         .route("/api/control/resume", post(resume))
+        .route("/api/control/sync", post(sync))
         .route("/api/reports", get(reports))
         .route("/api/reports/{report_id}", get(report_detail))
         .route("/api/search", get(search_records))
         .route("/api/dashboard", get(dashboard_for_day))
+        .route("/api/summary", get(work_summary_for_range))
         .with_state(ServiceState {
             db,
             collection,
-            report_edits,
+            write,
         })
 }
 
 async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
+    let report_edits = state.write.is_some();
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         runtime: "rust",
         mode: match (
             state.collection.window.is_some(),
             state.collection.git.is_some(),
-            state.report_edits,
+            report_edits,
         ) {
             (true, _, _) => "window_capture",
             (false, true, _) => "git_capture",
             (false, false, true) => "write_copy",
             (false, false, false) => "read_only",
         },
-        report_edits: state.report_edits,
+        report_edits,
         collection: state.collection.status().await,
     })
+}
+
+async fn sync(
+    State(state): State<ServiceState>,
+    body: Result<Option<Json<SyncRequest>>, JsonRejection>,
+) -> Response {
+    let Some(lease) = state.write else {
+        return error((StatusCode::CONFLICT, "An isolated write copy is required"));
+    };
+    let Ok(body) = body else {
+        return error((StatusCode::UNPROCESSABLE_ENTITY, "Invalid sync request"));
+    };
+    let requested = body.and_then(|Json(request)| request.targets);
+    let git_requested = requested.as_ref().is_none_or(|targets| {
+        targets
+            .iter()
+            .any(|target| matches!(target.as_str(), "all" | "git_commits"))
+    });
+    let mut targets = Vec::new();
+    let mut results = serde_json::Map::new();
+    if let Some(git) = state.collection.git.filter(|_| git_requested) {
+        targets.push("git_commits");
+        let entry = match git.sync_now().await {
+            Ok(Some(inserted)) => {
+                json!({"ok": true, "repos_scanned": 1, "commits_inserted": inserted})
+            }
+            Ok(None) => {
+                json!({"ok": true, "paused": true, "repos_scanned": 0, "commits_inserted": 0})
+            }
+            Err(_) => json!({"ok": false, "error": "The isolated Git collector could not sync"}),
+        };
+        results.insert("git_commits".into(), entry);
+    }
+    let now = Local::now().fixed_offset();
+    match tokio::task::spawn_blocking(move || {
+        write_daily_memory(&state.db, &lease, now.date_naive(), now)
+    })
+    .await
+    {
+        Ok(Ok(memory)) => {
+            Json(json!({"ok": true, "targets": targets, "results": results, "memory_path": memory}))
+                .into_response()
+        }
+        _ => error((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not refresh daily memory after syncing",
+        )),
+    }
 }
 
 async fn pause(State(state): State<ServiceState>, request: Option<Json<PauseRequest>>) -> Response {
@@ -149,6 +217,52 @@ async fn dashboard_for_day(
             status: state.collection.status().await,
         })
         .into_response(),
+        Err(reason) => error(reason),
+    }
+}
+
+async fn work_summary_for_range(
+    State(state): State<ServiceState>,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    let now = Local::now().fixed_offset();
+    let today = now.date_naive().to_string();
+    let requested_start = query
+        .start_date
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or(query.date.as_deref())
+        .unwrap_or(&today);
+    let start = requested_start.trim();
+    let start = if start.is_empty() { &today } else { start };
+    let requested_end = query
+        .end_date
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(start);
+    let end = requested_end.trim();
+    let end = if end.is_empty() { start } else { end };
+    let parse_day = |value: &str| {
+        NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Expected a date in YYYY-MM-DD format",
+            )
+        })
+    };
+    let (first, last) = match (parse_day(start), parse_day(end)) {
+        (Ok(first), Ok(last)) => (first, last),
+        (Err(reason), _) | (_, Err(reason)) => return error(reason),
+    };
+
+    // Unlike the legacy Python route, this snapshot has no live tracker. server_ts is response time;
+    // live_duration remains the persisted summary's idle placeholder, including for today's range.
+    match read(state.db, move |conn| {
+        work_summary::get_work_summary(conn, first, last, query.include_raw_details, now)
+    })
+    .await
+    {
+        Ok(summary) => Json(summary).into_response(),
         Err(reason) => error(reason),
     }
 }

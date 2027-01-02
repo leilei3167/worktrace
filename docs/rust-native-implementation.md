@@ -53,6 +53,8 @@ Windows 自动日报需要显式启动 `WorkTrace.exe --headless --write-copy --
 
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
+`GET /api/summary` 复用这套汇总逻辑，兼容旧版日期范围、原始明细选项及响应字段。候选版的 `live_duration` 是未启用实时计时的占位状态，并非实时记录。`scripts.smoke_native_summary` 用隔离数据库对照 Python 接口，并确认读取不改写数据库。
+
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。
 
 `GET /api/report` 复用同一只读报告上下文，支持日报、周报、明确范围及详细度。报告预览返回原有 Markdown 草稿和模板字段，并报告当前是否允许生成；这个 GET 不调用模型或写入隔离副本。`scripts.smoke_native_report_preview` 与旧版 REST 对照完整响应。
@@ -72,6 +74,8 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 只保留可识别的用户和助手文本；跳过工具输出、推理、图片和带阶段标记的非最终助手消息。先脱敏再截断。重复导入同一会话不会产生新行；只有不冲突的追加或补齐末轮空回复可以更新，陈旧或有冲突的内容不覆盖已有历史。会话、轮次和全文搜索索引在同一事务中提交或回滚。`scripts.smoke_native_codex_import` 使用临时合成日志与旧版对照并验证保护行为；后台 AI 日志采集尚未接入。
 
 后台采集需要显式 `--headless --port 0 --data-dir <隔离副本> --write-copy --watch-git <本地仓库根目录>`。它沿用作者过滤和脱敏要求，只定期读取指定仓库，重启不会重复插入已知提交。Git 与窗口共用暂停状态；读取期间发生过暂停的批次不写库，即使恢复后才完成。采集期间不允许改写设置，也不与候选版自动日报同时启用。`scripts.smoke_native_git_watch` 使用临时仓库验证实际写入、重复启动和暂停状态。工作区文件监听是独立功能。
+
+`POST /api/control/sync` 只在可写隔离副本运行。目前可立即同步已启用的 Git 采集，并刷新当天的 Markdown 日记忆。未配置的来源不会被启动；暂停时 Git 跳过读取，后台轮询与手动同步共用一个工作进程和去重规则。`scripts.smoke_native_sync` 验证写入许可、暂停、重复同步及索引回读。
 
 ### 只读托盘
 

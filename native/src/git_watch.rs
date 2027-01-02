@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::capture::SharedPause;
@@ -23,11 +24,14 @@ struct Stats {
     commits_inserted: u64,
 }
 
+type SyncReply = oneshot::Sender<io::Result<Option<usize>>>;
+
 #[derive(Clone)]
 pub(crate) struct GitWatch {
     stats: Arc<Mutex<Stats>>,
     task: AbortHandle,
     poll_every: Duration,
+    sync: mpsc::Sender<SyncReply>,
 }
 
 impl GitWatch {
@@ -40,11 +44,19 @@ impl GitWatch {
         let poll_every = policy.poll_every;
         let stats = Arc::new(Mutex::new(Stats::default()));
         let status = stats.clone();
+        let (sync, mut pending) = mpsc::channel::<SyncReply>(1);
         let task = tokio::spawn(async move {
             let mut timer = tokio::time::interval(poll_every);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                timer.tick().await;
+                let reply = tokio::select! {
+                    _ = timer.tick() => None,
+                    next = pending.recv() => match next {
+                        Some(reply) if reply.is_closed() => continue,
+                        Some(reply) => Some(reply),
+                        None => break,
+                    },
+                };
                 let writer = lease.clone();
                 let result = poll_once(
                     pause.clone(),
@@ -62,9 +74,9 @@ impl GitWatch {
                 let mut state = status
                     .lock()
                     .expect("Git watch statistics lock is not poisoned");
-                match result {
+                match &result {
                     Ok(Some(inserted)) => {
-                        state.commits_inserted += inserted as u64;
+                        state.commits_inserted += *inserted as u64;
                         state.last_run_at = Some(Utc::now().to_rfc3339());
                         state.last_error = None;
                     }
@@ -76,6 +88,9 @@ impl GitWatch {
                             Some("Git history could not be read or written to the isolated copy");
                     }
                 }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
             }
         });
         (
@@ -83,9 +98,20 @@ impl GitWatch {
                 stats,
                 task: task.abort_handle(),
                 poll_every,
+                sync,
             },
             task,
         )
+    }
+
+    pub(crate) async fn sync_now(&self) -> io::Result<Option<usize>> {
+        let (reply, result) = oneshot::channel();
+        self.sync
+            .try_send(reply)
+            .map_err(|_| io::Error::other("Git capture is busy or unavailable"))?;
+        result
+            .await
+            .map_err(|_| io::Error::other("Git capture stopped before it could sync"))?
     }
 
     pub(crate) fn status(&self) -> Value {
