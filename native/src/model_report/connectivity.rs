@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::{Extension, Json};
 use serde_json::{Value, json};
 
-use super::{LegacyConfig, ModelPolicy, WriteLease, read_model_json};
+use super::{LegacyConfig, ModelPolicy, RemoteModelAccess, WriteLease, read_model_json};
 
 const RESPONSE_LIMIT: usize = 16 * 1024;
 
@@ -13,7 +13,7 @@ enum Unavailable {
     Config,
 }
 
-fn check_policy(lease: &WriteLease) -> Result<ModelPolicy, Unavailable> {
+fn check_policy(lease: &WriteLease, remote: RemoteModelAccess) -> Result<ModelPolicy, Unavailable> {
     let config =
         LegacyConfig::from_directory(lease.data_directory()).map_err(|_| Unavailable::Config)?;
     if !config
@@ -23,11 +23,14 @@ fn check_policy(lease: &WriteLease) -> Result<ModelPolicy, Unavailable> {
     {
         return Err(Unavailable::Disabled);
     }
-    ModelPolicy::from_config(&config).map_err(|_| Unavailable::Config)
+    ModelPolicy::from_config(&config, remote).map_err(|_| Unavailable::Config)
 }
 
-pub(crate) async fn test_connection(Extension(lease): Extension<Arc<WriteLease>>) -> Json<Value> {
-    let endpoint = match tokio::task::spawn_blocking(move || check_policy(&lease)).await {
+pub(crate) async fn test_connection(
+    Extension(lease): Extension<Arc<WriteLease>>,
+    Extension(remote): Extension<RemoteModelAccess>,
+) -> Json<Value> {
+    let endpoint = match tokio::task::spawn_blocking(move || check_policy(&lease, remote)).await {
         Ok(Ok(policy)) => policy.endpoint,
         Ok(Err(Unavailable::Disabled)) => {
             return Json(json!({
@@ -37,7 +40,7 @@ pub(crate) async fn test_connection(Extension(lease): Extension<Arc<WriteLease>>
         _ => {
             return Json(json!({
                 "ok": false, "status": "not_configured", "base_url": "", "model": "",
-                "message": "请检查模型配置，使用有效的回环 HTTP 地址",
+                "message": remote.endpoint_hint(),
             }));
         }
     };
@@ -48,6 +51,11 @@ pub(crate) async fn test_connection(Extension(lease): Extension<Arc<WriteLease>>
         "temperature": 0,
     });
     let base_url = endpoint.url.origin().ascii_serialization();
+    let base_url = if !endpoint.key.is_empty() && base_url.contains(&endpoint.key) {
+        String::new()
+    } else {
+        base_url
+    };
     let response = match endpoint
         .send(&body, Duration::from_secs(15), RESPONSE_LIMIT)
         .await
@@ -74,6 +82,6 @@ pub(crate) async fn test_connection(Extension(lease): Extension<Arc<WriteLease>>
     }
     Json(
         json!({"ok": false, "status": "error", "model": endpoint.model,
-        "base_url": base_url, "error": "本机模型请求失败或返回了无效响应"}),
+        "base_url": base_url, "error": "模型连接失败或服务返回了无效响应"}),
     )
 }

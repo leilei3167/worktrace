@@ -77,6 +77,7 @@ async fn one_worker_retries_a_failure_without_waiting_for_the_production_interva
         rx,
         Arc::new(move || now),
         Duration::from_millis(25),
+        RemoteModelAccess(false),
     ));
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         loop {

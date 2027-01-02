@@ -11,8 +11,8 @@ use crate::config::AutoDailyReportConfig;
 use crate::report_writes::insert_report;
 
 use super::{
-    Generation, LegacyConfig, ModelPolicy, Prepared, ReadDb, ReportDraft, ReportKind, WriteLease,
-    redact,
+    Generation, LegacyConfig, ModelPolicy, Prepared, ReadDb, RemoteModelAccess, ReportDraft,
+    ReportKind, WriteLease, redact,
 };
 
 mod signal;
@@ -29,10 +29,17 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn start(db: ReadDb, lease: Arc<WriteLease>) -> Self {
+    pub fn start(db: ReadDb, lease: Arc<WriteLease>, remote: RemoteModelAccess) -> Self {
         let (stop, listener) = watch::channel(false);
         let clock = Arc::new(|| Local::now().fixed_offset());
-        let task = tokio::spawn(run(db, lease, listener, clock, Duration::from_secs(30)));
+        let task = tokio::spawn(run(
+            db,
+            lease,
+            listener,
+            clock,
+            Duration::from_secs(30),
+            remote,
+        ));
         Self { stop, task }
     }
 
@@ -52,6 +59,7 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     clock: Clock,
     every: Duration,
+    remote: RemoteModelAccess,
 ) {
     let mut ticks = interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -61,7 +69,13 @@ async fn run(
             _ = stop.changed() => break,
             _ = ticks.tick() => {},
         }
-        let attempt = run_once(db.clone(), lease.clone(), stop.clone(), clock.clone());
+        let attempt = run_once(
+            db.clone(),
+            lease.clone(),
+            stop.clone(),
+            clock.clone(),
+            remote,
+        );
         tokio::select! {
             biased;
             _ = stop.changed() => break,
@@ -94,10 +108,16 @@ fn completed_today(conn: &Connection, day: NaiveDate) -> Result<bool> {
     )
 }
 
-async fn run_once(db: ReadDb, lease: Arc<WriteLease>, stop: watch::Receiver<bool>, clock: Clock) {
+async fn run_once(
+    db: ReadDb,
+    lease: Arc<WriteLease>,
+    stop: watch::Receiver<bool>,
+    clock: Clock,
+    remote: RemoteModelAccess,
+) {
     let now = clock();
     let day = now.date_naive();
-    let context = tokio::task::spawn_blocking(move || prepare(&db, now)).await;
+    let context = tokio::task::spawn_blocking(move || prepare(&db, now, remote)).await;
     let Ok(Some(Prepared {
         endpoint,
         privacy,
@@ -147,12 +167,12 @@ async fn run_once(db: ReadDb, lease: Arc<WriteLease>, stop: watch::Receiver<bool
     .await;
 }
 
-fn prepare(db: &ReadDb, now: DateTime<FixedOffset>) -> Option<Prepared> {
+fn prepare(db: &ReadDb, now: DateTime<FixedOffset>, remote: RemoteModelAccess) -> Option<Prepared> {
     let config = LegacyConfig::from_directory(db.data_directory()).ok()?;
     if !due(&config.auto_daily_report().ok()?, now) {
         return None;
     }
-    let policy = ModelPolicy::from_config(&config).ok()?;
+    let policy = ModelPolicy::from_config(&config, remote).ok()?;
     let day = now.date_naive();
     let conn = db.connect().ok()?;
     if completed_today(&conn, day).ok()? || !signal::has_effective_work(&conn, now).ok()? {

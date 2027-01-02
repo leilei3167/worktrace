@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::model_report::{RemoteModelAccess, ReportAccess};
 use crate::report_writes::{self, ReportDraft, ReportKind};
 use crate::storage::{ReadDb, WriteLease};
 use crate::{config::LegacyConfig, report_context::ReportPeriod};
@@ -75,8 +76,8 @@ struct CalendarEntry {
     preview: String,
 }
 
-pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
-    let availability = Extension(crate::model_report::ReportAccess(write.is_some()));
+pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>, remote: RemoteModelAccess) -> Router {
+    let availability = Extension(ReportAccess(write.is_some(), remote));
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
         .route("/api/report", get(report_preview).layer(availability))
@@ -97,6 +98,7 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
                 .route_layer(gate.clone()),
         )
         .route("/api/reports/calendar", get(calendar))
+        .layer(Extension(remote))
         .with_state(db)
         .route(
             "/api/reports",
@@ -403,6 +405,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
+        super::routes(db, write, RemoteModelAccess(false))
+    }
 
     struct HistoryCopy(PathBuf);
 

@@ -31,13 +31,13 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。
 
-`POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。除 `--write-copy` 与隔离写入标记外，还要求显式启用 `llm.enabled` 并配置回环 HTTP 地址（`127.0.0.1` 或 `[::1]`）。不会连接主机名、外部服务或代理，也不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
+`POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。要求 `--write-copy`、有效隔离写入标记和 `llm.enabled`；默认只允许回环 HTTP（`127.0.0.1` 或 `[::1]`）。Windows 下额外指定 `--allow-remote-model`，可使用设置中明确配置的 HTTPS 服务。使用系统证书与主机名验证，不允许外部明文 HTTP，不读取代理设置，不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
 
 React 的 `POST /api/report/generate-llm-stream` 复用同一组限制和脱敏投影。正常情况下按完整行推送生成内容；出现可能跨行匹配的凭据标签或启用了自定义脱敏时，改为完整脱敏后推送。未完整结束的上游响应不会保存；浏览器停止生成时会关闭上游连接。`scripts.smoke_native_model_report_stream --browser` 用本机假服务验证正文先显示、之后才保存，也覆盖断流和取消。
 
-设置页的 `POST /api/llm/test` 也要求显式可写副本和已启用的回环 HTTP 模型。探针只发送固定的 `Reply with OK.`，不读取或写入任何历史、报告或应用状态。仅回显确认语 `OK` 和回环地址的协议、主机和端口，不回显配置路径、上游正文或凭据。`scripts.smoke_native_model_connectivity --browser` 用本机假服务验证设置页的成功提示和请求边界。
+设置页的 `POST /api/llm/test` 要求可写副本，并与报告生成使用同样的模型连接规则。探针只发送固定的 `Reply with OK.`，不读取或写入任何历史、报告或应用状态。仅回显确认语 `OK` 和配置地址的协议、主机和端口，不回显配置路径、上游正文或凭据。`scripts.smoke_native_model_connectivity --browser` 验证设置页；`scripts.smoke_native_model_https` 验证免改系统证书库的不可信证书拒绝行为，Rust 测试另用单个测试客户端的专用根证书实测握手成功。
 
-Windows 自动日报需要显式启动 `WorkTrace.exe --headless --write-copy --auto-daily-report --data-dir <隔离副本> --port 0`，不能与采集参数同用。仅在 `llm.enabled` 和 `llm.auto_daily_report_enabled` 均启用、回环 HTTP 模型配置合法且当地时间到达 `auto_daily_report_time` 时尝试。调度只看当天；无有效工作或已有任一日报就跳过。生成成功后，报告、检索索引和旧版 `auto_daily_report_last_date`、`auto_daily_report_last_at`、`auto_daily_report_last_id` 在同一事务提交。失败可重试；同日已保存的自动日报不会因重启而重复生成。停机可取消尚未完成的请求，不承诺模型端只收到一次请求。`scripts.smoke_native_auto_report` 用本机假服务验证这些边界。
+Windows 自动日报需要显式启动 `WorkTrace.exe --headless --write-copy --auto-daily-report --data-dir <隔离副本> --port 0`，不能与采集参数同用。仅在 `llm.enabled` 和 `llm.auto_daily_report_enabled` 均启用、模型配置合法且当地时间到达 `auto_daily_report_time` 时尝试；默认回环 HTTP，HTTPS 需额外启用 `--allow-remote-model`。调度只看当天；无有效工作或已有任一日报就跳过。生成成功后，报告、检索索引和旧版 `auto_daily_report_last_date`、`auto_daily_report_last_at`、`auto_daily_report_last_id` 在同一事务提交。失败可重试；同日已保存的自动日报不会因重启而重复生成。停机可取消尚未完成的请求，不承诺模型端只收到一次请求。`scripts.smoke_native_auto_report` 用本机假服务验证这些边界。
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 
