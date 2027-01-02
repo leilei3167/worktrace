@@ -27,6 +27,22 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+const INSTRUCTIONS: &str = concat!(
+    "WorkTrace is the user's local Windows work-activity tracker.\n",
+    "Intent-to-tool routing rules:\n",
+    "1. Daily/Weekly Report (仅当用户明确要求写日报/周报/总结汇报时): call `generate_report_context`. ",
+    "Prompt priority MUST be: (a) user's current chat instructions > (b) `user_report_prompt` returned by the tool ",
+    "> (c) neutral factual summary (do NOT force a rigid template).\n",
+    "2. General Recall (我今天/昨天/前天干了啥、本周进展): call `get_work_cards` first and answer naturally in plain prose ",
+    "(NEVER apply a daily/weekly report template to casual recall questions!).\n",
+    "3. Topic / Location Lookup (前几天和AI聊了个XX方案、找不到项目地址了、改过哪个文件): call `find_related_work(query=...)` first ",
+    "to get cross-source matches and `discovered_locations` (workspace_paths, urls, projects).\n",
+    "4. Feishu / IM / Mail queries: call `get_im_and_mail_records`.\n",
+    "5. Full untruncated record drill-down: call `get_record_detail(source, id)`.\n",
+    "6. Saved historical daily/weekly reports (已保存的日报/周报回溯与周报参考): call `get_saved_reports`.\n",
+    "7. All date-accepting tools support relative dates: today/今天, yesterday/昨天, 前天, 大前天, Nd (e.g. 2d/7d), this_week/本周, last_week/上周, YYYY-MM-DD."
+);
+
 use crate::{
     capture::WindowCapture,
     config::{LegacyConfig, ReportTemplates},
@@ -855,6 +871,7 @@ impl ServerHandler for WorkTraceMcp {
                 .build(),
         )
         .with_server_info(Implementation::new("WorkTrace", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 }
 
