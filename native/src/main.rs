@@ -19,14 +19,19 @@ mod config;
 mod console;
 mod dashboard;
 mod detail;
+mod git_import;
 mod heartbeat;
 mod history;
 mod library;
 mod mcp;
+mod memory;
 mod onboarding;
 mod platform;
 mod privacy;
+mod related;
+mod report_context;
 mod report_http;
+mod report_markdown;
 mod report_writes;
 mod schema;
 mod search;
@@ -35,25 +40,38 @@ mod settings_file;
 mod settings_http;
 mod storage;
 mod timeline;
+#[cfg(windows)]
+mod tray;
 mod window_gate;
+mod work_cards;
+mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio", "init_copy"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
+    #[arg(
+        long,
+        requires = "port",
+        conflicts_with_all = ["capture_process", "write_copy"],
+        help = "Run the isolated read-only Windows tray"
+    )]
+    tray: bool,
     #[arg(long)]
     mcp_stdio: bool,
     #[arg(long)]
     init_copy: bool,
+    #[arg(long, value_name = "REPOSITORY", requires = "write_copy")]
+    import_git: Option<PathBuf>,
     #[arg(long)]
     data_dir: PathBuf,
-    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
-    #[arg(long, requires = "headless")]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
     write_copy: bool,
 }
 
@@ -112,6 +130,11 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    if args.tray && !cfg!(windows) {
+        return Err(io::Error::other(
+            "The native tray is available only on Windows",
+        ));
+    }
     let data_dir = isolated_data_dir(&args.data_dir)?;
     if args.init_copy {
         storage::initialize_copy(&data_dir)?;
@@ -119,12 +142,19 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
     let db = storage::ReadDb::in_directory(&data_dir)?;
+    if let Some(repo) = args.import_git {
+        let lease = db.acquire_write_lease()?;
+        let settings = config::LegacyConfig::from_directory(&data_dir)?;
+        let inserted = git_import::run(&repo, &lease, &settings).await?;
+        println!("{}", json!({"commits_inserted": inserted}));
+        return Ok(());
+    }
     if args.mcp_stdio {
         return mcp::serve_stdio(db).await;
     }
     let port = args
         .port
-        .ok_or_else(|| io::Error::other("--headless requires --port"))?;
+        .ok_or_else(|| io::Error::other("--headless and --tray require --port"))?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
     let write_lease = (args.write_copy || !args.capture_process.is_empty())
@@ -159,18 +189,22 @@ async fn main() -> io::Result<()> {
             capture::WindowCapture::start(writer, lease, args.capture_process, policy);
         (Some(capture), Some(task))
     };
+    let write_routes = write_lease.filter(|_| args.write_copy);
     let app = Router::new()
-        .merge(service::routes(db.clone(), capture, args.write_copy))
-        .merge(report_http::routes(
+        .merge(service::routes(
             db.clone(),
-            if args.write_copy { write_lease } else { None },
+            capture.clone(),
+            args.write_copy,
         ))
+        .merge(report_http::routes(db.clone(), write_routes.clone()))
         .merge(library::routes(db.clone()))
+        .merge(memory::routes(db.clone(), write_routes.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
+        .merge(work_cards::routes(db.clone(), write_routes))
         .merge(onboarding::routes(db.clone(), settings_lease.clone()))
         .merge(settings_http::routes(data_dir, settings_lease))
-        .merge(mcp::router(db))
+        .merge(mcp::router(db, capture))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
         .layer(middleware::from_fn_with_state(
@@ -178,6 +212,10 @@ async fn main() -> io::Result<()> {
             require_local_authority,
         ));
 
+    #[cfg(windows)]
+    if args.tray {
+        return tray::serve(listener, app).await;
+    }
     println!("{}", json!({"listening": authority}));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {

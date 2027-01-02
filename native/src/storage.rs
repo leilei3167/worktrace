@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -23,11 +24,16 @@ pub struct ReadDb(PathBuf);
 
 pub struct WriteLease {
     database_path: PathBuf,
+    memory: Mutex<()>,
     _database: File,
     _marker: File,
 }
 
 impl ReadDb {
+    pub fn data_directory(&self) -> &Path {
+        self.0.parent().expect("database has a parent directory")
+    }
+
     pub fn in_directory(data_dir: &Path) -> io::Result<Self> {
         let db = data_dir.join("worktrace.db").canonicalize()?;
         if !db.is_file() || db.parent() != Some(data_dir) {
@@ -43,6 +49,10 @@ impl ReadDb {
             &self.0,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 
     pub fn acquire_write_lease(&self) -> io::Result<WriteLease> {
@@ -79,6 +89,7 @@ impl ReadDb {
         }
         Ok(WriteLease {
             database_path: self.0.clone(),
+            memory: Mutex::default(),
             _database: hold_unlinked_database(&self.0)?,
             _marker: file,
         })
@@ -114,6 +125,12 @@ fn hold_unlinked_database(_path: &Path) -> io::Result<File> {
 }
 
 impl WriteLease {
+    pub(crate) fn lock_memory(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.memory
+            .lock()
+            .map_err(|_| io::Error::other("Memory lock failed"))
+    }
+
     pub fn data_directory(&self) -> &Path {
         self.database_path
             .parent()

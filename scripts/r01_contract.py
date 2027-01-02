@@ -27,6 +27,15 @@ def compare_snapshots(expected: dict[str, Any], observed: dict[str, Any]) -> Non
 async def probe_stdio(
     command: list[str], data_dir: Path, *, day: str, timeout: float = 30
 ) -> dict[str, Any]:
+    tools, reports = await probe_stdio_tool(command, data_dir, "get_saved_reports", {
+        "start_date": day, "end_date": day, "report_type": "daily", "source": "manual",
+    }, timeout=timeout)
+    return {"tools": tools, "reports": reports}
+
+
+async def probe_stdio_tool(
+    command: list[str], data_dir: Path, tool: str, arguments: dict, *, timeout: float = 30,
+) -> tuple[list[str], dict[str, Any]]:
     env = {
         **os.environ,
         "WORKTRACE_DATA_DIR": str(data_dir.resolve()),
@@ -80,8 +89,8 @@ async def probe_stdio(
             await send("tools/list", request_id=2)
             tools = await response(2)
             await send("tools/call", request_id=3, params={
-                "name": "get_saved_reports",
-                "arguments": {"start_date": day, "end_date": day, "report_type": "daily", "source": "manual"},
+                "name": tool,
+                "arguments": arguments,
             })
             result = await response(3)
             proc.stdin.close()
@@ -101,11 +110,8 @@ async def probe_stdio(
         or not isinstance(content[0], dict) or content[0].get("type") != "text"
         or not isinstance(content[0].get("text"), str)
     ):
-        raise ValueError("MCP get_saved_reports did not return a single text result")
-    return {
-        "tools": sorted(tool["name"] for tool in tools["tools"]),
-        "reports": json.loads(content[0]["text"]),
-    }
+        raise ValueError(f"MCP {tool} did not return a single text result")
+    return sorted(item["name"] for item in tools["tools"]), json.loads(content[0]["text"])
 
 
 def _mcp_snapshot(result: dict[str, Any], day: str) -> dict[str, Any]:

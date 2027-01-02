@@ -32,6 +32,15 @@ def _event_data(response: httpx.Response) -> list[dict[str, Any]]:
 
 
 async def probe_mcp_http(client: httpx.AsyncClient, day: str) -> dict[str, Any]:
+    tools, reports = await probe_mcp_http_tool(client, "get_saved_reports", {
+        "start_date": day, "end_date": day, "report_type": "daily", "source": "manual",
+    })
+    return {"tools": tools, "reports": reports}
+
+
+async def probe_mcp_http_tool(
+    client: httpx.AsyncClient, tool: str, arguments: dict[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
     headers = {"Accept": "application/json, text/event-stream"}
 
     async def request(request_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -60,16 +69,14 @@ async def probe_mcp_http(client: httpx.AsyncClient, day: str) -> dict[str, Any]:
         if initialized.status_code != 202:
             raise ValueError("MCP initialized notification was rejected")
         tools = await request(2, "tools/list", {})
-        reports = await request(3, "tools/call", {
-            "name": "get_saved_reports",
-            "arguments": {"start_date": day, "end_date": day, "report_type": "daily", "source": "manual"},
+        result = await request(3, "tools/call", {
+            "name": tool,
+            "arguments": arguments,
         })
-        if reports.get("isError") or len(reports["content"]) != 1 or reports["content"][0]["type"] != "text":
-            raise ValueError("MCP get_saved_reports did not return a text result")
-        return {
-            "tools": sorted(tool["name"] for tool in tools["tools"]),
-            "reports": json.loads(reports["content"][0]["text"]),
-        }
+        content = result.get("content", [])
+        if result.get("isError") or len(content) != 1 or content[0].get("type") != "text":
+            raise ValueError(f"MCP {tool} did not return a text result")
+        return sorted(item["name"] for item in tools["tools"]), json.loads(content[0]["text"])
     finally:
         (await client.delete("/mcp/", headers=headers)).raise_for_status()
 

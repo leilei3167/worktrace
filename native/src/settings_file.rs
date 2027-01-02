@@ -59,8 +59,26 @@ fn open_regular(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-#[cfg(windows)]
 pub fn replace(path: &Path, value: &Value, previous: Option<File>) -> io::Result<()> {
+    replace_with(path, previous, |file| {
+        Ok(serde_json::to_writer_pretty(file, value)?)
+    })
+}
+
+pub(crate) fn previous_file(path: &Path) -> io::Result<Option<File>> {
+    match open_regular(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_with(
+    path: &Path,
+    previous: Option<File>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
@@ -79,7 +97,7 @@ pub fn replace(path: &Path, value: &Value, previous: Option<File>) -> io::Result
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (temp, mut file) = loop {
         let name = format!(
-            ".config-native-{}-{}.tmp",
+            ".worktrace-native-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
@@ -90,7 +108,7 @@ pub fn replace(path: &Path, value: &Value, previous: Option<File>) -> io::Result
             Err(error) => return Err(error),
         }
     };
-    serde_json::to_writer_pretty(&mut file, value)?;
+    write(&mut file)?;
     file.sync_all()?;
     drop(file);
 
@@ -102,7 +120,7 @@ pub fn replace(path: &Path, value: &Value, previous: Option<File>) -> io::Result
     };
     let target = wide(path);
     let source = wide(&temp.0);
-    // Preserve the existing configuration file's Windows permissions on replacement.
+    // Preserve the existing file's Windows permissions on replacement.
     let ok = unsafe {
         if previous.is_some() {
             ReplaceFileW(
@@ -124,6 +142,10 @@ pub fn replace(path: &Path, value: &Value, previous: Option<File>) -> io::Result
 }
 
 #[cfg(not(windows))]
-pub fn replace(_path: &Path, _value: &Value, _previous: Option<File>) -> io::Result<()> {
+pub(crate) fn replace_with(
+    _path: &Path,
+    _previous: Option<File>,
+    _write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

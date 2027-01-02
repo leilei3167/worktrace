@@ -132,7 +132,7 @@ pub fn work_cards(
     Ok(cards)
 }
 
-fn hhmm(value: &str) -> Option<&str> {
+pub(crate) fn hhmm(value: &str) -> Option<&str> {
     let value = value.trim().get(..5)?;
     let [h1, h2, b':', m1, m2] = *value.as_bytes() else {
         return None;
@@ -166,6 +166,43 @@ pub struct SavedReport {
     pub markdown: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+pub struct DailyReference {
+    pub id: i64,
+    pub date: String,
+    pub source: String,
+    pub updated_at: String,
+    pub markdown: String,
+}
+
+pub fn best_daily_reports(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+) -> rusqlite::Result<Vec<DailyReference>> {
+    let mut query = conn.prepare(
+        "SELECT id, report_date, source, updated_at, markdown FROM saved_reports
+         WHERE report_type = 'daily' AND report_date BETWEEN ?1 AND ?2
+         ORDER BY report_date ASC, CASE WHEN source = 'manual' THEN 0 ELSE 1 END, updated_at DESC, id DESC",
+    )?;
+    let mut rows = query.query(params![start, end])?;
+    let mut reports: Vec<DailyReference> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let date: String = row.get(1)?;
+        if reports.last().is_some_and(|previous| previous.date == date) {
+            continue;
+        }
+        let markdown: String = row.get(4)?;
+        reports.push(DailyReference {
+            id: row.get(0)?,
+            date,
+            source: row.get(2)?,
+            updated_at: row.get(3)?,
+            markdown: markdown.chars().take(2000).collect(),
+        });
+    }
+    Ok(reports)
 }
 
 pub fn saved_reports(

@@ -1,4 +1,3 @@
-use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -6,9 +5,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::privacy::{PrivacyConfig, PrivacyGuard};
-
-const CONFIG_FILENAME: &str = "config.json";
+use crate::{
+    privacy::{PrivacyConfig, PrivacyGuard},
+    settings_file,
+};
 
 pub struct LegacyConfig {
     raw: Map<String, Value>,
@@ -22,39 +22,32 @@ pub struct WindowPolicy {
     pub privacy: PrivacyGuard,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ReportTemplates {
+    pub report_prompt: String,
+    pub weekly_report_prompt: String,
+}
+
 impl LegacyConfig {
     pub fn from_directory(data_dir: &Path) -> io::Result<Self> {
         let directory = data_dir.canonicalize()?;
         if !directory.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        let path = directory.join(CONFIG_FILENAME);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self { raw: Map::new() });
-            }
-            Err(error) => return Err(error),
+        let Value::Object(raw) = settings_file::read_directory(&directory)? else {
+            return Err(invalid_config("Configuration must be a valid JSON object"));
         };
-        if !metadata.is_file() || path.canonicalize()?.parent() != Some(directory.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Configuration must be a file inside the data directory",
-            ));
-        }
-
-        let raw = serde_json::from_reader(File::open(path)?).map_err(|error| {
-            match error.io_error_kind() {
-                Some(kind) => io::Error::from(kind),
-                None => invalid_config("Configuration must be a valid JSON object"),
-            }
-        })?;
         Ok(Self { raw })
+    }
+
+    pub fn report_templates(&self) -> io::Result<ReportTemplates> {
+        self.section("llm")
+            .map_err(|_| invalid_config("Invalid report configuration"))
     }
 
     pub fn window_policy(&self) -> io::Result<WindowPolicy> {
         let collectors: LegacyCollectors = self.section("collectors")?;
-        let privacy: PrivacyConfig = self.section("privacy")?;
         let window = collectors.window;
         if window.afk_threshold_sec.fract() != 0.0 {
             return Err(invalid_config(
@@ -66,10 +59,42 @@ impl LegacyConfig {
             poll_every: seconds(window.poll_interval_sec)?.max(Duration::from_millis(200)),
             afk_after: seconds(window.afk_threshold_sec)?,
             max_gap: seconds(window.heartbeat_gap_sec)?,
-            privacy: privacy
-                .compile()
-                .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?,
+            privacy: self.privacy_guard()?,
         })
+    }
+
+    pub fn privacy_guard(&self) -> io::Result<PrivacyGuard> {
+        self.section::<PrivacyConfig>("privacy")?
+            .compile()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+    }
+
+    pub fn git_author_filters(&self) -> io::Result<Vec<&str>> {
+        let error = || {
+            invalid_config(
+                "Set collectors.git_commits.author_filter explicitly (use * for all authors)",
+            )
+        };
+        let author = self
+            .raw
+            .get("collectors")
+            .and_then(|value| value.get("git_commits"))
+            .and_then(|value| value.get("author_filter"))
+            .and_then(Value::as_str)
+            .ok_or_else(error)?
+            .trim();
+        if author == "*" {
+            return Ok(Vec::new());
+        }
+        let filters: Vec<_> = author
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        if filters.is_empty() || filters.iter().any(|filter| filter.contains('\0')) {
+            return Err(error());
+        }
+        Ok(filters)
     }
 
     fn section<T: DeserializeOwned + Default>(&self, name: &str) -> io::Result<T> {
@@ -135,6 +160,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CONFIG_FILENAME: &str = "config.json";
 
     struct FixtureDir(PathBuf);
 
@@ -264,6 +291,23 @@ mod tests {
 
         let outcome = LegacyConfig::from_directory(&dir.0).and_then(|cfg| cfg.window_policy());
         assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_a_hard_link_to_a_configuration_in_another_directory() {
+        let copy = FixtureDir::new();
+        let outside = FixtureDir::new();
+        outside.config("{}");
+        fs::hard_link(
+            outside.0.join(CONFIG_FILENAME),
+            copy.0.join(CONFIG_FILENAME),
+        )
+        .unwrap();
+
+        let outcome = LegacyConfig::from_directory(&copy.0);
+
+        assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
     }
 
     #[cfg(windows)]
