@@ -3,23 +3,28 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
 use clap::{ArgGroup, Parser};
 use serde_json::json;
 use tokio::net::TcpListener;
 
+mod capture;
+mod config;
 mod console;
 mod dashboard;
+mod heartbeat;
 mod history;
 mod mcp;
+mod platform;
 mod search;
 mod service;
 mod storage;
+mod window_gate;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
@@ -33,6 +38,8 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, conflicts_with = "mcp_stdio")]
     port: Option<u16>,
+    #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
+    capture_process: Vec<String>,
 }
 
 fn isolated_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -90,7 +97,8 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
-    let db = storage::ReadDb::in_directory(&isolated_data_dir(&args.data_dir)?)?;
+    let data_dir = isolated_data_dir(&args.data_dir)?;
+    let db = storage::ReadDb::in_directory(&data_dir)?;
     if args.mcp_stdio {
         return mcp::serve_stdio(db).await;
     }
@@ -99,20 +107,47 @@ async fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("--headless requires --port"))?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
+    let (capture, sampler) = if args.capture_process.is_empty() {
+        (None, None)
+    } else {
+        if !cfg!(windows) {
+            return Err(io::Error::other(
+                "Foreground sampling is only implemented on Windows",
+            ));
+        }
+        let lease = db.acquire_write_lease()?;
+        let policy = config::LegacyConfig::from_directory(&data_dir)?.window_policy()?;
+        if !policy.enabled {
+            return Err(io::Error::other(
+                "Window capture is disabled in the legacy configuration",
+            ));
+        }
+        let writer = lease
+            .connect()
+            .map_err(|_| io::Error::other("Cannot write the isolated database copy"))?;
+        let (capture, task) =
+            capture::WindowCapture::start(writer, lease, args.capture_process, policy);
+        (Some(capture), Some(task))
+    };
     let app = Router::new()
-        .merge(service::routes(db.clone()))
+        .merge(service::routes(db.clone(), capture))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
-        .route("/api/status", get(|| async {
-            Json(json!({"version": env!("CARGO_PKG_VERSION"), "runtime": "rust", "mode": "read_only"}))
-        }))
-        .layer(middleware::from_fn_with_state(authority.clone(), require_local_authority));
+        .layer(middleware::from_fn_with_state(
+            authority.clone(),
+            require_local_authority,
+        ));
 
     println!("{}", json!({"listening": authority}));
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await
+        .await;
+    if let Some(task) = sampler {
+        task.abort();
+        let _ = task.await;
+    }
+    result
 }

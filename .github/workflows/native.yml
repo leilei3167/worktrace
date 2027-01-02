@@ -10,7 +10,7 @@ on:
       - 'scripts/build_ui.ps1'
       - 'scripts/preview_ui.py'
       - 'scripts/r01_*.py'
-      - 'scripts/smoke_native.py'
+      - 'scripts/smoke_native*.py'
       - 'tests/fixtures/r01-v0.3.1.json'
       - 'worktrace/**'
   workflow_dispatch:
@@ -51,6 +51,8 @@ jobs:
         run: cargo +stable build --locked --release --manifest-path native/Cargo.toml
       - name: Test release executable against legacy history
         run: python -X utf8 -m scripts.smoke_native --exe native/target/release/WorkTrace.exe --browser
+      - name: Test isolated Windows capture controls
+        run: python -X utf8 -m scripts.smoke_native_window --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate
