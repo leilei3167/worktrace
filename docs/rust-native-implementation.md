@@ -27,6 +27,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。目前 `/api/report` 仅提供手工编辑所需的能力状态，不返回生成内容；模型生成仍未接入。
 
+历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉和数据来源采集不属于这三个读接口。
+
 ## 进度和交付条件
 
 | 阶段 | 已接入或待实现 | 通过条件 |
