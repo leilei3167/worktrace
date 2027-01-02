@@ -31,7 +31,7 @@ def _event_data(response: httpx.Response) -> list[dict[str, Any]]:
     return events
 
 
-async def _probe_mcp(client: httpx.AsyncClient, day: str) -> dict[str, Any]:
+async def probe_mcp_http(client: httpx.AsyncClient, day: str) -> dict[str, Any]:
     headers = {"Accept": "application/json, text/event-stream"}
 
     async def request(request_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -140,7 +140,7 @@ async def probe_source_http(
                         raise RuntimeError("Source HTTP probe failed to start")
                     await asyncio.sleep(0.01)
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
-                    return await _probe_rest(client, day, search_term), await _probe_mcp(client, day)
+                    return await _probe_rest(client, day, search_term), await probe_mcp_http(client, day)
         finally:
             server.should_exit = True
             try:

@@ -9,26 +9,30 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use serde_json::json;
 use tokio::net::TcpListener;
 
 mod console;
 mod dashboard;
 mod history;
+mod mcp;
 mod search;
 mod service;
 mod storage;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio"])))]
 struct Args {
-    #[arg(long, required = true)]
+    #[arg(long, requires = "port")]
     headless: bool,
     #[arg(long)]
-    data_dir: PathBuf,
+    mcp_stdio: bool,
     #[arg(long)]
-    port: u16,
+    data_dir: PathBuf,
+    #[arg(long, conflicts_with = "mcp_stdio")]
+    port: Option<u16>,
 }
 
 fn isolated_data_dir(path: &Path) -> io::Result<PathBuf> {
@@ -87,10 +91,17 @@ async fn require_local_authority(
 async fn main() -> io::Result<()> {
     let args = Args::parse();
     let db = storage::ReadDb::in_directory(&isolated_data_dir(&args.data_dir)?)?;
-    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, args.port)).await?;
+    if args.mcp_stdio {
+        return mcp::serve_stdio(db).await;
+    }
+    let port = args
+        .port
+        .ok_or_else(|| io::Error::other("--headless requires --port"))?;
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
     let app = Router::new()
-        .merge(service::routes(db))
+        .merge(service::routes(db.clone()))
+        .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))
         .route("/api/status", get(|| async {
