@@ -178,7 +178,10 @@ async fn main() -> io::Result<()> {
     let args = Args::parse();
     #[cfg(windows)]
     if args.auto_daily_report
-        && (!args.headless || !args.write_copy || !args.capture_process.is_empty() || args.watch_git.is_some())
+        && (!args.headless
+            || !args.write_copy
+            || !args.capture_process.is_empty()
+            || args.watch_git.is_some())
     {
         return Err(io::Error::other(
             "--auto-daily-report requires --headless and --write-copy without capture options",

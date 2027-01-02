@@ -85,6 +85,8 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_work_summary --exe native/target/release/WorkTrace.exe
       - name: Compare offline Git imports against the legacy collector
         run: python -X utf8 -m scripts.smoke_native_git_import --exe native/target/release/WorkTrace.exe
+      - name: Verify isolated background Git collection and shared pause
+        run: python -X utf8 -m scripts.smoke_native_git_watch --exe native/target/release/WorkTrace.exe
       - name: Compare offline Codex imports against the legacy collector
         run: python -X utf8 -m scripts.smoke_native_codex_import --exe native/target/release/WorkTrace.exe
       - name: Compare report context and dynamic prompts with the legacy server

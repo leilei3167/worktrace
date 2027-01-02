@@ -55,6 +55,11 @@ fn scheduled_reports_require_headless_writes_and_reject_capture() {
             &["--write-copy", "--capture-process", "notepad.exe"][..],
             "--capture-process",
         ),
+        (
+            "--headless",
+            &["--write-copy", "--watch-git", "missing-test-repository"][..],
+            "--watch-git",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_WorkTrace"))
             .args([
