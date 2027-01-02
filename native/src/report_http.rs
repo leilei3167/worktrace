@@ -79,10 +79,7 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
     let availability = Extension(crate::model_report::ReportAccess(write.is_some()));
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
-        .route(
-            "/api/report",
-            get(report_preview).layer(availability),
-        )
+        .route("/api/report", get(report_preview).layer(availability))
         .route(
             "/api/report/generate-llm",
             post(crate::model_report::generate)

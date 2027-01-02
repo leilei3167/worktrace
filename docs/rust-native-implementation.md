@@ -29,7 +29,7 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 隐私判断已迁移暂停、密码控件、程序、标题与域名拒采规则，以及内置和自定义脱敏。仅收集程序名的实验入口会在写库和检索索引之前丢弃命中脱敏规则的名称。这个入口仍不会读取标题、域名或密码控件状态。启用的正则不受 Rust 支持时会拒绝启动采集，不会跳过规则；例如旧配置的环视和反向引用需要调整后才能启用。
 
-手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。`GET /api/report` 只检查报告生成能力，不调用模型；自动调度尚未接入。
+手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。自动调度尚未接入。
 
 `POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。除 `--write-copy` 与隔离写入标记外，还要求显式启用 `llm.enabled` 并配置回环 HTTP 地址（`127.0.0.1` 或 `[::1]`）。不会连接主机名、外部服务或代理，也不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
 
@@ -49,7 +49,7 @@ MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长
 
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。
 
-`GET /api/report` 复用同一只读报告上下文，支持日报、周报、明确范围及详细度。报告预览返回原有 Markdown 草稿和模板字段，不调用模型或写入隔离副本。`scripts.smoke_native_report_preview` 与旧版 REST 对照完整响应。
+`GET /api/report` 复用同一只读报告上下文，支持日报、周报、明确范围及详细度。报告预览返回原有 Markdown 草稿和模板字段，并报告当前是否允许生成；这个 GET 不调用模型或写入隔离副本。`scripts.smoke_native_report_preview` 与旧版 REST 对照完整响应。
 
 设置页可在显式 `--write-copy` 的隔离副本按日期删除和按保留期限清理。日期删除保留手工卡片；保留期清理只处理旧版定义的原始记录。记录和索引在同一事务中删除，不对稳定版数据运行。`scripts.smoke_native_data_maintenance` 验证旧版删除计数、索引、权限拒绝和回滚。
 
