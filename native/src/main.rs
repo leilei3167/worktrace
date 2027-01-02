@@ -24,6 +24,7 @@ mod heartbeat;
 mod history;
 mod library;
 mod mcp;
+mod memory;
 mod onboarding;
 mod platform;
 mod privacy;
@@ -173,6 +174,11 @@ async fn main() -> io::Result<()> {
             capture::WindowCapture::start(writer, lease, args.capture_process, policy);
         (Some(capture), Some(task))
     };
+    let memory_lease = if args.write_copy {
+        write_lease.clone()
+    } else {
+        None
+    };
     let app = Router::new()
         .merge(service::routes(
             db.clone(),
@@ -184,6 +190,7 @@ async fn main() -> io::Result<()> {
             if args.write_copy { write_lease } else { None },
         ))
         .merge(library::routes(db.clone()))
+        .merge(memory::routes(db.clone(), memory_lease))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
         .merge(onboarding::routes(db.clone(), settings_lease.clone()))
