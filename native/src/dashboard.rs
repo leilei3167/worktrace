@@ -346,12 +346,17 @@ pub struct WindowTotals {
 }
 
 pub fn query_windows(conn: &Connection, bounds: &DayBounds, details: bool) -> Result<WindowTotals> {
-    let mut query = conn.prepare(
-        "SELECT started_at, ended_at, duration_sec, is_afk, process_name, app_name,
-                url, window_title, project_hint FROM window_events
+    let extra_columns = if details {
+        ", url, window_title, project_hint"
+    } else {
+        ""
+    };
+    let mut query = conn.prepare(&format!(
+        "SELECT started_at, ended_at, duration_sec, is_afk, process_name, app_name{extra_columns}
+         FROM window_events
          WHERE ended_at >= ?1 AND started_at <= ?2
-         ORDER BY started_at DESC, id DESC LIMIT 5000",
-    )?;
+         ORDER BY started_at DESC, id DESC LIMIT 5000"
+    ))?;
     let mut rows = query.query(params![bounds.db_start, bounds.db_end])?;
     let mut active = 0.0;
     let mut afk = 0.0;
