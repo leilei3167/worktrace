@@ -179,7 +179,10 @@ async fn main() -> io::Result<()> {
             "The native tray is available only on Windows",
         ));
     }
-    let requested_dir = args.data_dir.as_deref().ok_or_else(|| io::Error::other("--data-dir is required"))?;
+    let requested_dir = args
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| io::Error::other("--data-dir is required"))?;
     let data_dir = if args.import_codex_jsonl.is_some() {
         isolated_data_dir(&codex_import::local_copy(requested_dir)?)?
     } else if args.clone_copy.is_some() {

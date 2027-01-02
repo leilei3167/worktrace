@@ -65,6 +65,10 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 
 Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜单提供打开本地控制台和退出，不自动打开浏览器，不启用采集、写入、自启或升级。`scripts.smoke_native_tray` 需在可用的 Explorer 桌面上运行，验证图标注册、回环监听、候选菜单退出和副本不变。旧版冻结程序的 `--tray`/`--headless` 会修复当前用户的自启项，即使测试数据目录已隔离，也只应在隔离 Windows 账户或持续集成环境执行旧版托盘打包冒烟。
 
+### 离线暂存更新包
+
+`WorkTrace.exe --stage-update <本地ZIP> --stage-dir <尚不存在的本机临时子目录> --expected-sha256 <64位十六进制摘要>` 校验和解包本地候选。它拒绝链接、归档目录越界、Windows 路径冲突、资源超限和损坏的内容，只在完整提取后写入 `staged.json`。匹配给定摘要不代表发布者认证。此命令不启动候选、不修改安装或用户数据，不实现安装切换和回退。
+
 ## 进度和交付条件
 
 | 阶段 | 已接入或待实现 | 通过条件 |
