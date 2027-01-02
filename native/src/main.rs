@@ -88,6 +88,9 @@ struct Args {
     capture_process: Vec<String>,
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "clone_copy"])]
     write_copy: bool,
+    #[cfg(windows)]
+    #[arg(long, requires_all = ["headless", "write_copy"], conflicts_with = "capture_process", help = "Enable scheduled reports on the isolated copy using a loopback model")]
+    auto_daily_report: bool,
     #[arg(long, value_name = "ZIP", requires_all = ["stage_dir", "expected_sha256"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy"], help = "Verify and stage a local Windows update ZIP without installing it")]
     stage_update: Option<PathBuf>,
     #[arg(long, requires = "stage_update", value_name = "NEW_TEMP_DIRECTORY")]
@@ -169,6 +172,14 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    #[cfg(windows)]
+    if args.auto_daily_report
+        && (!args.headless || !args.write_copy || !args.capture_process.is_empty())
+    {
+        return Err(io::Error::other(
+            "--auto-daily-report requires --headless and --write-copy without --capture-process",
+        ));
+    }
     if let Some(root) = &args.recover_update_lab {
         #[cfg(windows)]
         {
@@ -335,6 +346,25 @@ async fn main() -> io::Result<()> {
         (Some(capture), Some(task))
     };
     let write_routes = write_lease.filter(|_| args.write_copy);
+    #[cfg(windows)]
+    let mut auto_report_break = if args.auto_daily_report {
+        Some(tokio::signal::windows::ctrl_break()?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let scheduler = if args.auto_daily_report {
+        let lease = write_routes
+            .clone()
+            .ok_or_else(|| io::Error::other("Scheduled reports require an isolated write copy"))?;
+        Some(model_report::scheduled::Scheduler::start(db.clone(), lease))
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let auto_report_stop = scheduler
+        .as_ref()
+        .map(model_report::scheduled::Scheduler::stop_signal);
     let app = Router::new()
         .merge(service::routes(
             db.clone(),
@@ -370,10 +400,25 @@ async fn main() -> io::Result<()> {
     }
     println!("{}", json!({"listening": authority}));
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
+            #[cfg(windows)]
+            if let Some(signal) = auto_report_break.as_mut() {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = signal.recv() => {},
+                }
+                if let Some(stop) = auto_report_stop {
+                    stop.send_replace(true);
+                }
+                return;
+            }
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
+    #[cfg(windows)]
+    if let Some(scheduler) = scheduler {
+        scheduler.shutdown().await;
+    }
     if let Some(task) = sampler {
         task.abort();
         let _ = task.await;

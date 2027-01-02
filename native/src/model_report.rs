@@ -21,6 +21,8 @@ use crate::report_writes::{ReportDraft, ReportKind, create_generated_report};
 use crate::storage::{ReadDb, WriteLease};
 use crate::work_summary;
 
+#[cfg(windows)]
+pub(crate) mod scheduled;
 pub(crate) mod stream;
 
 const MAX_REQUEST: usize = 64 * 1024;
@@ -235,6 +237,10 @@ impl ModelPolicy {
     fn load(db: &ReadDb) -> Result<Self, PreparationError> {
         let config = LegacyConfig::from_directory(db.data_directory())
             .map_err(|_| PreparationError::Unavailable)?;
+        Self::from_config(&config)
+    }
+
+    fn from_config(config: &LegacyConfig) -> Result<Self, PreparationError> {
         let endpoint = config
             .report_model()
             .ok()

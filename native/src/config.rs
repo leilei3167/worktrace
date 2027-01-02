@@ -38,6 +38,26 @@ pub struct ReportModelConfig {
     pub api_key: String,
 }
 
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct AutoDailyReportConfig {
+    #[serde(rename = "auto_daily_report_enabled")]
+    pub enabled: bool,
+    #[serde(rename = "auto_daily_report_time")]
+    pub time: String,
+}
+
+#[cfg(windows)]
+impl Default for AutoDailyReportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            time: "20:00".to_owned(),
+        }
+    }
+}
+
 impl LegacyConfig {
     pub fn from_directory(data_dir: &Path) -> io::Result<Self> {
         let directory = data_dir.canonicalize()?;
@@ -58,6 +78,12 @@ impl LegacyConfig {
     pub fn report_model(&self) -> io::Result<ReportModelConfig> {
         self.section("llm")
             .map_err(|_| invalid_config("Invalid report configuration"))
+    }
+
+    #[cfg(windows)]
+    pub fn auto_daily_report(&self) -> io::Result<AutoDailyReportConfig> {
+        self.section("llm")
+            .map_err(|_| invalid_config("Invalid automatic report configuration"))
     }
 
     pub fn window_policy(&self) -> io::Result<WindowPolicy> {

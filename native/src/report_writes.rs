@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use rusqlite::{Connection, Error, Result, params};
+use rusqlite::{Connection, Error, Result, Transaction, params};
 use serde_json::json;
 
 use crate::history::{SavedReport, saved_report};
@@ -71,8 +71,26 @@ fn create_report(
     created_at: &str,
     still_connected: impl FnOnce() -> bool,
 ) -> Result<SavedReport> {
-    let date = draft.kind.report_date(draft.start_date, draft.end_date);
     let tx = conn.transaction()?;
+    let report = insert_report(&tx, draft, model, prompt_used, created_at)?;
+    if !still_connected() {
+        return Err(Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+pub(crate) fn insert_report(
+    tx: &Transaction<'_>,
+    draft: ReportDraft<'_>,
+    model: &str,
+    prompt_used: &str,
+    created_at: &str,
+) -> Result<SavedReport> {
+    let date = draft.kind.report_date(draft.start_date, draft.end_date);
     tx.execute(
         "INSERT INTO saved_reports (
             report_type, report_date, start_date, end_date, source, style, markdown, created_at, updated_at, model, prompt_used
@@ -83,15 +101,8 @@ fn create_report(
             draft.markdown, created_at, model, prompt_used,
         ],
     )?;
-    let report = saved_report(&tx, tx.last_insert_rowid())?.ok_or(Error::QueryReturnedNoRows)?;
-    index_report(&tx, &report)?;
-    if !still_connected() {
-        return Err(Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
-            None,
-        ));
-    }
-    tx.commit()?;
+    let report = saved_report(tx, tx.last_insert_rowid())?.ok_or(Error::QueryReturnedNoRows)?;
+    index_report(tx, &report)?;
     Ok(report)
 }
 

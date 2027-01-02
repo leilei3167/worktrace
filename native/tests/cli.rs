@@ -43,3 +43,36 @@ fn tray_requires_an_isolated_directory_and_port_and_cannot_capture_or_write() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn scheduled_reports_require_headless_writes_and_reject_capture() {
+    for (mode, flags, reason) in [
+        ("--headless", &[][..], "--write-copy"),
+        ("--tray", &[][..], "--headless"),
+        (
+            "--headless",
+            &["--write-copy", "--capture-process", "notepad.exe"][..],
+            "--capture-process",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_WorkTrace"))
+            .args([
+                mode,
+                "--data-dir",
+                "missing-auto-report-test-copy",
+                "--port",
+                "0",
+                "--auto-daily-report",
+            ])
+            .args(flags)
+            .output()
+            .expect("launch native executable");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--auto-daily-report") && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+}
