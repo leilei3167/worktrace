@@ -2,6 +2,10 @@
 
 用于记录后续计划实现的功能想法与体验优化。
 
+## Rust 重构计划
+
+- [ ] [重构设计](docs/rust-rewrite-design.md)与[开发路线图](docs/rust-rewrite-roadmap.md)。先建立行为和性能基线，再验证轻量 OCR、Rust 原型及 macOS 基础采集。暂不切换运行时。
+
 ## 待办事项
 
 - [x] **日报 / 周报持久化、日历回溯与定时自动生成**
