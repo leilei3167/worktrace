@@ -29,6 +29,15 @@ pub struct ReportTemplates {
     pub weekly_report_prompt: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ReportModelConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
 impl LegacyConfig {
     pub fn from_directory(data_dir: &Path) -> io::Result<Self> {
         let directory = data_dir.canonicalize()?;
@@ -42,6 +51,11 @@ impl LegacyConfig {
     }
 
     pub fn report_templates(&self) -> io::Result<ReportTemplates> {
+        self.section("llm")
+            .map_err(|_| invalid_config("Invalid report configuration"))
+    }
+
+    pub fn report_model(&self) -> io::Result<ReportModelConfig> {
         self.section("llm")
             .map_err(|_| invalid_config("Invalid report configuration"))
     }

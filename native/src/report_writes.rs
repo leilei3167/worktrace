@@ -4,10 +4,25 @@ use serde_json::json;
 
 use crate::history::{SavedReport, saved_report};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReportKind {
     Daily,
     Weekly,
+    Custom,
+}
+
+impl ReportKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn report_date(self, first: NaiveDate, last: NaiveDate) -> NaiveDate {
+        if self == Self::Weekly { last } else { first }
+    }
 }
 
 pub struct ReportDraft<'a> {
@@ -24,19 +39,36 @@ pub fn create_saved_report(
     draft: ReportDraft<'_>,
     created_at: &str,
 ) -> Result<SavedReport> {
-    let (report_type, date) = match draft.kind {
-        ReportKind::Daily => ("daily", draft.start_date),
-        ReportKind::Weekly => ("weekly", draft.end_date),
-    };
+    create_report(conn, draft, "", "", created_at)
+}
+
+pub fn create_generated_report(
+    conn: &mut Connection,
+    draft: ReportDraft<'_>,
+    model: &str,
+    prompt_used: &str,
+    created_at: &str,
+) -> Result<SavedReport> {
+    create_report(conn, draft, model, prompt_used, created_at)
+}
+
+fn create_report(
+    conn: &mut Connection,
+    draft: ReportDraft<'_>,
+    model: &str,
+    prompt_used: &str,
+    created_at: &str,
+) -> Result<SavedReport> {
+    let date = draft.kind.report_date(draft.start_date, draft.end_date);
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO saved_reports (
-            report_type, report_date, start_date, end_date, source, style, markdown, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            report_type, report_date, start_date, end_date, source, style, markdown, created_at, updated_at, model, prompt_used
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
         params![
-            report_type, date.to_string(), draft.start_date.to_string(), draft.end_date.to_string(),
+            draft.kind.name(), date.to_string(), draft.start_date.to_string(), draft.end_date.to_string(),
             nonempty(draft.source).unwrap_or("manual"), nonempty(draft.style).unwrap_or("concise"),
-            draft.markdown, created_at,
+            draft.markdown, created_at, model, prompt_used,
         ],
     )?;
     let report = saved_report(&tx, tx.last_insert_rowid())?.ok_or(Error::QueryReturnedNoRows)?;

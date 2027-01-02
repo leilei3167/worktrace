@@ -8,7 +8,12 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::json;
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-use crate::{config::LegacyConfig, privacy::PrivacyGuard, storage::WriteLease};
+use crate::{
+    config::LegacyConfig,
+    local_paths::{check_local_metadata, local_absolute_path, portable_path, regular_metadata},
+    privacy::PrivacyGuard,
+    storage::WriteLease,
+};
 
 const OUTPUT_LIMIT: u64 = 2 * 1024 * 1024;
 const METADATA_ENTRY_LIMIT: usize = 250_000;
@@ -196,59 +201,6 @@ impl LocalGit {
     }
 }
 
-fn local_absolute_path(path: &Path) -> io::Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-
-        let Some(Component::Prefix(prefix)) = path.components().next() else {
-            return Err(io::Error::other("Git import requires a local drive path"));
-        };
-        let drive = match prefix.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-            _ => return Err(io::Error::other("Git import requires a local drive path")),
-        };
-        const DRIVE_REMOTE: u32 = 4;
-        let root = [u16::from(drive), u16::from(b':'), 0x5c, 0];
-        if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
-            return Err(io::Error::other("Git import requires a local drive path"));
-        }
-    }
-    let parents: Vec<_> = path.ancestors().collect();
-    for parent in parents.into_iter().rev() {
-        regular_metadata(parent)?;
-    }
-    path.canonicalize()
-}
-
-fn regular_metadata(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
-    check_local_metadata(&metadata)?;
-    Ok(metadata)
-}
-
-fn check_local_metadata(metadata: &fs::Metadata) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other(
-                "Git import does not follow repository links",
-            ));
-        }
-    }
-    if !metadata.is_dir() && !metadata.is_file() {
-        return Err(io::Error::other(
-            "Git import requires regular repository files and directories",
-        ));
-    }
-    Ok(())
-}
-
 fn validate_metadata_tree(git_dir: &Path) -> io::Result<()> {
     // Verify the selected repository's version data without walking working files.
     let mut pending = vec![git_dir.to_path_buf()];
@@ -286,21 +238,6 @@ fn validate_metadata_tree(git_dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn portable_path(path: &Path) -> io::Result<String> {
-    let name = path
-        .to_str()
-        .ok_or_else(|| io::Error::other("Git path must be Unicode"))?;
-    #[cfg(windows)]
-    let name = if matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
-            if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_)))
-    {
-        &name[4..]
-    } else {
-        name
-    };
-    Ok(name.to_owned())
 }
 
 fn git_executable(repo: &Path) -> io::Result<PathBuf> {

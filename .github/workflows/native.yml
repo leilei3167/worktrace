@@ -61,6 +61,10 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_library --exe native/target/release/WorkTrace.exe
       - name: Test native database initialization
         run: python -X utf8 -m scripts.smoke_native_init --exe native/target/release/WorkTrace.exe
+      - name: Clone and exercise a stopped legacy database copy
+        run: python -X utf8 -m scripts.smoke_native_clone_copy --exe native/target/release/WorkTrace.exe
+      - name: Compare guarded history deletion and retention cleanup
+        run: python -X utf8 -m scripts.smoke_native_data_maintenance --exe native/target/release/WorkTrace.exe
       - name: Compare record details over REST and MCP
         run: python -X utf8 -m scripts.smoke_native_detail --exe native/target/release/WorkTrace.exe
       - name: Compare AI sessions, messages, and work cards over both MCP transports
@@ -79,12 +83,18 @@ jobs:
         run: python -X utf8 -m scripts.smoke_native_work_summary --exe native/target/release/WorkTrace.exe
       - name: Compare offline Git imports against the legacy collector
         run: python -X utf8 -m scripts.smoke_native_git_import --exe native/target/release/WorkTrace.exe
+      - name: Compare offline Codex imports against the legacy collector
+        run: python -X utf8 -m scripts.smoke_native_codex_import --exe native/target/release/WorkTrace.exe
       - name: Compare report context and dynamic prompts with the legacy server
         run: python -X utf8 -m scripts.smoke_native_report_context --exe native/target/release/WorkTrace.exe
+      - name: Test manual model reports against a fake loopback provider
+        run: python -X utf8 -m scripts.smoke_native_model_report --exe native/target/release/WorkTrace.exe
       - name: Compare and validate isolated daily-memory exports
         run: python -X utf8 -m scripts.smoke_native_daily_memory --exe native/target/release/WorkTrace.exe
       - name: Compare native manual work cards and exercise React CRUD
         run: python -X utf8 -m scripts.smoke_native_work_cards --exe native/target/release/WorkTrace.exe --browser
+      - name: Verify offline archive staging without installing anything
+        run: python -X utf8 -m scripts.smoke_native_update_stage --exe native/target/release/WorkTrace.exe
       - uses: actions/upload-artifact@v4
         with:
           name: worktrace-native-windows-candidate
