@@ -65,5 +65,23 @@
     "user_profile": {"display_name": "", "aliases": []},
     "server": {"host": "127.0.0.1", "port": 18765, "auto_start": false},
     "update": {"enabled": true, "repo": "leilei3167/worktrace", "check_interval_hours": 6, "download_proxy_prefix": ""}
-  }
+  },
+  "custom_source": {
+    "id": "",
+    "name": "",
+    "enabled": true,
+    "parser": "auto",
+    "paths": [],
+    "include_globs": ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.zstd"],
+    "exclude_globs": ["**/cache/**", "**/Cache/**", "**/logs/**", "**/node_modules/**"],
+    "max_file_size_mb": 50,
+    "field_map": {
+      "messages_path": "", "role_path": "", "content_path": "", "user_prompt_path": "",
+      "assistant_reply_path": "", "timestamp_path": "", "workspace_path": "", "model_path": "",
+      "session_id_path": "", "title_path": "",
+      "user_roles": ["user", "human", "user_input", "user/message"],
+      "assistant_roles": ["assistant", "agent", "model", "planner_response", "assistant/message"]
+    }
+  },
+  "redaction_rule": {"name": "", "pattern": "", "replacement": "[REDACTED]", "enabled": true}
 }

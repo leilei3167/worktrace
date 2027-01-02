@@ -23,10 +23,6 @@ pub struct WindowPolicy {
 }
 
 impl LegacyConfig {
-    pub fn into_json(self) -> Value {
-        Value::Object(self.raw)
-    }
-
     pub fn from_directory(data_dir: &Path) -> io::Result<Self> {
         let directory = data_dir.canonicalize()?;
         if !directory.is_dir() {

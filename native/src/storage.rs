@@ -114,6 +114,12 @@ fn hold_unlinked_database(_path: &Path) -> io::Result<File> {
 }
 
 impl WriteLease {
+    pub fn data_directory(&self) -> &Path {
+        self.database_path
+            .parent()
+            .expect("write lease has a parent")
+    }
+
     pub fn connect(&self) -> rusqlite::Result<Connection> {
         let connection = Connection::open_with_flags(
             &self.database_path,
