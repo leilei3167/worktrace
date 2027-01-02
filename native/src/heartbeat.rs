@@ -1,12 +1,14 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, TimeDelta, Timelike};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 pub struct WindowSample<'a> {
     pub at: DateTime<FixedOffset>,
     pub process_name: &'a str,
+    /// Empty for process-only samples; otherwise privacy-approved and already redacted.
+    pub window_title: &'a str,
     pub is_afk: bool,
 }
 
@@ -35,13 +37,14 @@ pub fn record(
         SecondsFormat::Micros
     };
     let timestamp = at.to_rfc3339_opts(precision, false);
+    let category = if sample.is_afk { "afk" } else { "other" };
     let previous = if max_gap.is_zero() {
         None
     } else {
         tx.query_row(
-        "SELECT id, started_at, ended_at, process_name = ? AND window_title = '' AND url = '' AND is_afk = ?
+        "SELECT id, started_at, ended_at, process_name = ? AND window_title = ? AND url = '' AND is_afk = ?
          FROM window_events ORDER BY id DESC LIMIT 1",
-        params![sample.process_name, sample.is_afk],
+        params![sample.process_name, sample.window_title, sample.is_afk],
         |row| Ok(PreviousWindow {
             id: row.get(0)?,
             started_at: row.get(1)?,
@@ -66,17 +69,35 @@ pub fn record(
             )?;
         }
         if merge {
+            if !sample.window_title.is_empty() {
+                tx.execute(
+                    "DELETE FROM search_index WHERE source_type = 'window' AND source_id = ?1",
+                    [previous.id],
+                )?;
+                insert_index(&tx, &sample, previous.id, &previous.started_at, category)?;
+            }
             tx.commit()?;
             return Ok(previous.id);
         }
     }
-    let category = if sample.is_afk { "afk" } else { "other" };
     tx.execute(
-        "INSERT INTO window_events (started_at, ended_at, process_name, category, is_afk)
-         VALUES (?1, ?1, ?2, ?3, ?4)",
-        params![timestamp, sample.process_name, category, sample.is_afk],
+        "INSERT INTO window_events (started_at, ended_at, process_name, window_title, category, is_afk)
+         VALUES (?1, ?1, ?2, ?3, ?4, ?5)",
+        params![timestamp, sample.process_name, sample.window_title, category, sample.is_afk],
     )?;
     let id = tx.last_insert_rowid();
+    insert_index(&tx, &sample, id, &timestamp, category)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn insert_index(
+    tx: &Transaction<'_>,
+    sample: &WindowSample<'_>,
+    id: i64,
+    timestamp: &str,
+    category: &str,
+) -> rusqlite::Result<()> {
     let metadata = json!({
         "process_name": sample.process_name,
         "app_name": "",
@@ -85,13 +106,20 @@ pub fn record(
         "is_afk": sample.is_afk,
         "project_hint": "",
     });
+    let (index_title, body) = if sample.window_title.is_empty() {
+        (sample.process_name, Cow::Borrowed(sample.process_name))
+    } else {
+        (
+            sample.window_title,
+            Cow::Owned(format!("{} {}", sample.process_name, sample.window_title)),
+        )
+    };
     tx.execute(
         "INSERT INTO search_index (source_type, source_id, timestamp, title, body, metadata_json)
-         VALUES ('window', ?1, ?2, ?3, ?3, ?4)",
-        params![id, timestamp, sample.process_name, metadata.to_string()],
+         VALUES ('window', ?1, ?2, ?3, ?4, ?5)",
+        params![id, timestamp, index_title, &*body, metadata.to_string()],
     )?;
-    tx.commit()?;
-    Ok(id)
+    Ok(())
 }
 
 fn parse_legacy(timestamp: &str) -> Option<DateTime<FixedOffset>> {
@@ -150,6 +178,7 @@ mod tests {
             WindowSample {
                 at: DateTime::parse_from_rfc3339(at).unwrap(),
                 process_name,
+                window_title: "",
                 is_afk,
             },
             Duration::from_secs(30),
@@ -282,6 +311,7 @@ mod tests {
             WindowSample {
                 at: DateTime::parse_from_rfc3339("2026-12-18T10:00:00+08:00").unwrap(),
                 process_name: "editor.exe",
+                window_title: "",
                 is_afk: false,
             },
             Duration::ZERO,
@@ -299,6 +329,7 @@ mod tests {
             WindowSample {
                 at: DateTime::parse_from_rfc3339("2026-12-18T10:00:00+08:00").unwrap(),
                 process_name: "editor.exe",
+                window_title: "",
                 is_afk: false,
             },
             Duration::from_secs(30),

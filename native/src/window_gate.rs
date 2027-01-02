@@ -16,6 +16,52 @@ pub struct WindowGate {
     contiguous: bool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowOwner {
+    pub hwnd: usize,
+    pub process_identity: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasswordState {
+    VerifiedSafe,
+    Password,
+    Unknown,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct FocusState {
+    pub owner: WindowOwner,
+    pub focus: Option<u64>,
+    pub password: PasswordState,
+    pub unlocked: bool,
+    pub paused: bool,
+    pub pause_epoch: u64,
+}
+
+#[cfg(test)]
+impl FocusState {
+    fn approval(self, owner: WindowOwner) -> Option<(u64, u64)> {
+        if self.owner != owner
+            || self.paused
+            || !self.unlocked
+            || self.password != PasswordState::VerifiedSafe
+        {
+            return None;
+        }
+        Some((self.focus?, self.pause_epoch))
+    }
+}
+
+#[cfg(test)]
+pub(crate) trait TitleSource {
+    fn state(&mut self) -> Option<FocusState>;
+    fn read_title(&mut self, owner: WindowOwner) -> Option<String>;
+}
+
 impl WindowGate {
     pub fn new(
         allowed: Vec<String>,
@@ -46,11 +92,61 @@ impl WindowGate {
         paused: bool,
         read: impl FnOnce() -> Option<ForegroundProcess>,
     ) -> rusqlite::Result<Option<i64>> {
+        self.tick_checked(
+            db,
+            at,
+            paused,
+            || read().map(|sample| (sample, ())),
+            |_, _, ()| Some(String::new()),
+        )
+    }
+
+    #[cfg(test)]
+    /// Only injected observations can opt in; the production adapter never supplies a probe.
+    pub(crate) fn tick_with_title_probe(
+        &mut self,
+        db: &mut Connection,
+        at: DateTime<FixedOffset>,
+        paused: bool,
+        read: impl FnOnce() -> Option<(ForegroundProcess, Option<WindowOwner>)>,
+        probe: &mut impl TitleSource,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.tick_checked(db, at, paused, read, |privacy, sample, owner| {
+            let Some(owner) = owner else {
+                return Some(String::new());
+            };
+            let before = probe.state()?.approval(owner)?;
+            let title = probe.read_title(owner)?;
+            if probe.state()?.approval(owner)? != before {
+                return None;
+            }
+            if privacy
+                .blocked_reason(CaptureContext {
+                    process_name: &sample.process_name,
+                    window_title: &title,
+                    ..CaptureContext::default()
+                })
+                .is_some()
+            {
+                return None;
+            }
+            Some(privacy.redact(&title).into_owned())
+        })
+    }
+
+    fn tick_checked<C>(
+        &mut self,
+        db: &mut Connection,
+        at: DateTime<FixedOffset>,
+        paused: bool,
+        read: impl FnOnce() -> Option<(ForegroundProcess, C)>,
+        select_title: impl FnOnce(&PrivacyGuard, &ForegroundProcess, C) -> Option<String>,
+    ) -> rusqlite::Result<Option<i64>> {
         let previous_was_recorded = std::mem::take(&mut self.contiguous);
         if paused || self.allowed.is_empty() {
             return Ok(None);
         }
-        let Some(sample) = read() else {
+        let Some((sample, context)) = read() else {
             return Ok(None);
         };
         let Some(key) = process_key(&sample.process_name) else {
@@ -68,11 +164,15 @@ impl WindowGate {
         {
             return Ok(None);
         }
+        let Some(title) = select_title(&self.privacy, &sample, context) else {
+            return Ok(None);
+        };
         let id = record(
             db,
             WindowSample {
                 at,
                 process_name: &sample.process_name,
+                window_title: &title,
                 is_afk: sample.idle_for >= self.afk_after,
             },
             if previous_was_recorded {
@@ -104,12 +204,13 @@ fn process_key(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::time::Duration;
 
     use chrono::{DateTime, FixedOffset};
     use rusqlite::Connection;
 
-    use super::WindowGate;
+    use super::{FocusState, PasswordState, TitleSource, WindowGate, WindowOwner};
     use crate::platform::ForegroundProcess;
     use crate::privacy::{PrivacyConfig, PrivacyGuard};
 
@@ -147,6 +248,310 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn without_title_opt_in_the_probe_is_never_called() {
+        struct UnavailableProbe;
+        impl TitleSource for UnavailableProbe {
+            fn state(&mut self) -> Option<FocusState> {
+                panic!("focus requested without title opt-in")
+            }
+            fn read_title(&mut self, _owner: WindowOwner) -> Option<String> {
+                panic!("title requested without opt-in")
+            }
+        }
+        let mut db = database();
+        let mut gate = WindowGate::new(
+            vec!["editor.exe".into()],
+            PrivacyGuard::default(),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        let id = gate
+            .tick_with_title_probe(
+                &mut db,
+                at(0),
+                false,
+                || process("editor.exe", 0).map(|sample| (sample, None)),
+                &mut UnavailableProbe,
+            )
+            .unwrap()
+            .unwrap();
+        let stored: (String, String) = db.query_row(
+            "SELECT w.window_title, s.title FROM window_events w JOIN search_index s ON s.source_id = w.id WHERE w.id = ?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(stored, (String::new(), "editor.exe".into()));
+    }
+
+    const OWNER: WindowOwner = WindowOwner {
+        hwnd: 1,
+        process_identity: 11,
+    };
+    const VERIFIED: FocusState = FocusState {
+        owner: OWNER,
+        focus: Some(22),
+        password: PasswordState::VerifiedSafe,
+        unlocked: true,
+        paused: false,
+        pause_epoch: 0,
+    };
+
+    struct SyntheticTitle<'a> {
+        states: VecDeque<FocusState>,
+        text: &'a str,
+        reads: usize,
+    }
+
+    impl TitleSource for SyntheticTitle<'_> {
+        fn state(&mut self) -> Option<FocusState> {
+            self.states.pop_front()
+        }
+        fn read_title(&mut self, owner: WindowOwner) -> Option<String> {
+            assert_eq!(owner, OWNER);
+            self.reads += 1;
+            Some(self.text.into())
+        }
+    }
+
+    fn probe(states: impl IntoIterator<Item = FocusState>, text: &str) -> SyntheticTitle<'_> {
+        SyntheticTitle {
+            states: states.into_iter().collect(),
+            text,
+            reads: 0,
+        }
+    }
+
+    fn title_gate(privacy: PrivacyGuard) -> WindowGate {
+        WindowGate::new(
+            vec!["editor.exe".into()],
+            privacy,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+    }
+
+    fn inject_title(
+        gate: &mut WindowGate,
+        db: &mut Connection,
+        at_sec: u32,
+        probe: &mut SyntheticTitle<'_>,
+    ) -> rusqlite::Result<Option<i64>> {
+        gate.tick_with_title_probe(
+            db,
+            at(at_sec),
+            false,
+            || process("editor.exe", 0).map(|sample| (sample, Some(OWNER))),
+            probe,
+        )
+    }
+
+    fn stored_counts(db: &Connection) -> (i64, i64) {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM window_events), (SELECT count(*) FROM search_index)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn approved_title_is_redacted_in_the_row_and_the_search_index() {
+        let mut db = database();
+        let mut gate = title_gate(PrivacyGuard::default());
+        let mut probe = probe(
+            [VERIFIED, VERIFIED],
+            "Synthetic document secret=fixturevalue",
+        );
+        let id = inject_title(&mut gate, &mut db, 0, &mut probe)
+            .unwrap()
+            .unwrap();
+        let stored: (String, String, String, String) = db.query_row(
+            "SELECT w.window_title, w.url, s.title, s.body FROM window_events w JOIN search_index s ON s.source_id = w.id WHERE w.id = ?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            stored,
+            (
+                "Synthetic document secret=[REDACTED]".into(),
+                String::new(),
+                "Synthetic document secret=[REDACTED]".into(),
+                "editor.exe Synthetic document secret=[REDACTED]".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn unknown_or_password_focus_is_rejected_before_reading_title() {
+        let privacy = PrivacyConfig {
+            enable_password_guard: false,
+            ..PrivacyConfig::default()
+        }
+        .compile()
+        .unwrap();
+        let mut gate = title_gate(privacy);
+        let mut db = database();
+        for password in [PasswordState::Unknown, PasswordState::Password] {
+            let mut source = probe(
+                [FocusState {
+                    password,
+                    ..VERIFIED
+                }],
+                "Must not be requested",
+            );
+            assert_eq!(
+                inject_title(&mut gate, &mut db, 0, &mut source).unwrap(),
+                None
+            );
+            assert_eq!(source.reads, 0);
+        }
+        assert_eq!(stored_counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn a_changed_focus_or_window_owner_cannot_persist_the_title() {
+        let mut gate = title_gate(PrivacyGuard::default());
+        let mut db = database();
+        let new_focus = FocusState {
+            focus: Some(77),
+            ..VERIFIED
+        };
+        let new_owner = FocusState {
+            owner: WindowOwner {
+                process_identity: 44,
+                ..OWNER
+            },
+            ..VERIFIED
+        };
+        for after in [new_focus, new_owner] {
+            let mut source = probe([VERIFIED, after], "Synthetic title during a switch");
+            assert_eq!(
+                inject_title(&mut gate, &mut db, 0, &mut source).unwrap(),
+                None
+            );
+            assert_eq!(source.reads, 1);
+        }
+        let mut different_first_owner = probe([new_owner, new_owner], "Wrong foreground owner");
+        assert_eq!(
+            inject_title(&mut gate, &mut db, 0, &mut different_first_owner).unwrap(),
+            None
+        );
+        assert_eq!(different_first_owner.reads, 0);
+        assert_eq!(stored_counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn a_locked_desktop_cannot_request_or_keep_a_title() {
+        let mut gate = title_gate(PrivacyGuard::default());
+        let mut db = database();
+        let locked = FocusState {
+            unlocked: false,
+            ..VERIFIED
+        };
+        let mut before = probe(
+            [locked, locked],
+            "Must not be requested on a locked desktop",
+        );
+        assert_eq!(
+            inject_title(&mut gate, &mut db, 0, &mut before).unwrap(),
+            None
+        );
+        assert_eq!(before.reads, 0);
+        let mut during = probe([VERIFIED, locked], "Must not survive a lock transition");
+        assert_eq!(
+            inject_title(&mut gate, &mut db, 0, &mut during).unwrap(),
+            None
+        );
+        assert_eq!(during.reads, 1);
+        assert_eq!(stored_counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn pause_or_resume_during_capture_invalidates_the_title() {
+        let mut gate = title_gate(PrivacyGuard::default());
+        let mut db = database();
+        let paused = FocusState {
+            paused: true,
+            ..VERIFIED
+        };
+        let resumed = FocusState {
+            pause_epoch: 2,
+            ..VERIFIED
+        };
+        let mut before = probe([paused, paused], "Must not be requested while paused");
+        assert_eq!(
+            inject_title(&mut gate, &mut db, 0, &mut before).unwrap(),
+            None
+        );
+        assert_eq!(before.reads, 0);
+        for after in [paused, resumed] {
+            let mut during = probe([VERIFIED, after], "Title from an interrupted observation");
+            assert_eq!(
+                inject_title(&mut gate, &mut db, 0, &mut during).unwrap(),
+                None
+            );
+            assert_eq!(during.reads, 1);
+        }
+        assert_eq!(stored_counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn a_denylisted_title_is_rejected_even_if_redaction_would_hide_the_match() {
+        use crate::privacy::RedactionRule;
+
+        let privacy = PrivacyConfig {
+            blacklisted_title_keywords: vec!["internal demo".into()],
+            redaction_rules: vec![RedactionRule {
+                pattern: "(?i)internal demo".into(),
+                replacement: "masked".into(),
+                enabled: true,
+            }],
+            ..PrivacyConfig::default()
+        }
+        .compile()
+        .unwrap();
+        let mut gate = title_gate(privacy);
+        let mut db = database();
+        let mut denied = probe([VERIFIED, VERIFIED], "Internal Demo title marker");
+        assert_eq!(
+            inject_title(&mut gate, &mut db, 0, &mut denied).unwrap(),
+            None
+        );
+        assert_eq!(denied.reads, 1);
+        assert_eq!(stored_counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_title_index_write_rolls_back_the_row_and_duration() {
+        for next in ["Synthetic first title", "Another synthetic title"] {
+            let mut gate = title_gate(PrivacyGuard::default());
+            let mut db = database();
+            let mut initial = probe([VERIFIED, VERIFIED], "Synthetic first title");
+            let first = inject_title(&mut gate, &mut db, 0, &mut initial)
+                .unwrap()
+                .unwrap();
+            db.execute_batch("ALTER TABLE search_index RENAME TO hidden_search_index")
+                .unwrap();
+            let mut failed = probe([VERIFIED, VERIFIED], next);
+            assert!(inject_title(&mut gate, &mut db, 1, &mut failed).is_err());
+            db.execute_batch("ALTER TABLE hidden_search_index RENAME TO search_index")
+                .unwrap();
+            assert_eq!(stored_counts(&db), (1, 1));
+            let duration: f64 = db
+                .query_row(
+                    "SELECT duration_sec FROM window_events WHERE id = ?1",
+                    [first],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(duration, 0.0);
+            let mut resumed = probe([VERIFIED, VERIFIED], "Synthetic first title");
+            assert_ne!(
+                inject_title(&mut gate, &mut db, 2, &mut resumed).unwrap(),
+                Some(first)
+            );
+        }
     }
 
     #[test]
