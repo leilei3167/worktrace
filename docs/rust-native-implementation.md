@@ -1,0 +1,31 @@
+# WorkTrace Windows Rust 实现
+
+当前是隔离验证版本，不能替换已安装的 WorkTrace。它不启动采集器、不登记自启、不更新已安装版本。Rust 可执行文件内含现有 React 控制台和 SQLite。Python 只用来生成验收数据和运行对照，不参与 Rust 程序运行。
+
+## 构建和复跑
+
+使用 Node.js 24、Python 3.12 和 Rust 1.88 或更新版本。Windows 可用 MSVC 或匹配 Rust GNU 目标的 C 编译器。先在仓库根目录安装 Python 测试依赖；然后构建控制台和二进制。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_ui.ps1
+cargo fmt --manifest-path native/Cargo.toml --check
+cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path native/Cargo.toml
+cargo build --locked --release --manifest-path native/Cargo.toml
+.\.venv\Scripts\python.exe -X utf8 -m scripts.smoke_native --exe native\target\release\WorkTrace.exe
+```
+
+安装 Playwright Chromium 后，在冒烟命令末尾加 `--browser`。它会点开原版 React 总览里的合成手工卡，验证实际渲染。
+
+探针使用临时目录生成 [R01 旧版历史](rust-r01-baseline.md)，在另一工作目录启动 Rust 二进制。程序的 `--headless` 需要显式 `--data-dir` 和 `--port`，只允许回环访问。`--port 0` 让系统分配端口，程序把地址写入就绪消息。数据目录必须已有停写的旧库副本。即使数据库以只读模式打开，SQLite 仍可能在副本旁创建 `-wal` 和 `-shm` 文件。不要传入正在使用的旧版数据库。
+
+## 进度和交付条件
+
+| 阶段 | 已接入或待实现 | 通过条件 |
+| --- | --- | --- |
+| 原生只读入口 | 内嵌控制台、旧库总览、检索和历史报告 | 与已提交的 R01 快照一致；真实浏览器显示合成卡片；旧库主文件字节未改变 |
+| Windows 采集与持久化 | 前台窗口、暂停与隐私、其余采集器 | 合成系统操作能写入旧版可读的库；拒采内容不出现在库、日志或模型请求中 |
+| 全量查询与生成 | REST、MCP 双传输、配置、卡片、报告与调度 | 现有 React 不改接口；历史与生成动作逐项通过旧版契约；重启不重复调度 |
+| 便携交付 | 托盘、自启、更新、回退及完整资源基线 | 干净 Windows 实跑完整便携包；隔离旧库升级后可读写、失败可回退；与同功能基线对比 |
+
+只读探针成功不等于全功能通过。完整 Windows 候选通过之前不切换稳定版。macOS Preview 单独验收。

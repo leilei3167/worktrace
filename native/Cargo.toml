@@ -1,0 +1,21 @@
+[package]
+name = "worktrace-native"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[[bin]]
+name = "WorkTrace"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+mime_guess = "2"
+rust-embed = { version = "8", features = ["debug-embed"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
