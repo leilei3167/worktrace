@@ -35,6 +35,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 `scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。
 
+工作时间轴可读取旧库工作卡片、按项目和分类筛选。`--write-copy` 和隔离写入标记同时存在时，可以从现有 React 手动记录或显式删除卡片，记录和搜索索引一同提交或回滚。写入先脱敏，不调用模型或启动自动生成。`scripts.smoke_native_work_cards --browser` 检查旧版对照、故障回滚及真实浏览器的手记流程。
+
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。

@@ -132,7 +132,7 @@ pub fn work_cards(
     Ok(cards)
 }
 
-fn hhmm(value: &str) -> Option<&str> {
+pub(crate) fn hhmm(value: &str) -> Option<&str> {
     let value = value.trim().get(..5)?;
     let [h1, h2, b':', m1, m2] = *value.as_bytes() else {
         return None;

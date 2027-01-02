@@ -43,6 +43,7 @@ mod timeline;
 #[cfg(windows)]
 mod tray;
 mod window_gate;
+mod work_cards;
 mod work_summary;
 
 #[derive(Parser)]
@@ -188,25 +189,19 @@ async fn main() -> io::Result<()> {
             capture::WindowCapture::start(writer, lease, args.capture_process, policy);
         (Some(capture), Some(task))
     };
-    let memory_lease = if args.write_copy {
-        write_lease.clone()
-    } else {
-        None
-    };
+    let write_routes = write_lease.filter(|_| args.write_copy);
     let app = Router::new()
         .merge(service::routes(
             db.clone(),
             capture.clone(),
             args.write_copy,
         ))
-        .merge(report_http::routes(
-            db.clone(),
-            if args.write_copy { write_lease } else { None },
-        ))
+        .merge(report_http::routes(db.clone(), write_routes.clone()))
         .merge(library::routes(db.clone()))
-        .merge(memory::routes(db.clone(), memory_lease))
+        .merge(memory::routes(db.clone(), write_routes.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
+        .merge(work_cards::routes(db.clone(), write_routes))
         .merge(onboarding::routes(db.clone(), settings_lease.clone()))
         .merge(settings_http::routes(data_dir, settings_lease))
         .merge(mcp::router(db, capture))
