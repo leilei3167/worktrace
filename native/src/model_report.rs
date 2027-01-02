@@ -21,6 +21,7 @@ use crate::report_writes::{ReportDraft, ReportKind, create_generated_report};
 use crate::storage::{ReadDb, WriteLease};
 use crate::work_summary;
 
+pub(crate) mod connectivity;
 #[cfg(windows)]
 pub(crate) mod scheduled;
 pub(crate) mod stream;
@@ -117,14 +118,6 @@ impl ModelEndpoint {
         payload: &ModelPayload,
         streaming: bool,
     ) -> Result<reqwest::Response, &'static str> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(if streaming { 90 } else { 60 }))
-            .build()
-            .map_err(|_| "Could not initialize the loopback model client")?;
         let mut body = json!({
             "model": self.model,
             "temperature": 0.3,
@@ -136,7 +129,29 @@ impl ModelEndpoint {
         if streaming {
             body["stream"] = json!(true);
         }
-        let mut request = client.post(self.url.clone()).json(&body);
+        self.send(
+            &body,
+            Duration::from_secs(if streaming { 90 } else { 60 }),
+            MAX_RESPONSE,
+        )
+        .await
+    }
+
+    async fn send(
+        &self,
+        body: &Value,
+        timeout: Duration,
+        response_limit: usize,
+    ) -> Result<reqwest::Response, &'static str> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(timeout)
+            .build()
+            .map_err(|_| "Could not initialize the loopback model client")?;
+        let mut request = client.post(self.url.clone()).json(body);
         if let Some(value) = self.authorization.clone() {
             request = request.header(AUTHORIZATION, value);
         }
@@ -159,7 +174,7 @@ impl ModelEndpoint {
         }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE as u64)
+            .is_some_and(|length| length > response_limit as u64)
         {
             return Err("Loopback model response exceeds the size limit");
         }
@@ -168,22 +183,10 @@ impl ModelEndpoint {
 }
 
 async fn read_json_completion(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     require_completion: bool,
 ) -> Result<String, &'static str> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Could not read loopback model response")?
-    {
-        if chunk.len() > MAX_RESPONSE - body.len() {
-            return Err("Loopback model response exceeds the size limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let data: Value =
-        serde_json::from_slice(&body).map_err(|_| "Loopback model returned invalid JSON")?;
+    let data = read_model_json(response, MAX_RESPONSE).await?;
     let choice = &data["choices"][0];
     if require_completion
         && (data.get("error").is_some_and(|error| !error.is_null())
@@ -198,6 +201,24 @@ async fn read_json_completion(
         return Err("Loopback model returned no report content");
     }
     Ok(markdown.to_owned())
+}
+
+async fn read_model_json(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Value, &'static str> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read loopback model response")?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err("Loopback model response exceeds the size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| "Loopback model returned invalid JSON")
 }
 
 #[derive(Clone)]
