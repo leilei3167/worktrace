@@ -29,6 +29,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 
+`scripts.smoke_native_settings` 对照旧版设置默认值，并验证设置和引导状态能由旧版读取。设置写入与引导更新要求显式 `--write-copy`、有效隔离写入标记且未启用采集。配置只保存到副本，不热重载、不改变监听地址、不应用 Windows 自启或启动模型。旧版保留的初始化状态仍可读取；只读模式不会弹出无法保存的引导对话框。
+
 ## 进度和交付条件
 
 | 阶段 | 已接入或待实现 | 通过条件 |

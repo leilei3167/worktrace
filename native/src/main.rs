@@ -23,6 +23,7 @@ mod heartbeat;
 mod history;
 mod library;
 mod mcp;
+mod onboarding;
 mod platform;
 mod privacy;
 mod report_http;
@@ -167,6 +168,7 @@ async fn main() -> io::Result<()> {
         .merge(library::routes(db.clone()))
         .merge(detail::routes(db.clone()))
         .merge(timeline::routes(db.clone()))
+        .merge(onboarding::routes(db.clone(), settings_lease.clone()))
         .merge(settings_http::routes(data_dir, settings_lease))
         .merge(mcp::router(db))
         .route("/", get(console::index))

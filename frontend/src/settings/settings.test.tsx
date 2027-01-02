@@ -29,13 +29,13 @@ function makeProps(overrides: Partial<PageProps> = {}): PageProps {
   }
 }
 
-function baseRoutes(cfg = makeConfig()) {
+function baseRoutes(cfg = makeConfig(), saveMeta: { applied?: boolean } = {}) {
   let current = cfg
   const server = installFakeServer({
     'GET /api/config': () => current,
     'PUT /api/config': (body) => {
       current = body as typeof cfg
-      return { config: current }
+      return { config: current, ...saveMeta }
     },
     'GET /api/status': () => makeStatus(),
     'GET /api/update/status': () => makeUpdateStatus(),
@@ -127,6 +127,18 @@ describe('Settings config round-trip', () => {
     await user.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(props.setDirty).toHaveBeenLastCalledWith(false))
     expect(screen.getByText('已保存')).toBeTruthy()
+  })
+
+  it('does not claim hot reload for a persistence-only response', async () => {
+    baseRoutes(makeConfig(), { applied: false })
+    const props = makeProps()
+    await renderSettings(props)
+
+    await user.type(screen.getByLabelText('Model'), '-saved')
+    await user.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => expect(props.notify).toHaveBeenCalledWith('配置已保存，尚未应用到当前运行'))
+    expect(props.notify).not.toHaveBeenCalledWith('配置已保存并热重载生效')
   })
 
   it('keeps unsaved edits when switching sub-tabs and coming back', async () => {

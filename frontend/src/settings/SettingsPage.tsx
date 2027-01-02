@@ -121,7 +121,7 @@ export default function Settings(props: PageProps & { query?: string }) {
     setSaving(true)
     setSaveError('')
     try {
-      const res = await apiPut<{ config: AppConfig }>('/api/config', draft)
+      const res = await apiPut<{ config: AppConfig; applied?: boolean }>('/api/config', draft)
       const next = res.config ?? draft
       setSaved(cloneConfig(next))
       setDraft(cloneConfig(next))
@@ -129,7 +129,7 @@ export default function Settings(props: PageProps & { query?: string }) {
       setRedactionError(false)
       setSavedOnce(true)
       setSnippetToken((n) => n + 1)
-      notify('配置已保存并热重载生效')
+      notify(res.applied === false ? '配置已保存，尚未应用到当前运行' : '配置已保存并热重载生效')
       apiGet<StatusInfo>('/api/status')
         .then(setStatus)
         .catch(() => undefined)
@@ -166,7 +166,7 @@ export default function Settings(props: PageProps & { query?: string }) {
   return (
     <div className="wt-settings">
       <div className="wt-s-toolbar">
-        <span className="muted wt-s-toolbar-hint">修改配置后点击保存即可热重载生效，无需重启服务。</span>
+        <span className="muted wt-s-toolbar-hint">修改配置后点击保存。</span>
       </div>
 
       <div className="wt-s-tabs" role="tablist" aria-label="配置中心分类">

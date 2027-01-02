@@ -19,6 +19,10 @@ async def smoke(exe: Path, *, browser: bool = False) -> None:
     with TemporaryDirectory(prefix="worktrace_native_reports_") as directory:
         data_dir = Path(directory) / "history"
         seed_fixture(data_dir)
+        if browser:
+            with closing(WorkTraceDB(data_dir / "worktrace.db")) as legacy:
+                legacy.set_state("onboarding_completed", "1")
+                legacy.set_state("onboarding_dismissed_banner", "1")
         (data_dir / ".worktrace-native-copy").write_bytes(b"worktrace-native-isolated-copy-v1\n")
         async with native_client(exe, data_dir) as client:
             response = await client.post("/api/reports", json=create)
