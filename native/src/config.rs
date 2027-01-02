@@ -22,6 +22,13 @@ pub struct WindowPolicy {
     pub privacy: PrivacyGuard,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ReportTemplates {
+    pub report_prompt: String,
+    pub weekly_report_prompt: String,
+}
+
 impl LegacyConfig {
     pub fn from_directory(data_dir: &Path) -> io::Result<Self> {
         let directory = data_dir.canonicalize()?;
@@ -32,6 +39,11 @@ impl LegacyConfig {
             return Err(invalid_config("Configuration must be a valid JSON object"));
         };
         Ok(Self { raw })
+    }
+
+    pub fn report_templates(&self) -> io::Result<ReportTemplates> {
+        self.section("llm")
+            .map_err(|_| invalid_config("Invalid report configuration"))
     }
 
     pub fn window_policy(&self) -> io::Result<WindowPolicy> {

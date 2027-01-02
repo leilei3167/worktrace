@@ -77,7 +77,11 @@ pub struct GitCommit {
 pub struct Messages {
     total: usize,
     by_platform: BTreeMap<String, MessagePlatform>,
+    #[serde(skip)]
+    pub order: MessageOrder,
 }
+
+pub type MessageOrder = Vec<(String, Vec<String>)>;
 
 #[derive(Default, Serialize)]
 struct MessagePlatform {
@@ -314,6 +318,15 @@ pub fn query_messages(conn: &Connection, bounds: &DayBounds) -> Result<Messages>
             category
         };
         messages.total += 1;
+        if let Some((_, categories)) = messages.order.iter_mut().find(|(key, _)| key == &platform) {
+            if !categories.contains(&category) {
+                categories.push(category.clone());
+            }
+        } else {
+            messages
+                .order
+                .push((platform.clone(), vec![category.clone()]));
+        }
         let platform = messages.by_platform.entry(platform).or_default();
         platform.total += 1;
         let category = platform.by_category.entry(category).or_default();

@@ -28,6 +28,10 @@ pub struct WriteLease {
 }
 
 impl ReadDb {
+    pub fn data_directory(&self) -> &Path {
+        self.0.parent().expect("database has a parent directory")
+    }
+
     pub fn in_directory(data_dir: &Path) -> io::Result<Self> {
         let db = data_dir.join("worktrace.db").canonicalize()?;
         if !db.is_file() || db.parent() != Some(data_dir) {

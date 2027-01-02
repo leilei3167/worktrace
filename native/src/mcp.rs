@@ -9,8 +9,15 @@ use axum::{
 use chrono::{Datelike, Days, Local, NaiveDate};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    handler::server::{
+        router::{prompt::PromptRouter, tool::ToolRouter},
+        wrapper::Parameters,
+    },
+    model::{
+        CallToolResult, ContentBlock, GetPromptResult, Implementation, PromptMessage, Role,
+        ServerCapabilities, ServerConfig,
+    },
+    prompt, prompt_handler, prompt_router,
     schemars::JsonSchema,
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
@@ -22,10 +29,12 @@ use serde_json::json;
 
 use crate::{
     capture::WindowCapture,
+    config::{LegacyConfig, ReportTemplates},
     detail::item_detail,
     history::{CardFilter, ReportFilter, saved_reports, work_cards},
     library::{AiQuery, DateRange, ImQuery, compact_ai_sessions, select_im},
     related::find_related,
+    report_context::{ReportPeriod, dynamic_prompt},
     search::{SearchFilter, search_scoped},
     service::collection_status,
     settings_file,
@@ -132,6 +141,28 @@ struct WorkSummaryQuery {
     end_date: Option<String>,
     #[serde(default)]
     include_raw_details: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ReportContextQuery {
+    report_type: Option<String>,
+    date: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    style: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DailyPromptQuery {
+    date: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct WeeklyPromptQuery {
+    end_date: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -299,11 +330,71 @@ fn timeline_date(value: &str, today: NaiveDate) -> Result<String, ErrorData> {
     Ok(date)
 }
 
+fn parse_report_date(date: &str) -> Result<NaiveDate, ErrorData> {
+    NaiveDate::parse_from_str(date.get(..10).unwrap_or(date), "%Y-%m-%d")
+        .map_err(|_| ErrorData::invalid_params("Invalid report date", None))
+}
+
+fn prompt_date(date: Option<&str>, today: NaiveDate) -> Result<NaiveDate, ErrorData> {
+    DateInput::parse(date.unwrap_or_default())?
+        .first_day(today)?
+        .as_deref()
+        .map_or(Ok(today), parse_report_date)
+}
+
+impl ReportContextQuery {
+    fn period(self, today: NaiveDate) -> Result<ReportPeriod, ErrorData> {
+        let weekly = self
+            .report_type
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("weekly");
+        let detailed = self.style.as_deref() == Some("detailed");
+        let (first, last) = report_date_range(
+            self.start_date.as_deref().unwrap_or_default(),
+            self.end_date.as_deref().unwrap_or_default(),
+            today,
+        )?;
+        let (first, last) = if let (Some(first), Some(last)) = (first, last) {
+            (parse_report_date(&first)?, parse_report_date(&last)?)
+        } else {
+            let day = prompt_date(self.date.as_deref(), today)?;
+            if weekly {
+                let monday = day
+                    .checked_sub_days(Days::new(u64::from(day.weekday().num_days_from_monday())))
+                    .ok_or_else(invalid_date)?;
+                (
+                    monday,
+                    monday
+                        .checked_add_days(Days::new(6))
+                        .ok_or_else(invalid_date)?,
+                )
+            } else {
+                (day, day)
+            }
+        };
+        Ok(ReportPeriod {
+            weekly,
+            detailed,
+            first,
+            last,
+        })
+    }
+}
+
+fn load_report_templates(db: &ReadDb) -> Result<ReportTemplates, ErrorData> {
+    LegacyConfig::from_directory(db.data_directory())
+        .and_then(|config| config.report_templates())
+        .map_err(|_| ErrorData::internal_error("Could not read report templates", None))
+}
+
 #[derive(Clone)]
 struct WorkTraceMcp {
     db: ReadDb,
     status: StatusSource,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 #[derive(Clone)]
@@ -358,6 +449,7 @@ impl WorkTraceMcp {
             db,
             status,
             tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -559,6 +651,30 @@ impl WorkTraceMcp {
     }
 
     #[tool(
+        description = "Build an explicit daily or weekly report context from recorded work and the live saved template. Does not call a model."
+    )]
+    async fn generate_report_context(
+        &self,
+        Parameters(query): Parameters<ReportContextQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = Local::now().fixed_offset();
+        let period = query.period(now.date_naive())?;
+        let db = self.db.clone();
+        let internal = |_| ErrorData::internal_error("Could not build report context", None);
+        let result = tokio::task::spawn_blocking(move || {
+            let templates = load_report_templates(&db)?;
+            let mut connection = db.connect().map_err(internal)?;
+            let snapshot = connection.transaction().map_err(internal)?;
+            period.generate(&snapshot, templates, now).map_err(internal)
+        })
+        .await
+        .map_err(|_| ErrorData::internal_error("Could not build report context", None))??;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(
         description = "Summarize persisted work over a date range (including relative dates). Raw details are optional."
     )]
     async fn get_work_summary(
@@ -689,11 +805,56 @@ impl WorkTraceMcp {
     }
 }
 
+#[prompt_router]
+impl WorkTraceMcp {
+    #[prompt(
+        description = "生成工作日报的动态 Prompt 模板 / Dynamic daily work report prompt template."
+    )]
+    async fn daily_report(
+        &self,
+        Parameters(query): Parameters<DailyPromptQuery>,
+    ) -> Result<GetPromptResult, ErrorData> {
+        self.report_prompt(false, query.date.as_deref()).await
+    }
+
+    #[prompt(
+        description = "生成工作周报的动态 Prompt 模板 / Dynamic weekly work report prompt template."
+    )]
+    async fn weekly_report(
+        &self,
+        Parameters(query): Parameters<WeeklyPromptQuery>,
+    ) -> Result<GetPromptResult, ErrorData> {
+        self.report_prompt(true, query.end_date.as_deref()).await
+    }
+
+    async fn report_prompt(
+        &self,
+        weekly: bool,
+        date: Option<&str>,
+    ) -> Result<GetPromptResult, ErrorData> {
+        let date = prompt_date(date, Local::now().date_naive())?;
+        let db = self.db.clone();
+        let templates = tokio::task::spawn_blocking(move || load_report_templates(&db))
+            .await
+            .map_err(|_| ErrorData::internal_error("Could not read report templates", None))??;
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            Role::User,
+            dynamic_prompt(weekly, date, templates),
+        )]))
+    }
+}
+
+#[prompt_handler(router = self.prompt_router)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WorkTraceMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("WorkTrace", env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("WorkTrace", env!("CARGO_PKG_VERSION")))
     }
 }
 

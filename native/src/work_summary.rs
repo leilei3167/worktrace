@@ -7,9 +7,14 @@ use rusqlite::{Connection, Result, params};
 use serde_json::{Value, json};
 
 use crate::dashboard::{
-    ActiveWindow, DayBounds, GitCommit, WorkCard, format_duration, preview, query_ai, query_cards,
-    query_git_files, query_messages, query_windows, round_duration,
+    ActiveWindow, DayBounds, GitCommit, MessageOrder, WorkCard, format_duration, preview, query_ai,
+    query_cards, query_git_files, query_messages, query_windows, round_duration,
 };
+
+pub struct SummarySnapshot {
+    pub summary: Value,
+    pub message_order: MessageOrder,
+}
 
 pub fn get_work_summary(
     conn: &Connection,
@@ -18,6 +23,16 @@ pub fn get_work_summary(
     include_raw_details: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<Value> {
+    Ok(snapshot(conn, first, last, include_raw_details, now)?.summary)
+}
+
+pub fn snapshot(
+    conn: &Connection,
+    first: NaiveDate,
+    last: NaiveDate,
+    include_raw_details: bool,
+    now: DateTime<FixedOffset>,
+) -> Result<SummarySnapshot> {
     let bounds = DayBounds::between(first, last, *now.offset())?;
     let today = first == now.date_naive() && first == last;
     let window = query_windows(conn, &bounds, true)?;
@@ -48,6 +63,7 @@ pub fn get_work_summary(
         .collect::<Vec<_>>();
     let first = first.to_string();
     let last = last.to_string();
+    let messages = query_messages(conn, &bounds)?;
     // This snapshot describes persisted work only; it does not start a live timer.
     let mut summary = json!({
         "start_date": first,
@@ -74,14 +90,17 @@ pub fn get_work_summary(
         "top_projects": projects,
         "work_cards": summary_cards(query_cards(conn, &first, &last, 100)?),
         "ai_sessions": query_ai(conn, &bounds)?,
-        "im_activities": query_messages(conn, &bounds)?,
+        "im_activities": messages,
         "git_commits": commits,
         "top_modified_files": files,
     });
     if include_raw_details {
         summary["raw_details"] = raw_details(conn, &bounds)?;
     }
-    Ok(summary)
+    Ok(SummarySnapshot {
+        summary,
+        message_order: messages.order,
+    })
 }
 
 fn format_hms(seconds: f64) -> String {
