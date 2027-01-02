@@ -45,6 +45,8 @@ Windows 自动日报需要显式启动 `WorkTrace.exe --headless --write-copy --
 
 工作时间轴可读取旧库工作卡片、按项目和分类筛选。`--write-copy` 和隔离写入标记同时存在时，可以从现有 React 手动记录或显式删除卡片，记录和搜索索引一同提交或回滚。写入先脱敏，不调用模型或启动自动生成。`scripts.smoke_native_work_cards --browser` 检查旧版对照、故障回滚及真实浏览器的手记流程。
 
+设置页与首次引导可显示当前回环地址，设置页还可复制带显式隔离数据目录的标准输入输出配置。飞书片段只显示凭据占位符；候选不扫描或写入本机客户端配置。调用一键接入接口会被拒绝；Python 稳定版的原有行为不变。
+
 `POST /api/memory/write` 使用同一隔离写入许可，将日汇总导出到 `memories/YYYY-MM-DD.md`。创建手记成功后也会刷新当天日记忆。导出拒绝链接文件和链接目录，不改历史库；`scripts.smoke_native_daily_memory` 对照旧版 Markdown，并验证合法覆盖与写入隔离。
 
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
