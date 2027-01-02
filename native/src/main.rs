@@ -18,6 +18,7 @@ mod capture;
 mod config;
 mod console;
 mod dashboard;
+mod detail;
 mod heartbeat;
 mod history;
 mod library;
@@ -155,6 +156,7 @@ async fn main() -> io::Result<()> {
             if args.write_copy { write_lease } else { None },
         ))
         .merge(library::routes(db.clone()))
+        .merge(detail::routes(db.clone()))
         .merge(mcp::router(db))
         .route("/", get(console::index))
         .route("/static/ui/assets/{*name}", get(console::asset))

@@ -21,9 +21,28 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    detail::item_detail,
     history::{ReportFilter, saved_reports},
+    search::{SearchFilter, search_scoped},
     storage::ReadDb,
 };
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct RecordDetailQuery {
+    source: String,
+    id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ActivitySearchQuery {
+    query: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    sources: Option<Vec<String>>,
+    limit: Option<i64>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -146,6 +165,68 @@ impl WorkTraceMcp {
             db,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Full-text search of local activities, with optional dates and source filters."
+    )]
+    async fn search_activities(
+        &self,
+        Parameters(query): Parameters<ActivitySearchQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            Local::now().date_naive(),
+        )?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let filters = SearchFilter {
+                q: query.query,
+                start_date,
+                end_date,
+                ..SearchFilter::default()
+            };
+            let results = search_scoped(
+                &db.connect()?,
+                &filters,
+                query.sources.iter().flatten().map(String::as_str),
+                query.limit.unwrap_or(30),
+            )?;
+            Ok::<_, rusqlite::Error>(
+                json!({"query": filters.q, "count": results.len(), "results": results}),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not search activity records", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(description = "Fetch a complete local activity record by source type and row ID.")]
+    async fn get_record_detail(
+        &self,
+        Parameters(query): Parameters<RecordDetailQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Ok::<_, rusqlite::Error>(match item_detail(&db.connect()?, &query.source, query.id)? {
+                Some(record) => json!({"found": true, "record": record}),
+                None => json!({
+                    "found": false, "source": query.source, "id": query.id, "error": "Record not found",
+                }),
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not read record detail", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
     }
 
     #[tool(
