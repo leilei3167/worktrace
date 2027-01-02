@@ -37,6 +37,12 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
+### 手动导入 Git 提交
+
+`WorkTrace.exe --import-git <本地仓库根目录> --data-dir <停写的隔离副本> --write-copy` 通过系统 Git 一次性读取当前 `HEAD` 最近 50 条匹配的提交，不启动服务、不联网、不发现其他仓库。仓库必须有独立且位于本地的 `.git` 目录；不导入链接工作树、共享对象、包含外部配置或需要延迟下载对象的仓库。
+
+副本须已有隔离写入标记，并在 `config.json` 中明确设置 `collectors.git_commits.author_filter`（逗号分隔的 Git 作者过滤规则，`"*"` 表示全部作者）。缺省或空白会拒绝导入，不读取全局 Git 用户名。脱敏发生在写入前；事件按提交哈希去重，与搜索索引一同提交或回滚。`scripts.smoke_native_git_import` 用临时仓库和临时副本与旧版采集器对照验证。后台 Git 采集与工作区文件监听仍未由此命令接入。
+
 ## 进度和交付条件
 
 | 阶段 | 已接入或待实现 | 通过条件 |

@@ -19,6 +19,7 @@ mod config;
 mod console;
 mod dashboard;
 mod detail;
+mod git_import;
 mod heartbeat;
 mod history;
 mod library;
@@ -41,7 +42,7 @@ mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio", "init_copy"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio", "init_copy", "import_git"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
@@ -49,13 +50,15 @@ struct Args {
     mcp_stdio: bool,
     #[arg(long)]
     init_copy: bool,
+    #[arg(long, value_name = "REPOSITORY", requires = "write_copy")]
+    import_git: Option<PathBuf>,
     #[arg(long)]
     data_dir: PathBuf,
-    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "import_git"])]
     port: Option<u16>,
     #[arg(long, requires = "headless", value_parser = window_gate::parse_allowed_process)]
     capture_process: Vec<String>,
-    #[arg(long, requires = "headless")]
+    #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy"])]
     write_copy: bool,
 }
 
@@ -121,6 +124,13 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
     let db = storage::ReadDb::in_directory(&data_dir)?;
+    if let Some(repo) = args.import_git {
+        let lease = db.acquire_write_lease()?;
+        let settings = config::LegacyConfig::from_directory(&data_dir)?;
+        let inserted = git_import::run(&repo, &lease, &settings).await?;
+        println!("{}", json!({"commits_inserted": inserted}));
+        return Ok(());
+    }
     if args.mcp_stdio {
         return mcp::serve_stdio(db).await;
     }

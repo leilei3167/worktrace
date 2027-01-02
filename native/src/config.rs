@@ -54,7 +54,6 @@ impl LegacyConfig {
 
     pub fn window_policy(&self) -> io::Result<WindowPolicy> {
         let collectors: LegacyCollectors = self.section("collectors")?;
-        let privacy: PrivacyConfig = self.section("privacy")?;
         let window = collectors.window;
         if window.afk_threshold_sec.fract() != 0.0 {
             return Err(invalid_config(
@@ -66,10 +65,42 @@ impl LegacyConfig {
             poll_every: seconds(window.poll_interval_sec)?.max(Duration::from_millis(200)),
             afk_after: seconds(window.afk_threshold_sec)?,
             max_gap: seconds(window.heartbeat_gap_sec)?,
-            privacy: privacy
-                .compile()
-                .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?,
+            privacy: self.privacy_guard()?,
         })
+    }
+
+    pub fn privacy_guard(&self) -> io::Result<PrivacyGuard> {
+        self.section::<PrivacyConfig>("privacy")?
+            .compile()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+    }
+
+    pub fn git_author_filters(&self) -> io::Result<Vec<&str>> {
+        let error = || {
+            invalid_config(
+                "Set collectors.git_commits.author_filter explicitly (use * for all authors)",
+            )
+        };
+        let author = self
+            .raw
+            .get("collectors")
+            .and_then(|value| value.get("git_commits"))
+            .and_then(|value| value.get("author_filter"))
+            .and_then(Value::as_str)
+            .ok_or_else(error)?
+            .trim();
+        if author == "*" {
+            return Ok(Vec::new());
+        }
+        let filters: Vec<_> = author
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        if filters.is_empty() || filters.iter().any(|filter| filter.contains('\0')) {
+            return Err(error());
+        }
+        Ok(filters)
     }
 
     fn section<T: DeserializeOwned + Default>(&self, name: &str) -> io::Result<T> {
