@@ -15,7 +15,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from scripts.native_probe import native_client
-from scripts.r01_fixture import seed_fixture
+from scripts.r01_fixture import FIXTURE_DATE, SEARCH_TERM, seed_fixture
 from worktrace.storage.db import WorkTraceDB
 
 SOURCES = {
@@ -32,22 +32,31 @@ SOURCES = {
 }
 
 
-async def check_mcp_detail(session: ClientSession, expected: dict) -> None:
+async def check_mcp(session: ClientSession, expected: dict, searches: list[tuple[dict, list[dict]]]) -> None:
     await session.initialize()
     tools = await session.list_tools()
-    if "get_record_detail" not in {tool.name for tool in tools.tools}:
-        raise RuntimeError("Native MCP get_record_detail is not registered")
+    missing = {"get_record_detail", "search_activities"} - {tool.name for tool in tools.tools}
+    if missing:
+        raise RuntimeError(f"Native MCP tools not registered: {sorted(missing)}")
+
+    async def call(name: str, arguments: dict) -> dict:
+        response = await session.call_tool(name, arguments)
+        if response.model_dump(by_alias=True).get("isError") or len(response.content) != 1 or response.content[0].type != "text":
+            raise RuntimeError(f"Native MCP {name} did not return one plain text result")
+        return json.loads(response.content[0].text)
+
     for (source, row_id), item in {**expected, ("card", 1234567): None}.items():
-        response = await session.call_tool("get_record_detail", {"source": source, "id": row_id})
         result = (
             {"found": True, "record": item}
             if item is not None
             else {"found": False, "source": source, "id": row_id, "error": "Record not found"}
         )
-        if response.model_dump(by_alias=True).get("isError") or len(response.content) != 1 or response.content[0].type != "text":
-            raise RuntimeError(f"MCP item detail failed for {source} ID {row_id}")
-        if json.loads(response.content[0].text) != result:
+        if await call("get_record_detail", {"source": source, "id": row_id}) != result:
             raise RuntimeError(f"MCP item detail differs for {source} ID {row_id}")
+    for index, (arguments, rows) in enumerate(searches, 1):
+        result = {"query": arguments["query"], "count": len(rows), "results": rows}
+        if await call("search_activities", arguments) != result:
+            raise RuntimeError(f"MCP activity search differs in case {index}")
 
 
 async def smoke(exe: Path) -> None:
@@ -56,6 +65,14 @@ async def smoke(exe: Path) -> None:
         seed_fixture(data_dir)
         file = data_dir / "worktrace.db"
         expected = {}
+        bounds = {"start_date": FIXTURE_DATE, "end_date": FIXTURE_DATE}
+        queries = [
+            {"query": SEARCH_TERM, **bounds, "sources": [" OCR ", "screen_ocr"]},
+            {"query": "\u8de8\u65e5\u68c0\u7d22", "sources": ["ocr"], "limit": 1},
+            {"query": SEARCH_TERM, "sources": ["screen_ocr,window"]},
+            {"query": SEARCH_TERM, "limit": -1},
+            {"query": "   "},
+        ]
         with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as sql, closing(WorkTraceDB(file)) as legacy:
             for table, aliases in SOURCES.items():
                 ids = [row[0] for row in sql.execute(f"SELECT id FROM {table} ORDER BY id")]
@@ -64,12 +81,15 @@ async def smoke(exe: Path) -> None:
                 for source in aliases:
                     for row_id in ids:
                         expected[source, row_id] = legacy.get_item_detail(source, row_id)
+            searches = [(arguments, legacy.search(**arguments)) for arguments in queries]
+            if len(searches[0][1]) != 2 or len(searches[1][1]) != 1 or searches[2][1]:
+                raise RuntimeError("The synthetic fixture did not exercise date, source and limit filtering")
         original = file.read_bytes()
         async with native_client(exe, data_dir) as client:
             with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
                 async with streamable_http_client(str(client.base_url.join("/mcp/"))) as (read, write, *_):
                     async with ClientSession(read, write) as session:
-                        await check_mcp_detail(session, expected)
+                        await check_mcp(session, expected, searches)
             for (source, row_id), item in expected.items():
                 response = await client.get("/api/item-detail", params={"id": row_id, "source": source})
                 if response.status_code != 200 or response.json() != {"ok": True, "item": item}:
@@ -83,10 +103,10 @@ async def smoke(exe: Path) -> None:
         )
         async with stdio_client(parameters) as (read, write):
             async with ClientSession(read, write) as session:
-                await check_mcp_detail(session, expected)
+                await check_mcp(session, expected, searches)
         if file.read_bytes() != original:
             raise RuntimeError("Native item detail modified the legacy database")
-    print(f"Native REST and both MCP detail transports match {len(expected)} source and ID combinations.")
+    print(f"Native detail and MCP search match {len(expected)} records and {len(searches)} searches.")
 
 
 def main() -> None:

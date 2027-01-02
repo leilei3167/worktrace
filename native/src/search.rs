@@ -29,13 +29,29 @@ pub fn search(
     filters: &SearchFilter,
     default_limit: u32,
 ) -> rusqlite::Result<Vec<SearchResult>> {
+    search_scoped(
+        conn,
+        filters,
+        filters
+            .sources
+            .iter()
+            .flat_map(|sources| sources.split(',')),
+        i64::from(filters.limit.unwrap_or(default_limit)),
+    )
+}
+
+pub fn search_scoped<'a>(
+    conn: &Connection,
+    filters: &SearchFilter,
+    sources: impl Iterator<Item = &'a str>,
+    limit: i64,
+) -> rusqlite::Result<Vec<SearchResult>> {
     let terms: Vec<_> = filters.q.split_whitespace().collect();
-    let limit = filters.limit.unwrap_or(default_limit);
     if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
 
-    let (scope, scope_params) = search_scope(filters);
+    let (scope, scope_params) = search_scope(filters, sources);
     let fts_query = terms
         .iter()
         .map(|term| format!(r#""{}""#, term.replace('"', r#""""#)))
@@ -68,7 +84,7 @@ pub fn search(
     }
 
     let has_cjk = filters.q.chars().any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'));
-    if has_cjk || results.len() < limit as usize {
+    if has_cjk || (limit > 0 && (results.len() as u64) < limit as u64) {
         let like =
             vec!["(title LIKE ? ESCAPE '!' OR body LIKE ? ESCAPE '!')"; terms.len()].join(" AND ");
         let params = terms
@@ -93,11 +109,19 @@ pub fn search(
     }
 
     results.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
-    results.truncate(limit as usize);
+    let count = usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX);
+    results.truncate(if limit < 0 {
+        results.len().saturating_sub(count)
+    } else {
+        count
+    });
     Ok(results)
 }
 
-fn search_scope(filters: &SearchFilter) -> (String, Vec<SqlValue>) {
+fn search_scope<'a>(
+    filters: &SearchFilter,
+    sources: impl Iterator<Item = &'a str>,
+) -> (String, Vec<SqlValue>) {
     let mut scope = String::new();
     let mut params = Vec::new();
     for (date, predicate, suffix) in [
@@ -121,35 +145,29 @@ fn search_scope(filters: &SearchFilter) -> (String, Vec<SqlValue>) {
             params.push(SqlValue::Text(bound));
         }
     }
-    let mut sources = Vec::new();
-    if let Some(raw_sources) = &filters.sources {
-        for source in raw_sources
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let source = source.to_lowercase();
-            let normalized = match source.as_str() {
-                "ocr" => "screen_ocr",
-                "input" => "input_buffer",
-                "ai" => "ai_session",
-                "im" | "feishu" => "im_activity",
-                "git" | "file" => "git_file",
-                "card" => "work_card",
-                "report" => "saved_report",
-                _ => &source,
-            };
-            if !sources.iter().any(|s| s == normalized) {
-                sources.push(normalized.to_owned());
-            }
+    let mut normalized_sources = Vec::new();
+    for source in sources.map(str::trim).filter(|s| !s.is_empty()) {
+        let source = source.to_lowercase();
+        let normalized = match source.as_str() {
+            "ocr" => "screen_ocr",
+            "input" => "input_buffer",
+            "ai" => "ai_session",
+            "im" | "feishu" => "im_activity",
+            "git" | "file" => "git_file",
+            "card" => "work_card",
+            "report" => "saved_report",
+            _ => &source,
+        };
+        if !normalized_sources.iter().any(|s| s == normalized) {
+            normalized_sources.push(normalized.to_owned());
         }
     }
-    if !sources.is_empty() {
-        let placeholders: Vec<_> = std::iter::repeat_n("?", sources.len()).collect();
+    if !normalized_sources.is_empty() {
+        let placeholders: Vec<_> = std::iter::repeat_n("?", normalized_sources.len()).collect();
         scope.push_str(" AND source_type IN (");
         scope.push_str(&placeholders.join(","));
         scope.push(')');
-        params.extend(sources.into_iter().map(SqlValue::Text));
+        params.extend(normalized_sources.into_iter().map(SqlValue::Text));
     }
     (scope, params)
 }
@@ -160,14 +178,14 @@ fn query_matches(
     mut params: Vec<SqlValue>,
     scope: &str,
     scope_params: &[SqlValue],
-    limit: u32,
+    limit: i64,
 ) -> rusqlite::Result<Vec<SearchResult>> {
     let sql = format!(
         "SELECT source_type, source_id, timestamp, title, body, metadata_json
          FROM search_index WHERE {predicate}{scope} ORDER BY timestamp DESC LIMIT ?",
     );
     params.extend_from_slice(scope_params);
-    params.push(SqlValue::Integer(i64::from(limit)));
+    params.push(SqlValue::Integer(limit));
     conn.prepare(&sql)?
         .query_map(params_from_iter(params), |row| {
             let metadata: Option<String> = row.get(5)?;

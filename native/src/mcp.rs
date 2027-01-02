@@ -23,6 +23,7 @@ use serde_json::json;
 use crate::{
     detail::item_detail,
     history::{ReportFilter, saved_reports},
+    search::{SearchFilter, search_scoped},
     storage::ReadDb,
 };
 
@@ -31,6 +32,16 @@ use crate::{
 struct RecordDetailQuery {
     source: String,
     id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ActivitySearchQuery {
+    query: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    sources: Option<Vec<String>>,
+    limit: Option<i64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -154,6 +165,45 @@ impl WorkTraceMcp {
             db,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Full-text search of local activities, with optional dates and source filters."
+    )]
+    async fn search_activities(
+        &self,
+        Parameters(query): Parameters<ActivitySearchQuery>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (start_date, end_date) = report_date_range(
+            query.start_date.as_deref().unwrap_or_default(),
+            query.end_date.as_deref().unwrap_or_default(),
+            Local::now().date_naive(),
+        )?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let filters = SearchFilter {
+                q: query.query,
+                start_date,
+                end_date,
+                ..SearchFilter::default()
+            };
+            let results = search_scoped(
+                &db.connect()?,
+                &filters,
+                query.sources.iter().flatten().map(String::as_str),
+                query.limit.unwrap_or(30),
+            )?;
+            Ok::<_, rusqlite::Error>(
+                json!({"query": filters.q, "count": results.len(), "results": results}),
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ErrorData::internal_error("Could not search activity records", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
     }
 
     #[tool(description = "Fetch a complete local activity record by source type and row ID.")]
