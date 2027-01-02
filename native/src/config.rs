@@ -1,4 +1,3 @@
-use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -6,9 +5,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::privacy::{PrivacyConfig, PrivacyGuard};
-
-const CONFIG_FILENAME: &str = "config.json";
+use crate::{
+    privacy::{PrivacyConfig, PrivacyGuard},
+    settings_file,
+};
 
 pub struct LegacyConfig {
     raw: Map<String, Value>,
@@ -28,27 +28,9 @@ impl LegacyConfig {
         if !directory.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        let path = directory.join(CONFIG_FILENAME);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self { raw: Map::new() });
-            }
-            Err(error) => return Err(error),
+        let Value::Object(raw) = settings_file::read_directory(&directory)? else {
+            return Err(invalid_config("Configuration must be a valid JSON object"));
         };
-        if !metadata.is_file() || path.canonicalize()?.parent() != Some(directory.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Configuration must be a file inside the data directory",
-            ));
-        }
-
-        let raw = serde_json::from_reader(File::open(path)?).map_err(|error| {
-            match error.io_error_kind() {
-                Some(kind) => io::Error::from(kind),
-                None => invalid_config("Configuration must be a valid JSON object"),
-            }
-        })?;
         Ok(Self { raw })
     }
 
@@ -166,6 +148,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CONFIG_FILENAME: &str = "config.json";
 
     struct FixtureDir(PathBuf);
 
@@ -295,6 +279,23 @@ mod tests {
 
         let outcome = LegacyConfig::from_directory(&dir.0).and_then(|cfg| cfg.window_policy());
         assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_a_hard_link_to_a_configuration_in_another_directory() {
+        let copy = FixtureDir::new();
+        let outside = FixtureDir::new();
+        outside.config("{}");
+        fs::hard_link(
+            outside.0.join(CONFIG_FILENAME),
+            copy.0.join(CONFIG_FILENAME),
+        )
+        .unwrap();
+
+        let outcome = LegacyConfig::from_directory(&copy.0);
+
+        assert!(matches!(outcome, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
     }
 
     #[cfg(windows)]
