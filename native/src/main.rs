@@ -40,15 +40,24 @@ mod settings_file;
 mod settings_http;
 mod storage;
 mod timeline;
+#[cfg(windows)]
+mod tray;
 mod window_gate;
 mod work_summary;
 
 #[derive(Parser)]
 #[command(name = "WorkTrace", version, about = "WorkTrace native candidate")]
-#[command(group(ArgGroup::new("mode").required(true).args(["headless", "mcp_stdio", "init_copy", "import_git"])))]
+#[command(group(ArgGroup::new("mode").required(true).args(["headless", "tray", "mcp_stdio", "init_copy", "import_git"])))]
 struct Args {
     #[arg(long, requires = "port")]
     headless: bool,
+    #[arg(
+        long,
+        requires = "port",
+        conflicts_with_all = ["capture_process", "write_copy"],
+        help = "Run the isolated read-only Windows tray"
+    )]
+    tray: bool,
     #[arg(long)]
     mcp_stdio: bool,
     #[arg(long)]
@@ -120,6 +129,11 @@ async fn require_local_authority(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
+    if args.tray && !cfg!(windows) {
+        return Err(io::Error::other(
+            "The native tray is available only on Windows",
+        ));
+    }
     let data_dir = isolated_data_dir(&args.data_dir)?;
     if args.init_copy {
         storage::initialize_copy(&data_dir)?;
@@ -139,7 +153,7 @@ async fn main() -> io::Result<()> {
     }
     let port = args
         .port
-        .ok_or_else(|| io::Error::other("--headless requires --port"))?;
+        .ok_or_else(|| io::Error::other("--headless and --tray require --port"))?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
     let write_lease = (args.write_copy || !args.capture_process.is_empty())
@@ -203,6 +217,10 @@ async fn main() -> io::Result<()> {
             require_local_authority,
         ));
 
+    #[cfg(windows)]
+    if args.tray {
+        return tray::serve(listener, app).await;
+    }
     println!("{}", json!({"listening": authority}));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
