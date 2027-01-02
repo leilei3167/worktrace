@@ -22,6 +22,7 @@ type ApiError = (StatusCode, &'static str);
 struct ServiceState {
     db: ReadDb,
     capture: Option<WindowCapture>,
+    report_edits: bool,
 }
 
 impl ServiceState {
@@ -43,6 +44,7 @@ struct StatusResponse {
     version: &'static str,
     runtime: &'static str,
     mode: &'static str,
+    report_edits: bool,
     #[serde(flatten)]
     collection: Value,
 }
@@ -59,7 +61,7 @@ struct DashboardResponse {
     status: Value,
 }
 
-pub fn routes(db: ReadDb, capture: Option<WindowCapture>) -> Router {
+pub fn routes(db: ReadDb, capture: Option<WindowCapture>, report_edits: bool) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/control/pause", post(pause))
@@ -68,18 +70,23 @@ pub fn routes(db: ReadDb, capture: Option<WindowCapture>) -> Router {
         .route("/api/reports/{report_id}", get(report_detail))
         .route("/api/search", get(search_records))
         .route("/api/dashboard", get(dashboard_for_day))
-        .with_state(ServiceState { db, capture })
+        .with_state(ServiceState {
+            db,
+            capture,
+            report_edits,
+        })
 }
 
 async fn status(State(state): State<ServiceState>) -> Json<StatusResponse> {
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         runtime: "rust",
-        mode: if state.capture.is_some() {
-            "window_capture"
-        } else {
-            "read_only"
+        mode: match (state.capture.is_some(), state.report_edits) {
+            (true, _) => "window_capture",
+            (false, true) => "write_copy",
+            (false, false) => "read_only",
         },
+        report_edits: state.report_edits,
         collection: state.collection_status().await,
     })
 }
