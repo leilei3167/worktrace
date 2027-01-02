@@ -180,6 +180,24 @@ describe('Onboarding wizard', () => {
     expect(screen.getByText('新手引导已完成')).toBeTruthy()
   })
 
+  it('uses read-only MCP setup in an isolated candidate', async () => {
+    const { server } = setupRoutes(onboardingState({ should_show_wizard: true }))
+    server.routes['GET /api/mcp-snippets'] = () => ({
+      auto_setup_available: false,
+      http_url: 'http://127.0.0.1:23456/mcp',
+      stdio_command: '',
+      clients: {},
+    })
+    render(<Onboarding />)
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: '下一步' }))
+    expect(await within(dialog).findByText('http://127.0.0.1:23456/mcp')).toBeTruthy()
+    const action = within(dialog).getByRole<HTMLButtonElement>('button', { name: '一键检测并接入本机 MCP 客户端' })
+    expect(action.disabled).toBe(true)
+    await user.click(action)
+    expect(callsTo(server, 'POST', '/api/mcp/auto-setup')).toHaveLength(0)
+  })
+
   it('repairs the autostart entry inside step 3 and keeps the checkbox in sync', async () => {
     const { server } = setupRoutes(onboardingState({ should_show_wizard: true }))
     server.routes['GET /api/autostart/status'] = () => ({
