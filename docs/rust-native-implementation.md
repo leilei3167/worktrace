@@ -29,9 +29,11 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 隐私判断已迁移暂停、密码控件、程序、标题与域名拒采规则，以及内置和自定义脱敏。仅收集程序名的实验入口会在写库和检索索引之前丢弃命中脱敏规则的名称。这个入口仍不会读取标题、域名或密码控件状态。启用的正则不受 Rust 支持时会拒绝启动采集，不会跳过规则；例如旧配置的环视和反向引用需要调整后才能启用。
 
-手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。`GET /api/report` 仍提供手工编辑所需的能力状态；控制台的模型流式生成和自动调度尚未接入。
+手工报告的月历可只读，创建、编辑和删除需要显式 `--write-copy` 和隔离写入标记。`scripts.smoke_native_reports` 用临时合成库验证这些操作，并用旧版读取器复查报告和检索索引。`GET /api/report` 只检查报告生成能力，不调用模型；自动调度尚未接入。
 
 `POST /api/report/generate-llm` 支持隔离副本的手动非流式生成。除 `--write-copy` 与隔离写入标记外，还要求显式启用 `llm.enabled` 并配置回环 HTTP 地址（`127.0.0.1` 或 `[::1]`）。不会连接主机名、外部服务或代理，也不跟随重定向。只发送脱敏、限长的汇总投影；`detailed` 也不发送原始屏幕、按键、剪贴板、消息正文、会话正文或完整路径。成功才写入报告和索引；失败不保存，`save_prompt: true` 须改用设置页面保存模板。`scripts.smoke_native_model_report` 在本机假服务上验证调用边界、请求内容、失败行为和旧版读取。
+
+React 的 `POST /api/report/generate-llm-stream` 复用同一组限制和脱敏投影。正常情况下按完整行推送生成内容；出现可能跨行匹配的凭据标签或启用了自定义脱敏时，改为完整脱敏后推送。未完整结束的上游响应不会保存；浏览器停止生成时会关闭上游连接。`scripts.smoke_native_model_report_stream --browser` 用本机假服务验证正文先显示、之后才保存，也覆盖断流和取消。
 
 历史库已接入 AI 会话及对话轮次、消息、Git 和工作区文件事件三个读接口。`scripts.smoke_native_library` 用同一份合成历史对照旧版响应、顺序和分页错误。详情抽屉使用的 `/api/item-detail` 与 MCP 详情工具共用查询，保留旧版来源别名。数据来源采集不属于这些读接口。
 

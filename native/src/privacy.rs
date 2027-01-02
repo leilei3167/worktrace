@@ -184,6 +184,10 @@ impl PrivacyConfig {
 }
 
 impl PrivacyGuard {
+    pub fn has_custom_redactions(&self) -> bool {
+        !self.custom_redactions.is_empty()
+    }
+
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if text.is_empty() {
             return Cow::Borrowed(text);

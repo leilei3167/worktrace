@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::config::{LegacyConfig, ReportModelConfig};
+use crate::config::{LegacyConfig, ReportModelConfig, ReportTemplates};
 use crate::history::best_daily_reports;
 use crate::model_report_payload::{ModelPayload, PayloadInput, prepare, redact};
 use crate::privacy::PrivacyGuard;
@@ -20,6 +20,8 @@ use crate::report_http::{ReportDates, local_timestamp, report_range};
 use crate::report_writes::{ReportDraft, ReportKind, create_generated_report};
 use crate::storage::{ReadDb, WriteLease};
 use crate::work_summary;
+
+pub(crate) mod stream;
 
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 256 * 1024;
@@ -103,22 +105,36 @@ impl ModelEndpoint {
     }
 
     async fn complete(&self, payload: &ModelPayload) -> Result<String, &'static str> {
+        let response = self.request(payload, false).await?;
+        let markdown = read_json_completion(response, false).await?;
+        Ok(markdown.trim().to_owned())
+    }
+
+    async fn request(
+        &self,
+        payload: &ModelPayload,
+        streaming: bool,
+    ) -> Result<reqwest::Response, &'static str> {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(if streaming { 90 } else { 60 }))
             .build()
             .map_err(|_| "Could not initialize the loopback model client")?;
-        let mut request = client.post(self.url.clone()).json(&json!({
+        let mut body = json!({
             "model": self.model,
             "temperature": 0.3,
             "messages": [
                 {"role": "system", "content": payload.system_prompt},
                 {"role": "user", "content": payload.user_content},
             ],
-        }));
+        });
+        if streaming {
+            body["stream"] = json!(true);
+        }
+        let mut request = client.post(self.url.clone()).json(&body);
         if let Some(value) = self.authorization.clone() {
             request = request.header(AUTHORIZATION, value);
         }
@@ -132,7 +148,7 @@ impl ModelEndpoint {
         {
             return Err("Report context exceeds the model request limit");
         }
-        let mut response = client
+        let response = client
             .execute(request)
             .await
             .map_err(|_| "Loopback model connection failed")?;
@@ -145,30 +161,44 @@ impl ModelEndpoint {
         {
             return Err("Loopback model response exceeds the size limit");
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "Could not read loopback model response")?
-        {
-            if chunk.len() > MAX_RESPONSE - body.len() {
-                return Err("Loopback model response exceeds the size limit");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let data: Value =
-            serde_json::from_slice(&body).map_err(|_| "Loopback model returned invalid JSON")?;
-        let markdown = data["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .trim();
-        if markdown.is_empty() {
-            return Err("Loopback model returned no report content");
-        }
-        Ok(markdown.to_owned())
+        Ok(response)
     }
 }
 
+async fn read_json_completion(
+    mut response: reqwest::Response,
+    require_completion: bool,
+) -> Result<String, &'static str> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read loopback model response")?
+    {
+        if chunk.len() > MAX_RESPONSE - body.len() {
+            return Err("Loopback model response exceeds the size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let data: Value =
+        serde_json::from_slice(&body).map_err(|_| "Loopback model returned invalid JSON")?;
+    let choice = &data["choices"][0];
+    if require_completion
+        && (data.get("error").is_some_and(|error| !error.is_null())
+            || choice["finish_reason"]
+                .as_str()
+                .is_some_and(|reason| reason != "stop"))
+    {
+        return Err("Loopback model did not complete the report");
+    }
+    let markdown = choice["message"]["content"].as_str().unwrap_or_default();
+    if markdown.trim().is_empty() {
+        return Err("Loopback model returned no report content");
+    }
+    Ok(markdown.to_owned())
+}
+
+#[derive(Clone)]
 struct Generation {
     kind: ReportKind,
     first: NaiveDate,
@@ -176,6 +206,16 @@ struct Generation {
     style: &'static str,
     prompt: String,
     now: DateTime<FixedOffset>,
+}
+
+type ReportBody = Result<Option<Json<ModelReportRequest>>, JsonRejection>;
+
+struct RequestError(StatusCode, &'static str);
+
+struct ModelPolicy {
+    endpoint: ModelEndpoint,
+    privacy: PrivacyGuard,
+    templates: ReportTemplates,
 }
 
 struct Prepared {
@@ -191,8 +231,8 @@ enum PreparationError {
     Database,
 }
 
-impl Generation {
-    fn prepare(&self, db: &ReadDb) -> Result<Prepared, PreparationError> {
+impl ModelPolicy {
+    fn load(db: &ReadDb) -> Result<Self, PreparationError> {
         let config = LegacyConfig::from_directory(db.data_directory())
             .map_err(|_| PreparationError::Unavailable)?;
         let endpoint = config
@@ -206,6 +246,21 @@ impl Generation {
         let privacy = config
             .privacy_guard()
             .map_err(|_| PreparationError::Privacy)?;
+        Ok(Self {
+            endpoint,
+            privacy,
+            templates,
+        })
+    }
+}
+
+impl Generation {
+    fn prepare(&self, db: &ReadDb, policy: ModelPolicy) -> Result<Prepared, PreparationError> {
+        let ModelPolicy {
+            endpoint,
+            privacy,
+            templates,
+        } = policy;
         let database = |_| PreparationError::Database;
         let mut connection = db.connect().map_err(database)?;
         let snapshot = connection.transaction().map_err(database)?;
@@ -239,26 +294,27 @@ impl Generation {
     }
 }
 
-pub(crate) async fn generate(
-    State(db): State<ReadDb>,
-    Extension(lease): Extension<Arc<WriteLease>>,
-    body: Result<Option<Json<ModelReportRequest>>, JsonRejection>,
-) -> Response {
+fn parse_generation(body: ReportBody) -> Result<Generation, RequestError> {
     let request = match body {
         Ok(request) => request.map(|Json(request)| request).unwrap_or_default(),
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return failure(
+            return Err(RequestError(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Report request exceeds the size limit",
-            );
+            ));
         }
-        Err(_) => return failure(StatusCode::UNPROCESSABLE_ENTITY, "Invalid report request"),
+        Err(_) => {
+            return Err(RequestError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid report request",
+            ));
+        }
     };
     if request.save_prompt {
-        return failure(
+        return Err(RequestError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Save the report template separately in Settings",
-        );
+        ));
     }
     let now = Local::now().fixed_offset();
     let report_type = request.report_type.as_deref().unwrap_or_default();
@@ -270,41 +326,63 @@ pub(crate) async fn generate(
         ReportKind::Daily
     };
     let Some((first, last)) = report_range(&request.dates, kind, now.date_naive()) else {
-        return failure(
+        return Err(RequestError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Expected a date in YYYY-MM-DD format",
-        );
+        ));
     };
     if last < first || (last - first).num_days() > 365 {
-        return failure(
+        return Err(RequestError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Report date range must span 1 to 366 days",
-        );
+        ));
     }
     let prompt = request.custom_prompt.unwrap_or_default();
     if prompt.len() > 8192 {
-        return failure(
+        return Err(RequestError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Custom report prompt exceeds the size limit",
-        );
+        ));
     }
     let style = if request.style.as_deref() == Some("detailed") {
         "detailed"
     } else {
         "concise"
     };
-    let result = tokio::task::spawn_blocking(move || {
-        Generation {
-            kind,
-            first,
-            last,
-            style,
-            prompt,
-            now,
-        }
-        .prepare(&db)
+    Ok(Generation {
+        kind,
+        first,
+        last,
+        style,
+        prompt,
+        now,
     })
-    .await;
+}
+
+#[derive(Clone)]
+pub(crate) struct ReportAccess(pub bool);
+
+pub(crate) fn generation_available(db: &ReadDb, access: ReportAccess) -> bool {
+    access.0 && ModelPolicy::load(db).is_ok()
+}
+
+pub(crate) async fn generate(
+    State(db): State<ReadDb>,
+    Extension(lease): Extension<Arc<WriteLease>>,
+    body: ReportBody,
+) -> Response {
+    let generation = match parse_generation(body) {
+        Ok(generation) => generation,
+        Err(RequestError(code, detail)) => return failure(code, detail),
+    };
+    let (kind, first, last, style) = (
+        generation.kind,
+        generation.first,
+        generation.last,
+        generation.style,
+    );
+    let result =
+        tokio::task::spawn_blocking(move || generation.prepare(&db, ModelPolicy::load(&db)?)).await;
     let Prepared { endpoint, privacy, summary, payload } = match result {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PreparationError::Unavailable)) => return Json(json!({

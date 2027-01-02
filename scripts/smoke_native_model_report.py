@@ -151,24 +151,27 @@ async def guards(exe: Path) -> None:
         async with native_client(exe, data_dir) as client:
             client.headers["Connection"] = "close"
             assert (await client.post(ROUTE, json=day)).status_code == 409
+            assert (await client.get("/api/report")).raise_for_status().json()["llm_configured"] is False
         async with native_client(exe, data_dir, "--write-copy") as client:
             client.headers["Connection"] = "close"
             cfg.llm.enabled = False
             save_config(cfg, data_dir)
             result = (await client.post(ROUTE, json=day)).raise_for_status().json()
             assert result["ok"] is False and result["reason"] == "llm_not_configured"
+            assert (await client.get("/api/report")).raise_for_status().json()["llm_configured"] is False
             cfg.llm.enabled = True
             cfg.llm.base_url = base.replace("127.0.0.1", "localhost")
             save_config(cfg, data_dir)
             result = (await client.post(ROUTE, json=day)).raise_for_status().json()
             assert result["ok"] is False and result["llm_configured"] is False
+            assert (await client.get("/api/report")).raise_for_status().json()["llm_configured"] is False
             cfg.llm.base_url = f"{base}/v1"
             save_config(cfg, data_dir)
             config_path = data_dir / "config.json"
             original = config_path.read_bytes()
             assert (await client.post(ROUTE, json=day | {"save_prompt": True})).status_code == 422
             assert (await client.post(ROUTE, json=day | {"custom_prompt": "x" * 20000})).status_code == 413
-            assert (await client.get("/api/report")).raise_for_status().json()["llm_configured"] is False
+            assert (await client.get("/api/report")).raise_for_status().json()["llm_configured"] is True
             assert config_path.read_bytes() == original and not calls and not proxy_calls
             assert count_reports(data_dir) == count
 

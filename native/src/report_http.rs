@@ -76,12 +76,22 @@ struct CalendarEntry {
 }
 
 pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
+    let availability = Extension(crate::model_report::ReportAccess(write.is_some()));
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
-        .route("/api/report", get(report_preview))
+        .route(
+            "/api/report",
+            get(report_preview).layer(availability),
+        )
         .route(
             "/api/report/generate-llm",
             post(crate::model_report::generate)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+                .route_layer(gate.clone()),
+        )
+        .route(
+            "/api/report/generate-llm-stream",
+            post(crate::model_report::stream::generate)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
                 .route_layer(gate.clone()),
         )
@@ -97,7 +107,11 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
         )
 }
 
-async fn report_preview(State(db): State<ReadDb>, Query(query): Query<ReportPreview>) -> Response {
+async fn report_preview(
+    State(db): State<ReadDb>,
+    Extension(access): Extension<crate::model_report::ReportAccess>,
+    Query(query): Query<ReportPreview>,
+) -> Response {
     let now = Local::now().fixed_offset();
     let weekly =
         nonempty(&query.report_type).is_some_and(|kind| kind.eq_ignore_ascii_case("weekly"));
@@ -130,8 +144,9 @@ async fn report_preview(State(db): State<ReadDb>, Query(query): Query<ReportPrev
             let mut preview = period.generate(&db.connect()?, templates, now)?;
             preview["report_prompt"] = json!(daily_prompt);
             preview["weekly_report_prompt"] = json!(weekly_prompt);
-            preview["llm_configured"] = json!(false);
-            preview["generation_available"] = json!(false);
+            let available = crate::model_report::generation_available(&db, access);
+            preview["llm_configured"] = json!(available);
+            preview["generation_available"] = json!(available);
             Ok(preview)
         },
     )
