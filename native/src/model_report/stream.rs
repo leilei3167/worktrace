@@ -13,8 +13,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
     Generation, MAX_RESPONSE, ModelPolicy, PreparationError, Prepared, PrivacyGuard, ReadDb,
-    ReportBody, ReportDraft, ReportKind, RequestError, WriteLease, failure, local_timestamp,
-    parse_generation, read_json_completion, redact,
+    RemoteModelAccess, ReportBody, ReportDraft, ReportKind, RequestError, WriteLease, failure,
+    local_timestamp, parse_generation, read_json_completion, redact,
 };
 use crate::report_writes::create_streamed_report;
 
@@ -43,6 +43,7 @@ async fn emit(events: &Events, data: Value) -> Result<(), StreamError> {
 pub(crate) async fn generate(
     State(db): State<ReadDb>,
     Extension(lease): Extension<Arc<WriteLease>>,
+    Extension(remote): Extension<RemoteModelAccess>,
     body: ReportBody,
 ) -> Response {
     let generation = match parse_generation(body) {
@@ -54,7 +55,7 @@ pub(crate) async fn generate(
         tokio::select! {
             biased;
             _ = events.closed() => {},
-            result = run(generation, db, lease, &events) => {
+            result = run(generation, db, lease, remote, &events) => {
                 if let Err(StreamError::Event(reason, message)) = result {
                     let _ = emit(&events, json!({"type": "error", "reason": reason, "message": message})).await;
                 }
@@ -75,6 +76,7 @@ async fn run(
     generation: Generation,
     db: ReadDb,
     lease: Arc<WriteLease>,
+    remote: RemoteModelAccess,
     events: &Events,
 ) -> Result<(), StreamError> {
     let context_error = |_| {
@@ -84,7 +86,7 @@ async fn run(
         )
     };
     let context_db = db.clone();
-    let policy = match tokio::task::spawn_blocking(move || ModelPolicy::load(&context_db))
+    let policy = match tokio::task::spawn_blocking(move || ModelPolicy::load(&context_db, remote))
         .await
         .map_err(context_error)?
     {
@@ -92,7 +94,7 @@ async fn run(
         Err(PreparationError::Unavailable) => {
             return Err(StreamError::Event(
                 "llm_not_configured",
-                "请在设置中启用模型并填写显式回环 HTTP 地址",
+                remote.endpoint_hint(),
             ));
         }
         Err(_) => {
@@ -217,7 +219,7 @@ async fn collect(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| provider_error("Could not read loopback model stream"))?
+            .map_err(|_| provider_error("Could not read model stream"))?
         {
             if chunk.len() > MAX_RESPONSE - received {
                 return Err(provider_error(

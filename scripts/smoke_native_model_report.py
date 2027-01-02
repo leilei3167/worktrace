@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import ssl
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +27,7 @@ PRIVATE_MARKERS = ("fixture-private-value", "fixture-raw-ocr", "fixture-card-sou
 
 
 @contextmanager
-def fake_model():
+def fake_model(tls: ssl.SSLContext | None = None):
     calls = []
     reply = {"status": 200, "body": {"choices": [{"message": {"content": MARKDOWN}}]}, "headers": {}}
 
@@ -62,10 +63,13 @@ def fake_model():
                 pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", calls, reply
+            scheme = "https" if tls is not None else "http"
+            yield f"{scheme}://127.0.0.1:{server.server_port}", calls, reply
         finally:
             server.shutdown()
             worker.join()

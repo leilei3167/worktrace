@@ -92,8 +92,10 @@ struct Args {
     capture_process: Vec<String>,
     #[arg(long, conflicts_with_all = ["mcp_stdio", "init_copy", "clone_copy"])]
     write_copy: bool,
+    #[arg(long, requires_all = ["headless", "write_copy"], help = "Allow isolated reports to use an explicitly configured HTTPS model")]
+    allow_remote_model: bool,
     #[cfg(windows)]
-    #[arg(long, requires_all = ["headless", "write_copy"], conflicts_with_all = ["capture_process", "watch_git"], help = "Enable scheduled reports on the isolated copy using a loopback model")]
+    #[arg(long, requires_all = ["headless", "write_copy"], conflicts_with_all = ["capture_process", "watch_git"], help = "Enable scheduled reports on the isolated copy")]
     auto_daily_report: bool,
     #[arg(long, value_name = "ZIP", requires_all = ["stage_dir", "expected_sha256"], conflicts_with_all = ["data_dir", "port", "capture_process", "write_copy"], help = "Verify and stage a local Windows update ZIP without installing it")]
     stage_update: Option<PathBuf>,
@@ -395,12 +397,17 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
+    let remote_model = model_report::RemoteModelAccess(args.allow_remote_model);
     #[cfg(windows)]
     let scheduler = if args.auto_daily_report {
         let lease = write_routes
             .clone()
             .ok_or_else(|| io::Error::other("Scheduled reports require an isolated write copy"))?;
-        Some(model_report::scheduled::Scheduler::start(db.clone(), lease))
+        Some(model_report::scheduled::Scheduler::start(
+            db.clone(),
+            lease,
+            remote_model,
+        ))
     } else {
         None
     };
@@ -414,7 +421,11 @@ async fn main() -> io::Result<()> {
             collection.clone(),
             write_routes.clone(),
         ))
-        .merge(report_http::routes(db.clone(), write_routes.clone()))
+        .merge(report_http::routes(
+            db.clone(),
+            write_routes.clone(),
+            remote_model,
+        ))
         .merge(data_maintenance::routes(write_routes.clone()))
         .merge(library::routes(db.clone()))
         .merge(ai_sources::routes(db.clone()))

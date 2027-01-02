@@ -22,12 +22,31 @@ use crate::storage::{ReadDb, WriteLease};
 use crate::work_summary;
 
 pub(crate) mod connectivity;
+#[cfg(all(test, windows))]
+mod https_test;
 #[cfg(windows)]
 pub(crate) mod scheduled;
 pub(crate) mod stream;
 
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteModelAccess(pub bool);
+
+impl RemoteModelAccess {
+    fn allows_https(self) -> bool {
+        cfg!(windows) && self.0
+    }
+
+    fn endpoint_hint(self) -> &'static str {
+        if self.allows_https() {
+            "Enable the model and configure a loopback HTTP or verified HTTPS endpoint in Settings"
+        } else {
+            "Enable the model and configure a loopback HTTP endpoint in Settings"
+        }
+    }
+}
 
 #[derive(Default, Deserialize)]
 pub(crate) struct ModelReportRequest {
@@ -48,7 +67,7 @@ struct ModelEndpoint {
 }
 
 impl ModelEndpoint {
-    fn from_config(config: ReportModelConfig) -> Option<Self> {
+    fn from_config(config: ReportModelConfig, remote: RemoteModelAccess) -> Option<Self> {
         let base = config.base_url.trim();
         if !config.enabled || base.len() > 2048 {
             return None;
@@ -59,8 +78,7 @@ impl ModelEndpoint {
             Host::Ipv6(host) => host == Ipv6Addr::LOCALHOST,
             Host::Domain(_) => false,
         };
-        if url.scheme() != "http"
-            || !loopback
+        if !(url.scheme() == "http" && loopback || url.scheme() == "https" && remote.allows_https())
             || url.port() == Some(0)
             || !url.username().is_empty()
             || url.password().is_some()
@@ -143,14 +161,30 @@ impl ModelEndpoint {
         timeout: Duration,
         response_limit: usize,
     ) -> Result<reqwest::Response, &'static str> {
-        let client = reqwest::Client::builder()
+        let client = Self::client_builder(timeout)
+            .build()
+            .map_err(|_| "Could not initialize the model client")?;
+        self.send_with_client(&client, body, response_limit).await
+    }
+
+    fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+        let builder = reqwest::Client::builder();
+        #[cfg(windows)]
+        let builder = builder.use_native_tls();
+        builder
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
             .timeout(timeout)
-            .build()
-            .map_err(|_| "Could not initialize the loopback model client")?;
+    }
+
+    async fn send_with_client(
+        &self,
+        client: &reqwest::Client,
+        body: &Value,
+        response_limit: usize,
+    ) -> Result<reqwest::Response, &'static str> {
         let mut request = client.post(self.url.clone()).json(body);
         if let Some(value) = self.authorization.clone() {
             request = request.header(AUTHORIZATION, value);
@@ -168,15 +202,15 @@ impl ModelEndpoint {
         let response = client
             .execute(request)
             .await
-            .map_err(|_| "Loopback model connection failed")?;
+            .map_err(|_| "Model connection failed")?;
         if !response.status().is_success() {
-            return Err("Loopback model rejected the report request");
+            return Err("Model rejected the request");
         }
         if response
             .content_length()
             .is_some_and(|length| length > response_limit as u64)
         {
-            return Err("Loopback model response exceeds the size limit");
+            return Err("Model response exceeds the size limit");
         }
         Ok(response)
     }
@@ -211,7 +245,7 @@ async fn read_model_json(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "Could not read loopback model response")?
+        .map_err(|_| "Could not read model response")?
     {
         if chunk.len() > limit - body.len() {
             return Err("Loopback model response exceeds the size limit");
@@ -255,17 +289,20 @@ enum PreparationError {
 }
 
 impl ModelPolicy {
-    fn load(db: &ReadDb) -> Result<Self, PreparationError> {
+    fn load(db: &ReadDb, remote: RemoteModelAccess) -> Result<Self, PreparationError> {
         let config = LegacyConfig::from_directory(db.data_directory())
             .map_err(|_| PreparationError::Unavailable)?;
-        Self::from_config(&config)
+        Self::from_config(&config, remote)
     }
 
-    fn from_config(config: &LegacyConfig) -> Result<Self, PreparationError> {
+    fn from_config(
+        config: &LegacyConfig,
+        remote: RemoteModelAccess,
+    ) -> Result<Self, PreparationError> {
         let endpoint = config
             .report_model()
             .ok()
-            .and_then(ModelEndpoint::from_config)
+            .and_then(|config| ModelEndpoint::from_config(config, remote))
             .ok_or(PreparationError::Unavailable)?;
         let templates = config
             .report_templates()
@@ -387,15 +424,16 @@ fn parse_generation(body: ReportBody) -> Result<Generation, RequestError> {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReportAccess(pub bool);
+pub(crate) struct ReportAccess(pub bool, pub RemoteModelAccess);
 
 pub(crate) fn generation_available(db: &ReadDb, access: ReportAccess) -> bool {
-    access.0 && ModelPolicy::load(db).is_ok()
+    access.0 && ModelPolicy::load(db, access.1).is_ok()
 }
 
 pub(crate) async fn generate(
     State(db): State<ReadDb>,
     Extension(lease): Extension<Arc<WriteLease>>,
+    Extension(remote): Extension<RemoteModelAccess>,
     body: ReportBody,
 ) -> Response {
     let generation = match parse_generation(body) {
@@ -408,18 +446,36 @@ pub(crate) async fn generate(
         generation.last,
         generation.style,
     );
-    let result =
-        tokio::task::spawn_blocking(move || generation.prepare(&db, ModelPolicy::load(&db)?)).await;
-    let Prepared { endpoint, privacy, summary, payload } = match result {
+    let result = tokio::task::spawn_blocking(move || {
+        generation.prepare(&db, ModelPolicy::load(&db, remote)?)
+    })
+    .await;
+    let Prepared {
+        endpoint,
+        privacy,
+        summary,
+        payload,
+    } = match result {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(PreparationError::Unavailable)) => return Json(json!({
-            "ok": false, "llm_configured": false, "reason": "llm_not_configured",
-            "message": "Enable the model and configure an explicit loopback HTTP endpoint in Settings",
-        })).into_response(),
-        Ok(Err(PreparationError::Privacy)) => {
-            return failure(StatusCode::UNPROCESSABLE_ENTITY, "Could not apply report privacy settings");
+        Ok(Err(PreparationError::Unavailable)) => {
+            return Json(json!({
+                "ok": false, "llm_configured": false, "reason": "llm_not_configured",
+                "message": remote.endpoint_hint(),
+            }))
+            .into_response();
         }
-        _ => return failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the isolated report context"),
+        Ok(Err(PreparationError::Privacy)) => {
+            return failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Could not apply report privacy settings",
+            );
+        }
+        _ => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read the isolated report context",
+            );
+        }
     };
     let generated = match endpoint.complete(&payload).await {
         Ok(markdown) => redact(&privacy, &endpoint.key, &markdown),
