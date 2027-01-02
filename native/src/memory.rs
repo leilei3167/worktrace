@@ -1,9 +1,4 @@
-use std::{
-    fs, io,
-    io::Write,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{fs, io, io::Write, path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -27,7 +22,6 @@ use crate::{
 struct ExportState {
     db: ReadDb,
     lease: Option<Arc<WriteLease>>,
-    lock: Arc<Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -38,11 +32,7 @@ struct ExportRequest {
 pub(crate) fn routes(db: ReadDb, lease: Option<Arc<WriteLease>>) -> Router {
     Router::new()
         .route("/api/memory/write", post(export))
-        .with_state(ExportState {
-            db,
-            lease,
-            lock: Arc::default(),
-        })
+        .with_state(ExportState { db, lease })
 }
 
 async fn export(
@@ -76,14 +66,8 @@ async fn export(
             }
         }
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _guard = state
-            .lock
-            .lock()
-            .map_err(|_| io::Error::other("Memory lock failed"))?;
-        write_daily_memory(&state.db, &lease, day, now)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || write_daily_memory(&state.db, &lease, day, now)).await;
     match result {
         Ok(Ok(path)) => Json(json!({"ok": true, "memory_path": path})).into_response(),
         Ok(Err(err)) if err.kind() == io::ErrorKind::PermissionDenied => error(
@@ -103,6 +87,7 @@ pub(crate) fn write_daily_memory(
     day: NaiveDate,
     now: DateTime<FixedOffset>,
 ) -> io::Result<PathBuf> {
+    let _guard = lease.lock_memory()?;
     let directory = lease.data_directory().join("memories");
     match fs::create_dir(&directory) {
         Ok(()) => (),

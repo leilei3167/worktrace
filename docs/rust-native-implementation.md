@@ -37,6 +37,8 @@ cargo build --locked --release --manifest-path native/Cargo.toml
 
 工作时间轴可读取旧库工作卡片、按项目和分类筛选。`--write-copy` 和隔离写入标记同时存在时，可以从现有 React 手动记录或显式删除卡片，记录和搜索索引一同提交或回滚。写入先脱敏，不调用模型或启动自动生成。`scripts.smoke_native_work_cards --browser` 检查旧版对照、故障回滚及真实浏览器的手记流程。
 
+`POST /api/memory/write` 使用同一隔离写入许可，将日汇总导出到 `memories/YYYY-MM-DD.md`。创建手记成功后也会刷新当天日记忆。导出拒绝链接文件和链接目录，不改历史库；`scripts.smoke_native_daily_memory` 对照旧版 Markdown，并验证合法覆盖与写入隔离。
+
 MCP `get_work_summary` 从同一份只读数据库快照汇总跨日有效时长、应用与站点、工作卡片、AI 会话、消息、Git 和文件活动；原始明细只在显式要求时返回。`scripts.smoke_native_work_summary` 对照两种 MCP 传输和旧版 Python 汇总。它只统计已保存记录，不启动采集、实时计时或模型。
 
 MCP `generate_report_context` 保留旧版的日历日期范围、周报参考与三级指令优先级；同一次 MCP 会话中，更新隔离副本的配置后会读取新模板。周报上下文优先使用周报模板，`weekly_report` 动态提示词保持读取日报模板的旧版行为。`scripts.smoke_native_report_context` 用 MCP SDK 对照两种传输和旧版输出，只在探针自己的临时目录修改测试配置以验证重读。
@@ -46,6 +48,10 @@ MCP `generate_report_context` 保留旧版的日历日期范围、周报参考�
 `WorkTrace.exe --import-git <本地仓库根目录> --data-dir <停写的隔离副本> --write-copy` 通过系统 Git 一次性读取当前 `HEAD` 最近 50 条匹配的提交，不启动服务、不联网、不发现其他仓库。仓库必须有独立且位于本地的 `.git` 目录；不导入链接工作树、共享对象、包含外部配置或需要延迟下载对象的仓库。
 
 副本须已有隔离写入标记，并在 `config.json` 中明确设置 `collectors.git_commits.author_filter`（逗号分隔的 Git 作者过滤规则，`"*"` 表示全部作者）。缺省或空白会拒绝导入，不读取全局 Git 用户名。脱敏发生在写入前；事件按提交哈希去重，与搜索索引一同提交或回滚。`scripts.smoke_native_git_import` 用临时仓库和临时副本与旧版采集器对照验证。后台 Git 采集与工作区文件监听仍未由此命令接入。
+
+### 只读托盘
+
+Windows 可用 `WorkTrace.exe --tray --data-dir <隔离目录> --port 0`。菜单提供打开本地控制台和退出，不自动打开浏览器，不启用采集、写入、自启或升级。`scripts.smoke_native_tray` 需在可用的 Explorer 桌面上运行，验证图标注册、回环监听、候选菜单退出和副本不变。旧版冻结程序的 `--tray`/`--headless` 会修复当前用户的自启项，即使测试数据目录已隔离，也只应在隔离 Windows 账户或持续集成环境执行旧版托盘打包冒烟。
 
 ## 进度和交付条件
 

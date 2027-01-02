@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     config::LegacyConfig,
     history::hhmm,
+    memory::write_daily_memory,
     storage::{ReadDb, WriteLease},
 };
 
@@ -48,7 +49,6 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
     let gate = middleware::from_fn_with_state(write, require_write);
     Router::new()
         .route("/api/work-cards", get(list_cards))
-        .with_state(db)
         .route(
             "/api/work-cards",
             post(create_card).route_layer(gate.clone()),
@@ -57,6 +57,7 @@ pub fn routes(db: ReadDb, write: Option<Arc<WriteLease>>) -> Router {
             "/api/work-cards/{card_id}",
             delete(delete_card).route_layer(gate),
         )
+        .with_state(db)
 }
 
 async fn require_write(
@@ -125,6 +126,7 @@ struct ManualInput {
 }
 
 async fn create_card(
+    State(db): State<ReadDb>,
     Extension(lease): Extension<Arc<WriteLease>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -154,8 +156,10 @@ async fn create_card(
         Err(message) => return failure(StatusCode::BAD_REQUEST, message),
     };
     match tokio::task::spawn_blocking(move || {
+        let day = NaiveDate::parse_from_str(&date, "%Y-%m-%d")?;
         let mut card = manual_card(&lease, input, date, time)?;
         card.id = persist_card(&mut lease.connect()?, &card)?;
+        write_daily_memory(&db, &lease, day, Local::now().fixed_offset())?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(card)
     })
     .await

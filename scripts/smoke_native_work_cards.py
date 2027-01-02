@@ -157,6 +157,10 @@ async def smoke(exe: Path, *, browser: bool = False) -> None:
                 (native_dir / ".worktrace-native-copy").write_bytes(b"worktrace-native-isolated-copy-v1\n")
                 async with native_client(exe, native_dir, "--write-copy") as native:
                     card_id = await write_compare(native, legacy)
+                memory = native_dir / "memories" / f"{FIXTURE_DATE}.md"
+                assert memory.is_file(), "Saving a manual card must refresh daily memory"
+                markdown = memory.read_text(encoding="utf-8")
+                assert "workcardscontract" in markdown and "password=synthetic" not in markdown
                 broken_dir = Path(directory) / "fault-fixture"
                 shutil.copytree(native_dir, broken_dir)
                 await verify_rollback(exe, broken_dir, card_id)

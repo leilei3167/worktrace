@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -23,6 +24,7 @@ pub struct ReadDb(PathBuf);
 
 pub struct WriteLease {
     database_path: PathBuf,
+    memory: Mutex<()>,
     _database: File,
     _marker: File,
 }
@@ -87,6 +89,7 @@ impl ReadDb {
         }
         Ok(WriteLease {
             database_path: self.0.clone(),
+            memory: Mutex::default(),
             _database: hold_unlinked_database(&self.0)?,
             _marker: file,
         })
@@ -122,6 +125,12 @@ fn hold_unlinked_database(_path: &Path) -> io::Result<File> {
 }
 
 impl WriteLease {
+    pub(crate) fn lock_memory(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.memory
+            .lock()
+            .map_err(|_| io::Error::other("Memory lock failed"))
+    }
+
     pub fn data_directory(&self) -> &Path {
         self.database_path
             .parent()
